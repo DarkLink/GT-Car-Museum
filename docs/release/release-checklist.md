@@ -39,9 +39,8 @@ dump hashes, keys, or private companion results into the public repository.
 - [ ] Dedicated secret scan (gitleaks or TruffleHog) clean on the final commits
       and every ref/tag intended for publication; run locally/privately before
       the first public push and record tool version/command/result outside Git.
-      CI gitleaks runs only after push and does not close this gap. If hosted by
-      an organization account, confirm gitleaks-action licensing/secret
-      requirements or run the gitleaks binary directly.
+      CI runs a pinned, checksum-verified gitleaks CLI scan only after push and
+      does not close this gap.
 - [ ] No binaries/media/game formats/game-derived CSV or JSON data/IR/logs/
       `*.pvfs`/`*.raw` in tracked files (the synthetic `examples/packs/example`
       JSON is reviewed separately); `git ls-files` reviewed; allowlist entries

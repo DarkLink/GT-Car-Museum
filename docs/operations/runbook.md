@@ -131,8 +131,8 @@ pre-publication scan gap. Before the first public push or release tag, run a
 dedicated secret scan (gitleaks or TruffleHog) locally/privately over the full
 candidate commit range and every ref intended for publication; record tool
 version, command, and result outside Git. Repository guard and ad-hoc regex
-scans are not a substitute. If the repository is later hosted under an
-organization account, verify gitleaks-action licensing/secret requirements first.
+scans are not a substitute. CI downloads a pinned official gitleaks CLI release
+with checksum verification; keep that version/checksum current when updating CI.
 
 ## 7. Checkpoints and rollback
 

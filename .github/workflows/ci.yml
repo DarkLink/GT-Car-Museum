@@ -38,12 +38,24 @@ jobs:
         run: python scripts/check_repo_hygiene.py --history
       # CI gitleaks scans only after a ref is pushed; it does not close the
       # pre-publication scan gap (see docs/release/release-checklist.md).
-      # If this repository moves under an organization account, verify
-      # gitleaks-action licensing/secret requirements first.
+      # Download the pinned official Windows x64 CLI release and verify its
+      # SHA-256 checksum before scanning all local refs.
       - name: Secret scan (gitleaks)
-        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0 (SHA pinned)
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "8.30.1"
+          $base = "https://github.com/gitleaks/gitleaks/releases/download/v$version"
+          Invoke-WebRequest -Uri "$base/gitleaks_${version}_windows_x64.zip" -OutFile gitleaks.zip
+          Invoke-WebRequest -Uri "$base/gitleaks_${version}_checksums.txt" -OutFile gitleaks-checksums.txt
+          $line = Select-String -Path gitleaks-checksums.txt -Pattern "gitleaks_${version}_windows_x64\.zip$" | Select-Object -First 1
+          if (-not $line) { throw "gitleaks checksum entry not found" }
+          $expected = $line.Line.Split()[0].ToLower()
+          $actual = (Get-FileHash -Algorithm SHA256 gitleaks.zip).Hash.ToLower()
+          if ($actual -ne $expected) { throw "gitleaks checksum mismatch" }
+          Expand-Archive -Path gitleaks.zip -DestinationPath gitleaks-bin -Force
+          & .\gitleaks-bin\gitleaks.exe git --no-banner --redact --log-opts="--all" .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Synthetic unit tests
         run: python -m modkit test unit
       - name: Byte-compile
