@@ -1,0 +1,108 @@
+# Known issues and evidence matrix
+
+`Status: v0.1.0 · Applies to: public source tree and predecessor evidence`
+
+The v0.1.0 verification used synthetic tests, offline readback of existing
+local plaintext outputs, read-only parsing, and local parity checks. It did
+not re-run a full original-game import or full rebuild, and it was **not**
+verified in-game; no live RyGT or save writes were performed. Historical
+observations below come from different predecessor snapshots and must not be
+read as a claim that every feature passed on a single final build.
+
+## Public layer limitations
+
+- **Plaintext outputs and public PVFS**: public `PVFS` is a new plaintext
+  container; it is not the retail encrypted VFS and cannot be mounted in-game.
+  The public tree cannot produce a game-loadable encrypted overlay or edit
+  RT05/saves. The GT5 import path is separate: it delegates archive
+  listing/unpacking to user-supplied external GTToolsSharp (see
+  [GT5 reference](reference/gt5.md)).
+- **GT5 import is not plaintext-only**: the retained GT5 import path calls a
+  user-supplied external `GTToolsSharp` (.NET 10) with a user-provided key
+  directory (`key.json`) for `listfiles`/`unpack` on user-owned PDIPFS/GT.VOL
+  archives. No keys or tools are bundled; this path is intended for personal
+  research on user-owned inputs, and users are responsible for confirming
+  their authorization and compliance. Public Python code implements no key
+  location/extraction or decryption routines.
+- **No bundled inputs/tools**: game assets, keys, reference packs, GTToolsSharp,
+  vgmstream, fonts, and generated outputs are user-supplied and excluded. The
+  public GT5 reader configures `[gt5] key_dir` and launches the external
+  GTToolsSharp with that directory as its working directory; public Python code
+  does not parse or bundle keys.
+- **Reference pack required for text/reference flows**: long-form vehicle
+  descriptions, dialogue, histories, brand fields, dealer-slot tables, and
+  test expectations live in a local non-public pack. Without a pack, related
+  commands fail explicitly and pack integration tests skip. Six vehicle
+  names/labels (listed in the matrix below) and a small number of documented
+  historical identifiers, geometry-route names, and fixed values remain in
+  public documentation/source (see [PROVENANCE](../PROVENANCE.md) and the
+  hygiene allowlist).
+- **Narrative-text removal**: some predecessor text was AI-written from search
+  information and moved to the local pack; it is not guaranteed verbatim game
+  text. Public pages/docs are intended to contain no long-form vehicle
+  narrative, but short names, labels, identifiers, and reference values remain
+  as noted above; manual content review remains a release gate.
+- **Historical reference branches**: body map/template conditions and
+  material/geometry quirks (including vehicle/brand identifiers such as
+  `furai_concept_08__gt5`, `dome_zero_78__gt5`, and 787B/Countach references)
+  remain frozen for v0.1 byte parity and are marked as known exceptions; v0.2
+  plans pack-driven parameterization.
+- **Empirical budget**: the 14.5 MB race-body budget is a project safeguard, not
+  an engine hard limit (native reference bodies can exceed it).
+- **Windows-first**: integration tooling/readers assume Windows paths/APIs;
+  only synthetic tests are portable-friendly.
+- **External tool variance**: GTToolsSharp .NET/packaging and vgmstream builds
+  may vary; local 5.3.5 drop was incomplete, while a complete 5.3.1 DLL ran
+  with .NET roll-forward.
+- **Outputs and third-party content**: generated IR/payload/PVFS/shop/text
+  outputs can contain third-party or game-derived content. Running this
+  software does not by itself place its output under the GPL; an output that
+  constitutes a work based on the program may be covered by the GPL. This
+  project grants no rights to third-party game content. Do not redistribute
+  third-party material without authorization or another applicable legal
+  basis. Do not submit game-derived files to this repository.
+- **`public-vfs` self-disclosure**: same-implementer black-box comparison, no
+  independent two-team clean-room process, and no legal certification or
+  written legal sign-off is claimed; legal review status is recorded outside
+  this repository.
+
+## Historical six-car feature matrix
+
+The names and pack labels in this table are retained historical known-issue
+identifiers; they are not bundled reference data and do not imply affiliation
+or endorsement. See README and THIRD_PARTY_NOTICES for notices.
+
+| Vehicle (pack label) | Tier / cockpit | Steering / meter | Colors | Audio | Shop/brand | Evidence / known gaps |
+| --- | --- | --- | --- | --- | --- | --- |
+| Mazda Furai Concept '08 (`furai_concept_08`) | Standard; template cockpit (no independent interior/meter) | Template/omitted | 12 | GT5 engine/exhaust/start audio | Mazda GT7 maker; dealer slots; DOME shares batch flow | Geometry/materials/audio verified offline in predecessor parity runs; 787B template fallbacks; not all in-game visual states re-tested; six-car final snapshot evidence is historical |
+| DOME-ZERO Concept '78 (`dome_zero_78`) | Standard; template cockpit | Template/omitted | 1 | GT5 audio | Independent DOME manufacturer + logos | Geometry/materials/audio verified offline; template cockpit; DOME pop-up/active-aero/effect states not exhaustively re-tested |
+| Peugeot 908 HDi FAP Oreca (`_908_hdi_fap_oreca_10`) | Premium; independent cockpit/steering/meter | Independent | 1 | GT5 audio | Peugeot | Payload/geometry/audio offline parity; some visual/lighting states not re-tested |
+| Peugeot 908 HDi FAP Peugeot Sport (`_908_hdi_fap_peugeot_sport_10`) | Premium; independent cockpit/steering/meter | Independent | 1 | GT5 audio | Peugeot | Same as above |
+| Lotus Elise 111R (`elise_111r_04`) | Premium; independent cockpit/steering/meter | Independent | 12 | GT5 audio | Independent Lotus brand | **Known defect (SixSignals):** track headlight body, taillights, and brake lights did not light; SixOptics track headlight also failed; other visual states not exhaustively re-tested |
+| Ford GT LM Spec II (`ford_gt_06_t`) | Premium; independent cockpit/steering/meter | Independent | 1 | GT5 audio | Ford | Payload/geometry/audio offline parity; not all in-game visual states re-tested |
+
+Notes:
+
+- Color counts/tier/cockpit ownership shown below are reference facts from the
+  local pack and manifest; this table is a documented public exception, not a
+  universal guarantee for every GT5 regional variant.
+- Historical snapshots: SixSignals (latest predecessor freeze) had the Elise
+  lighting issue above; SixOptics track-headlamp failure was observed in an
+  intermediate variant; SixNight crashed and was archived only. These are not
+  silently "fixed" by the migration.
+- Not exhaustively re-tested in predecessor snapshots: shadow fidelity, brake
+  disc position inside wheels, garage top view, photo-mode shadows, DOME pop-up
+  continuous animation, active aero, special effects, paint retention after
+  restart, wheel motion states, and per-feature in-game verification for each
+  vehicle.
+- Offline verification for the public layer covers deterministic payloads, IR,
+  registry, shop JSON, localization patches, and plaintext PVFS previews on
+  existing local inputs; these are public-layer readback results, not in-game
+  verification. Local-only companion checks, if any, are not public evidence
+  and are recorded outside this repository.
+
+## Reporting
+
+Report reproducible public issues with synthetic inputs/commands and redacted
+environment details. Do not attach game files, keys, saves, extracted text, or
+screenshots. Security-sensitive reports follow [SECURITY](../SECURITY.md).

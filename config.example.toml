@@ -1,0 +1,70 @@
+# Example configuration. Copy to config.local.toml (git-ignored) and edit.
+# All angle-bracket values are placeholders. Never commit config.local.toml.
+# Precedence: CLI > GTCM_* environment variables > config.local.toml > defaults.
+
+[workspace]
+# Local workspace root. Defaults to <repository>/workspace; may be outside the repo.
+root = "<workspace directory>"
+# data = "<data root>"
+# Target/reference data is read-only when compat is true; outputs must point elsewhere.
+# compat = false
+# diagnostics = "<workspace>/data/modkit/build/gt7/diagnostics"
+
+[packs]
+# dir = "<workspace>/packs"
+# default_pack = "six_signals"
+
+[gt5]
+pdipfs_dir = "<GT5-PC installation>/PDIPFS"
+vol_path = "<GT5-PC installation>/GT.VOL"
+# User-supplied key.json directory. The public GT5 reader runs external
+# GTToolsSharp with this directory as cwd, so the tool reads key.json here.
+key_dir = "<directory containing the key.json you are authorized to use>"
+# cache_dir = "<workspace>/data/modkit/cache/gt5"
+
+[gt7]
+# User-prepared plaintext PVFS index (with sibling .raw volumes). The public
+# GT7/PVFS path never decrypts or opens encrypted GT7 containers. GT5 archive
+# access is delegated to external GTToolsSharp via [gt5] key_dir and
+# [tools] gttools.
+plaintext_archive = "<workspace>/data/gt7/plaintext.pvfs"
+# game_dir = "<read-only game directory used only for hashes/binding metadata>"
+# eboot = "<path override for hash/binding only>"
+# index = "<original index path; never read as an encrypted container>"
+
+[rygt]
+# root = "<installed runtime directory>"
+# shop_catalog = "<path to plaintext shop JSON>"
+
+[tools]
+# User-supplied external tools; not bundled. GTToolsSharp is launched from
+# [gt5] key_dir and is used only for GT5 archive listing/unpacking.
+gttools = "<path to GTToolsSharp executable>"
+vgmstream = "<path to vgmstream-cli executable>"
+
+[overlay]
+# releases = "<workspace>/overlay-releases.json"
+# Public builds never write to a live installation.
+allow_live_writes = false
+
+[paths]
+# catalog = "<workspace>/data/cars/catalog.json"
+
+[runtime]
+# pack = "<workspace>/data/modkit/build/gt7/diagnostics/runtime-v1.zip"
+
+[registry]
+# dir = "<workspace>/data/modkit/registry"
+
+[build]
+# dir = "<workspace>/data/modkit/build/gt7"
+# published_manifest = "<build dir>/deploy_manifest.json"
+
+[checkpoints]
+# dir = "<workspace>/data/modkit/checkpoints/gt7"
+
+[test]
+# target_root = "<workspace>/data/modkit/build/gt7/diagnostics/wheel-motion"
+# target_manifest = "<target_root>/deploy_manifest.json"
+# six_run = "<batch run id>"
+# six_checkpoint = "<checkpoints dir>/wheel-motion"

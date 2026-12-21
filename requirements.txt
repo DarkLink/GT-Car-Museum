@@ -1,0 +1,8 @@
+# Public plaintext-layer runtime dependencies.
+# Encrypted-container/RT05 helpers and their crypto dependency are intentionally
+# not part of the public requirements.
+crcmod>=1.7
+numpy>=1.26
+Pillow>=10
+pyzstd>=0.16
+texture2ddecoder>=1.0.6

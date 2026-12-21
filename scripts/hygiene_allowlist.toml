@@ -1,0 +1,170 @@
+# Path/rule-level allowlist for scripts/check_repo_hygiene.py.
+# Every entry requires a reason, reviewer, and date. New entries must be
+# reviewed explicitly; never use wildcards for whole directories to admit new
+# unreviewed files.
+
+[[allow]]
+path = ".githooks/pre-commit"
+rules = ["unreviewed-file-type"]
+reason = "Extensionless Git hook script; invokes the hygiene guard."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "PROVENANCE.md"
+rules = ["legacy-repo-name", "long-hex", "forbidden-identifier"]
+reason = "Required provenance statement naming the old snapshot, candidate digests, frozen-constant/template register, and excluded encryption/crypto categories; no local paths or game data."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "README.md"
+rules = ["forbidden-identifier"]
+reason = "Public boundary statement must truthfully name the encryption/crypto categories that are excluded."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "SECURITY.md"
+rules = ["private-boundary"]
+reason = "Security policy states that the public tree does not read the non-public companion directory."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "examples/packs/example/pack.json"
+rules = ["long-hex"]
+reason = "Synthetic empty example pack manifest includes the SHA-256 digest of its own sample file."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "scripts/check_repo_hygiene.py"
+rules = [
+  "forbidden-identifier",
+  "legacy-encrypted-vfs-api",
+  "legacy-repo-name",
+  "vehicle-specific-text",
+]
+reason = "Guard source defines the forbidden content rules it enforces."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "scripts/hygiene_allowlist.toml"
+rules = ["legacy-repo-name", "long-hex", "absolute-drive-path"]
+reason = "Allowlist contains exact reviewed literals/hashes needed to match approved exceptions."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "modkit/tests/test_hygiene.py"
+rules = [
+  "absolute-drive-path",
+  "binary-content",
+  "forbidden-directory",
+  "forbidden-extension",
+  "forbidden-filename",
+  "forbidden-identifier",
+  "gemini-path",
+  "legacy-encrypted-vfs-api",
+  "legacy-repo-name",
+  "long-hex",
+  "private-key",
+  "private-boundary",
+  "unreviewed-file-type",
+  "user-home-path",
+  "uuid-path",
+  "vehicle-specific-text",
+]
+reason = "Unit tests contain negative sample tokens and synthetic paths to prove each guard rule fires."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "modkit/formats/gt7/vfs_writer.py"
+rules = ["legacy-encrypted-vfs-api"]
+reason = "Public plaintext PVFS writer keeps the reviewed candidate's delta-volume function name; no encryption/key parameters; provenance and self-disclosed limitations are recorded in PROVENANCE.md."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "modkit/tests/test_vfs.py"
+rules = ["legacy-encrypted-vfs-api"]
+reason = "Public-vfs synthetic tests cover the plaintext delta-volume function."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "modkit/frontends/gt5/mdl3.py"
+rules = ["legacy-repo-name"]
+match = "GT7-Museum modkit GT5 MDL3 exporter"
+reason = "Frozen GLB generator string retained in v0.1 to preserve byte-identical payloads; rename scheduled for v0.2 with a new baseline."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "modkit/formats/gt7/mdl4.py"
+rules = ["legacy-repo-name"]
+match = "GT7-Museum MDL4->glTF Exporter"
+reason = "Frozen GLB generator string retained in v0.1 to preserve byte-identical payloads; rename scheduled for v0.2 with a new baseline."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "modkit/targets/gt7/mdl4_builder.py"
+rules = ["long-hex"]
+match = "2300230020012122000200000028230020012122000000000028230000000000"
+reason = "ZERO_BONE_P138 32-byte (64-hex) p138 return-stub bytes retained for v0.1 byte parity; code comment cites official 0-bone 4LDM wheel binaries, but no source sample or derivation record is in this repository; provenance unconfirmed, maintainer/legal confirmation and v0.2 parameterization pending."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "modkit/targets/gt7/compile_gt7.py"
+rules = ["long-hex"]
+match = "dmsdata/1e683cc48de38d7cea055f5801c54a505170ff28607b3cf81cd24e29b5254ea0.gpb"
+reason = "GPB_VFS_PATH is the GT7 v1.71 CUSA24769 in-game GPB4 archive path (dmsdata, 64-hex filename), not a key or local fingerprint; version-bound and frozen for v0.1 parity; v0.2 discovery/parameterization planned and legal review of publishing the path pending."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "modkit/targets/gt7/body_textures.py"
+rules = ["vehicle-specific-text"]
+reason = "Frozen v0.1 per-vehicle body-atlas branches (primary map/color/size, tint, wheel-arch cutout, detail/decal baking, splitter-glow omission) retained for byte parity; documented in PROVENANCE.md under Frozen constants and template fragments; v0.2 moves them to pack parameters."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "modkit/targets/gt7/mdl4_compiler.py"
+rules = ["vehicle-specific-text"]
+reason = "Frozen v0.1 per-vehicle material-routing branches (canopy roof, additive splitter glow, baked wiper-base decal) retained for byte parity; documented in PROVENANCE.md under Frozen constants and template fragments; v0.2 moves them to pack parameters."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "modkit/tests/test_unit_imports.py"
+rules = ["absolute-drive-path", "forbidden-identifier", "private-boundary"]
+reason = "Boundary audit test enumerates forbidden import/token strings as negative samples; no private code or paths are read."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "modkit/tests/test_vfs.py"
+rules = ["absolute-drive-path"]
+reason = "Reviewed public-vfs candidate includes 'C:/v' as an invalid synthetic path vector; no local filesystem access."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "modkit/targets/gt7/batch_volume.py"
+rules = ["legacy-encrypted-vfs-api"]
+reason = "Public plaintext PVFS preview assembly calls the reviewed candidate's plaintext delta-volume builder with no key/encryption arguments; provenance and self-disclosed limitations are recorded in PROVENANCE.md."
+reviewer = "DarkLink"
+date = "2026-12-21"
+
+[[allow]]
+path = "modkit/targets/gt7/compile_gt7.py"
+rules = ["legacy-encrypted-vfs-api"]
+reason = "Public plaintext PVFS preview assembly calls the reviewed candidate's plaintext delta-volume builder with no key/encryption arguments; provenance and self-disclosed limitations are recorded in PROVENANCE.md."
+reviewer = "DarkLink"
+date = "2026-12-21"

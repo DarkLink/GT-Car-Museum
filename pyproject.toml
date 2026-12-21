@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gt-car-museum"
+version = "0.1.0"
+description = "Plaintext GT5-to-GT7 vehicle conversion pipeline and format tools"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = { text = "GPL-2.0-only" }
+authors = [{ name = "DarkLink", email = "3962687+DarkLink@users.noreply.github.com" }]
+maintainers = [{ name = "DarkLink", email = "3962687+DarkLink@users.noreply.github.com" }]
+keywords = ["gran-turismo", "gt5", "gt7", "modding", "conversion", "plaintext"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "License :: OSI Approved :: GNU General Public License v2 (GPLv2)",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Graphics :: 3D Modeling",
+]
+dependencies = [
+    "crcmod>=1.7",
+    "numpy>=1.26",
+    "Pillow>=10",
+    "pyzstd>=0.16",
+    "texture2ddecoder>=1.0.6",
+]
+
+[project.optional-dependencies]
+dev = ["ruff>=0.6"]
+
+[project.scripts]
+modkit = "modkit.cli:main"
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["modkit*"]
+
+[tool.setuptools.package-data]
+modkit = ["targets/gt7/*.json"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"

@@ -1,0 +1,13 @@
+{
+  "pack_id": "example",
+  "schema_version": "0.1",
+  "visibility": "PUBLIC EXAMPLE - SYNTHETIC ONLY",
+  "note": "Empty/synthetic pack illustrating the manifest format; contains no vehicle text or reference data.",
+  "files": [
+    "sample.json"
+  ],
+  "files_sha256": {
+    "sample.json": "986ab459d08475c03cb1d08c6892e1408a411a37988f5b1dcaeac79b44c1d96d"
+  },
+  "content_sha256": "705ab775fca24cbd8cb3a4eb8f252bc813a5e4e2c5006e2e8df25c64e6f9a325"
+}

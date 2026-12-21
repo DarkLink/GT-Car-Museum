@@ -1,0 +1,2635 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 DarkLink (https://github.com/DarkLink/)
+"""
+Compile GT5 Museum Vehicle IR 3D geometry (glTF 2.0 .glb) and CAR5 metadata
+into valid GT7 MDL4 (4LDM v0x25) body/wheel models and CAR5 info files.
+
+Design notes:
+- Uses clean single-stream (stream=0), embedded (voff!=0), triangle-list (et=0)
+  template slots inside a verified GT7 MDL4 donor container (e.g. car/0001/0102).
+- Collapses all unused donor exterior meshes (GTBE_BODY & GTBE_SS_BODY, plus
+  donor FIX1..FIX4 / NONBLUR / BLUR wheel meshes) by zeroing draw range counts,
+  so zero donor exterior geometry remains while preserving interior/cockpit meshes.
+- Translates wheel-origin GTM_SUSPENSION_{FL,FR,RL,RR} brake/caliper submeshes from
+  local (0,0,0) to each corner's real axle/tread/hub coordinate so brake hardware
+  sits inside the four wheels rather than floating at the origin.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import struct
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from modkit.formats.gt7 import mdl4 as gt7_mdl4, txs3 as gt7_txs3
+
+
+# Release policy from Round #5. See race_sizes.py for native distribution.
+PROJECT_RACE_BODY_BUDGET = 14_500_000
+
+
+def align_up(value: int, align: int) -> int:
+    return (value + align - 1) & ~(align - 1)
+
+
+def _read_accessor(g: dict, bin_data: bytes, acc_idx: int) -> np.ndarray:
+    acc = g['accessors'][acc_idx]
+    bv = g['bufferViews'][acc['bufferView']]
+    off = bv.get('byteOffset', 0) + acc.get('byteOffset', 0)
+    count = acc['count']
+    ctype = acc['componentType']
+    tp = acc['type']
+    ncomp = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4}[tp]
+    dtype_map = {
+        5121: np.uint8,
+        5123: np.uint16,
+        5125: np.uint32,
+        5126: np.float32,
+    }
+    dt = dtype_map[ctype]
+    byte_stride = bv.get('byteStride', 0)
+    elem_bytes = np.dtype(dt).itemsize * ncomp
+    if byte_stride and byte_stride != elem_bytes:
+        raw = np.frombuffer(bin_data, dtype=np.uint8, count=count * byte_stride, offset=off).reshape(count, byte_stride)
+        arr = raw[:, :elem_bytes].copy().view(dt).reshape(count, ncomp)
+    else:
+        arr = np.frombuffer(bin_data, dtype=dt, count=count * ncomp, offset=off).reshape(count, ncomp).copy()
+    return arr[:, 0] if ncomp == 1 else arr
+
+
+def _compute_smooth_normals(pos: np.ndarray, idx: np.ndarray) -> np.ndarray:
+    tris = idx.reshape(-1, 3)
+    p0, p1, p2 = pos[tris[:, 0]], pos[tris[:, 1]], pos[tris[:, 2]]
+    fn = np.cross(p1 - p0, p2 - p0)
+    vn = np.zeros_like(pos, dtype=np.float32)
+    np.add.at(vn, tris[:, 0], fn)
+    np.add.at(vn, tris[:, 1], fn)
+    np.add.at(vn, tris[:, 2], fn)
+    lens = np.linalg.norm(vn, axis=1, keepdims=True)
+    return np.where(lens > 1e-6, vn / np.maximum(lens, 1e-6), np.array([[0.0, 1.0, 0.0]], dtype=np.float32))
+
+
+def _compute_tangents(pos: np.ndarray, normals: np.ndarray, uvs: np.ndarray, idx: np.ndarray) -> np.ndarray:
+    tris = idx.reshape(-1, 3)
+    p0, p1, p2 = pos[tris[:, 0]].astype(np.float64), pos[tris[:, 1]].astype(np.float64), pos[tris[:, 2]].astype(np.float64)
+    uv_clean = np.clip(np.nan_to_num(uvs, nan=0.0, posinf=0.0, neginf=0.0), -1e4, 1e4).astype(np.float64)
+    uv0, uv1, uv2 = uv_clean[tris[:, 0]], uv_clean[tris[:, 1]], uv_clean[tris[:, 2]]
+    e1 = p1 - p0
+    e2 = p2 - p0
+    du1 = uv1[:, 0] - uv0[:, 0]
+    dv1 = uv1[:, 1] - uv0[:, 1]
+    du2 = uv2[:, 0] - uv0[:, 0]
+    dv2 = uv2[:, 1] - uv0[:, 1]
+    det = du1 * dv2 - du2 * dv1
+    safe = np.abs(det) > 1e-8
+    inv_det = np.where(safe, 1.0 / np.where(safe, det, 1.0), 0.0)
+    t_tri = (e1 * dv2[:, None] - e2 * dv1[:, None]) * inv_det[:, None]
+    tan = np.zeros(pos.shape, dtype=np.float64)
+    np.add.at(tan, tris[:, 0], t_tri)
+    np.add.at(tan, tris[:, 1], t_tri)
+    np.add.at(tan, tris[:, 2], t_tri)
+    n64 = normals.astype(np.float64)
+    tan = tan - n64 * np.sum(tan * n64, axis=1, keepdims=True)
+    lens = np.linalg.norm(tan, axis=1, keepdims=True)
+    alt = np.where(np.abs(n64[:, 1:2]) < 0.9, np.array([[0.0, 1.0, 0.0]]), np.array([[1.0, 0.0, 0.0]]))
+    fallback = np.cross(alt, n64)
+    fb_len = np.linalg.norm(fallback, axis=1, keepdims=True)
+    fallback = fallback / np.maximum(fb_len, 1e-6)
+    return np.where(lens > 1e-5, tan / np.maximum(lens, 1e-6), fallback).astype(np.float32)
+
+
+def _pack_snorm_10_10_10_2(normals: np.ndarray, set_w_neg1: bool = True) -> np.ndarray:
+    q = np.clip(np.rint(normals * 511.0), -511, 511).astype(np.int32).astype(np.uint32)
+    packed = (q[:, 0] & 0x3FF) | ((q[:, 1] & 0x3FF) << 10) | ((q[:, 2] & 0x3FF) << 20)
+    if set_w_neg1:
+        packed |= np.uint32(0xC0000000)
+    return packed.astype(np.uint32)
+
+
+def pack_vertices_for_fvf(
+    fvf: gt7_mdl4.FvfFormat,
+    pos: np.ndarray,
+    normals: np.ndarray,
+    uvs: np.ndarray,
+    indices: np.ndarray,
+    *,
+    r2_legacy_pack: bool = False,
+) -> bytes:
+    """Pack vertices dynamically into a single-stream (stream==0) GT7 FvfFormat buffer."""
+    if any(a.stream != 0 for a in fvf.attrs):
+        raise ValueError('pack_vertices_for_fvf requires single-stream (stream=0) FVF')
+    nv = len(pos)
+    stride = fvf.stride1
+    buf = np.zeros((nv, stride), dtype=np.uint8)
+    tan = _compute_tangents(pos, normals, uvs, indices)
+
+    for attr in fvf.attrs:
+        off = attr.offset
+        nm = attr.name
+        dt = attr.dtype
+        cnt = attr.count
+
+        if nm == 'position':
+            if dt == 6:
+                buf[:, off : off + 12] = pos.astype(np.float32).view(np.uint8).reshape(nv, 12)
+            elif dt == 7:
+                buf[:, off : off + 6] = pos.astype(np.float16).view(np.uint8).reshape(nv, 6)
+            else:
+                raise ValueError(f'Unsupported position dtype {dt}')
+        elif nm == 'normal':
+            if dt == 9:
+                pk = _pack_snorm_10_10_10_2(normals, set_w_neg1=not r2_legacy_pack)
+                buf[:, off : off + 4] = pk.view(np.uint8).reshape(nv, 4)
+            elif dt == 6:
+                buf[:, off : off + 12] = normals.astype(np.float32).view(np.uint8).reshape(nv, 12)
+            else:
+                raise ValueError(f'Unsupported normal dtype {dt}')
+        elif nm in ('tangent1', 'tangent2'):
+            if dt == 0 and cnt == 4:
+                s8 = np.empty((nv, 4), dtype=np.int8)
+                s8[:, :3] = np.clip(np.rint(tan * 127.0), -127, 127).astype(np.int8)
+                s8[:, 3] = 127
+                buf[:, off : off + 4] = s8.view(np.uint8)
+        elif nm in ('map1', 'map2'):
+            if dt == 6 and cnt == 2:
+                buf[:, off : off + 8] = uvs.astype(np.float32).view(np.uint8).reshape(nv, 8)
+            elif dt == 3 and cnt == 2 and attr.norm:
+                u16 = np.clip(np.rint(np.mod(uvs, 1.0) * 65535.0), 0, 65535).astype(np.uint16)
+                buf[:, off : off + 4] = u16.view(np.uint8)
+        elif nm == 'map1map2':
+            if dt == 6 and cnt == 4:
+                uv4 = np.concatenate([uvs, uvs], axis=1).astype(np.float32)
+                buf[:, off : off + 16] = uv4.view(np.uint8).reshape(nv, 16)
+        elif nm == 'map2damageData' and not r2_legacy_pack:
+            if dt == 6 and cnt == 3:
+                uv3 = np.column_stack([uvs[:, 0], uvs[:, 1], np.zeros(nv, dtype=np.float32)]).astype(np.float32)
+                buf[:, off : off + 12] = uv3.view(np.uint8).reshape(nv, 12)
+        elif nm in ('B1G1R1', 'R1'):
+            if not r2_legacy_pack and dt == 7 and nm == 'B1G1R1' and cnt == 3:
+                ao = np.tile(np.array([0.25, 0.85, 0.50], dtype=np.float16), (nv, 1))
+                buf[:, off : off + 6] = ao.view(np.uint8).reshape(nv, 6)
+            elif dt == 7:
+                ones = np.ones((nv, cnt), dtype=np.float16)
+                buf[:, off : off + cnt * 2] = ones.view(np.uint8).reshape(nv, cnt * 2)
+            elif dt == 1:
+                buf[:, off : off + cnt] = 255 if attr.norm else 1
+            elif dt == 6:
+                ones = np.ones((nv, cnt), dtype=np.float32)
+                buf[:, off : off + cnt * 4] = ones.view(np.uint8).reshape(nv, cnt * 4)
+        elif nm == 'dirtUVDensity':
+            if dt == 1:
+                buf[:, off : off + cnt] = 64
+        elif nm == 'damageData':
+            # leave 0.0
+            pass
+        elif nm == 'lightIdxs':
+            # leave 0
+            pass
+        elif nm == 'colorSet1':
+            if dt == 7:
+                ones = np.ones((nv, cnt), dtype=np.float16)
+                buf[:, off : off + cnt * 2] = ones.view(np.uint8).reshape(nv, cnt * 2)
+            elif dt == 1:
+                buf[:, off : off + cnt] = 255 if attr.norm else 1
+
+    return buf.tobytes()
+
+
+def _window_surface(name):
+    parts = name.upper().split('|')
+    return ('OUTSIDE_WINDOW_GLASS' in parts or 'GRASS' in parts
+            or any(t.startswith(('FRONT_GRASS_', 'REAR_GRASS', 'SIDE_GRASS')) for t in parts)
+            or ('GLASS' in parts and any(t.startswith(('FRONT_GLASS', 'LEFT_SIDE_DOOR', 'RIGHT_SIDE_DOOR'))
+                                         for t in parts)))
+
+
+def _atlas_uv(uv):
+    # Preserve the edges of decals with a small UV bleed across the unit square.
+    uv = np.where(np.isfinite(uv) & (np.abs(uv) < 4096), uv, 0.)
+    # Some signed fixed-point islands encode the full rectangle at 0x4000.
+    # Require both exact end codes on both axes, allowing only small seam bleed.
+    if (np.all(uv >= -.015625) and np.all(uv <= .515625)
+            and (uv == 0).any(axis=0).all() and (uv == .5).any(axis=0).all()
+            and np.all(uv * 32768 == np.rint(uv * 32768))):
+        uv = uv * 2.
+    bounded = (uv.min(axis=0) >= -.0625) & (uv.max(axis=0) <= 1.0625)
+    wrapped = np.where((uv >= 0) & (uv <= 1), uv, np.mod(uv, 1.))
+    return np.where(bounded, np.clip(uv, 0., 1.), wrapped).astype(np.float32)
+
+
+def _decal_uv(uv):
+    if (uv.min() >= -.1 and .48 <= uv.max() <= .6
+            and np.all(uv * 32768 == np.rint(uv * 32768))):
+        return np.clip(uv * 2., 0., 1.)
+    return _atlas_uv(uv)
+
+
+def _classify_gt5_material(shader_name: str, base_color: Sequence[float]) -> str:
+    sh = shader_name.lower()
+    if 'decalalpha' in sh or 'glass' in sh or 'window' in sh:
+        return 'glass'
+    if base_color and len(base_color) >= 3 and base_color[0] > 0.8 and base_color[1] < 0.2 and base_color[2] < 0.2:
+        return 'red_accent'
+    if 'cadd' in sh:
+        return 'light'
+    if 'shadow' in sh or 'carbon' in sh or 'black' in sh or 'rubber' in sh:
+        return 'dark_trim'
+    if 'cbaseenv' in sh:
+        if (base_color and base_color[0] < 0.7) or any(tok in sh for tok in ('env5', 'env7')):
+            return 'metal_chrome'
+        return 'paint'
+    if 'cbase' in sh:
+        if base_color and max(base_color[:3]) < 0.25:
+            return 'dark_trim'
+        return 'paint'
+    if 'env' in sh:
+        if base_color and (base_color[0] < 0.7 or (len(base_color) >= 4 and base_color[3] < 0.9)):
+            return 'metal_chrome'
+        return 'glass'
+    if 'flex' in sh or 'reflectcolorshift' in sh or sh == '' or 'steeringshader' in sh:
+        if base_color and max(base_color[:3]) < 0.25:
+            return 'dark_trim'
+        return 'paint'
+    return 'dark_trim'
+
+
+def _suspension_corner_offset(
+    mesh_name: str,
+    pts: np.ndarray,
+    front_z: float,
+    rear_z: float,
+    half_tread_f: float,
+    half_tread_r: float,
+    hub_y: float,
+) -> Optional[np.ndarray]:
+    if '|GTM_SUSPENSION_' not in mesh_name:
+        return None
+    cx = abs(float(pts[:, 0].mean()))
+    if 'GTM_SUSPENSION_FL' in mesh_name:
+        return np.array([max(0.0, half_tread_f - cx - 0.06), hub_y, front_z], dtype=np.float32)
+    if 'GTM_SUSPENSION_FR' in mesh_name:
+        return np.array([-max(0.0, half_tread_f - cx - 0.06), hub_y, front_z], dtype=np.float32)
+    if 'GTM_SUSPENSION_RL' in mesh_name:
+        return np.array([max(0.0, half_tread_r - cx - 0.06), hub_y, rear_z], dtype=np.float32)
+    if 'GTM_SUSPENSION_RR' in mesh_name:
+        return np.array([-max(0.0, half_tread_r - cx - 0.06), hub_y, rear_z], dtype=np.float32)
+    return None
+
+
+def load_glb_buckets(
+    glb_path: str,
+    materials_json_path: Optional[str] = None,
+    front_z: float = -1.35,
+    rear_z: float = 1.35,
+    half_tread_f: float = 0.80,
+    half_tread_r: float = 0.80,
+    hub_y: float = 0.30,
+    *,
+    raw_uvs: bool = False,
+    atlas=None,
+) -> Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """
+    Load glTF 2.0 .glb into merged material buckets:
+    bucket_name -> (positions (N,3), normals (N,3), uvs (N,2), indices (M,)).
+    """
+    with open(glb_path, 'rb') as stream:
+        raw = stream.read()
+    jlen = struct.unpack_from('<I', raw, 12)[0]
+    g = json.loads(raw[20 : 20 + jlen])
+    bin_off = 20 + jlen + 8
+    bin_data = raw[bin_off:]
+
+    em_by_idx: Dict[int, dict] = {}
+    if materials_json_path and os.path.exists(materials_json_path):
+        with open(materials_json_path, encoding='utf-8') as stream:
+            mj = json.load(stream)
+        em_by_idx = {e['mat_index']: e for e in mj.get('exterior_materials', [])}
+
+    g_mats = g.get('materials', [])
+    wiper_base = None
+    buckets: Dict[str, List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = {}
+
+    if getattr(atlas, 'paired_tail', False):
+        # Only use the emissive shader with an explicit matching release state.
+        # A standalone ON overlay still uses the verified diffuse brake switch.
+        modes = set()
+        for mesh in g['meshes']:
+            name = mesh.get('name', '')
+            if ('GT5_CUSTOM_C_' in name or 'GT_WING_' in name.upper()
+                    or ('|GT_NIGHT|' in name and not atlas.night)
+                    or (atlas.night and ('|GT_DAY|' in name or '|GT_DAYTIME|' in name))):
+                continue
+            modes.update(k for k in ('ON', 'OFF') if f'|GT_BRAKE_{k}|' in name)
+        atlas.native_tail = atlas.source_tail = modes == {'ON', 'OFF'}
+    lighting = hasattr(atlas,'source_root')
+    if lighting:
+        from modkit.targets.gt7 import source_lights
+        atlas.light_groups = {}
+    if hasattr(atlas, 'routes') or hasattr(atlas, 'brake_states'):
+        atlas.routes = []
+    for mesh in g.get('meshes', []):
+        mname = mesh.get('name', '')
+        record = {'path': mname, 'route': 'empty'}
+        if hasattr(atlas, 'routes'):
+            atlas.routes.append(record)
+        if materials_json_path is not None:
+            up_name = mname.upper()
+            if hasattr(atlas, 'axles') and '|GTM_DISK_' in up_name:
+                record['route'] = 'wheel_disc'
+                continue
+            if (getattr(atlas, 'source_uv', False) and getattr(atlas, 'window_glass', None) is False
+                    and _window_surface(up_name) and 'FRONT_GRASS_IN' in up_name):
+                atlas.deferred_windows.add(mname)
+                record['route'] = 'deferred_window'
+                continue
+            if getattr(atlas, 'source_uv', False) and '|GT_CUSTOM_' in up_name and '|OPTION_' in up_name:
+                continue
+            if 'GT5_CUSTOM_C_' in mname or 'GT_WING_' in up_name:
+                record['route'] = 'custom'
+                continue
+            if (lighting and '|GT_NIGHT|' in up_name and
+                    ('|GT_BRAKE_' not in up_name or hasattr(atlas,'brake_states'))
+                    and 'OC_ADD_' not in up_name):
+                pass
+            elif hasattr(atlas, 'brake_states'):
+                if atlas.night and ('|GT_DAYTIME|' in mname or '|GT_DAY|' in mname):
+                    record['route'] = 'day_only'
+                    continue
+                if not atlas.night and '|GT_NIGHT|' in mname:
+                    record['route'] = 'night_only'
+                    continue
+            elif '|GT_NIGHT|' in mname or '|GT_BRAKE_ON|' in mname:
+                record['route'] = 'night_only' if '|GT_NIGHT|' in mname else 'race_brake_only'
+                continue
+        for prim in mesh.get('primitives', []):
+            attrs = prim['attributes']
+            pos = _read_accessor(g, bin_data, attrs['POSITION']).astype(np.float32)
+            idx = _read_accessor(g, bin_data, prim['indices']).astype(np.uint32).reshape(-1)
+            tri_len = (len(idx) // 3) * 3
+            idx = idx[:tri_len]
+            if len(idx) < 3:
+                continue
+
+            # Reposition origin-local GTM_SUSPENSION_{FL,FR,RL,RR} calipers/discs into the 4 wheel wells
+            shift = _suspension_corner_offset(mname, pos, front_z, rear_z, half_tread_f, half_tread_r, hub_y)
+            mirror_x = False
+            if shift is not None and hasattr(atlas, 'axles'):
+                from modkit.targets.gt7.brake_surfaces import wheel_origins
+                if not hasattr(atlas,'origins'):
+                    atlas.origins = wheel_origins(atlas.source_root,atlas.axles,
+                                                  (front_z,rear_z,half_tread_f,half_tread_r))
+                tag, = [t[-2:] for t in mname.split('|') if t.startswith('GTM_SUSPENSION_')]
+                shift = atlas.origins[tag]
+                pos = pos + shift
+                record['fixed_origin'] = shift.tolist()
+            elif shift is not None:
+                # GT5 right-side brake disc clones sometimes store +X vertices; mirror X onto -X side cleanly
+                if ('GTM_SUSPENSION_FR' in mname or 'GTM_SUSPENSION_RR' in mname) and float(pos[:, 0].min()) >= 0.0:
+                    pos[:, 0] = -pos[:, 0]
+                    mirror_x = True
+                pos = pos + shift[None, :]
+
+            if 'NORMAL' in attrs:
+                nrm = _read_accessor(g, bin_data, attrs['NORMAL']).astype(np.float32)
+                if mirror_x:
+                    nrm[:, 0] = -nrm[:, 0]
+            else:
+                nrm = _compute_smooth_normals(pos, idx)
+
+            if mirror_x:
+                tris = idx.reshape(-1, 3)[:, ::-1].reshape(-1)
+                idx = tris.astype(np.uint32)
+
+            if 'TEXCOORD_0' in attrs:
+                uv = _read_accessor(g, bin_data, attrs['TEXCOORD_0']).astype(np.float32)
+                if getattr(atlas, 'source_uv', False):
+                    from modkit.targets.gt7.source_surfaces import fixed_sheet
+                    original_uv = uv
+                    uv = uv*2 if fixed_sheet(uv) else uv
+                elif not raw_uvs:
+                    uv = np.where(np.isfinite(uv) & (np.abs(uv) <= 8.0), uv, 0.0).astype(np.float32)
+                    uv = np.mod(uv, 1.0).astype(np.float32)
+            else:
+                uv = np.zeros((len(pos), 2), dtype=np.float32)
+
+            if materials_json_path is None:
+                bucket = 'all'
+            else:
+                gi = prim.get('material', -1)
+                gm_name = g_mats[gi].get('name', '') if 0 <= gi < len(g_mats) else ''
+                orig_mi = int(gm_name.split('_')[1]) if gm_name.startswith('mat_') and gm_name.split('_')[1].isdigit() else -1
+                em = em_by_idx.get(orig_mi, {})
+                sh_name = (em.get('shader_ref') or {}).get('name', gm_name)
+                bcol = em.get('base_color', [1.0, 1.0, 1.0, 1.0])
+                record.update(material=orig_mi, shader=sh_name, triangles=len(idx)//3)
+                bucket = _classify_gt5_material(sh_name, bcol)
+                if getattr(atlas, 'source_uv', False) and 0 <= gi < len(g_mats):
+                    # GT5 decal sheets also use half-scale islands without exact
+                    # endpoints. Include sticker surfaces using diffuse only.
+                    if ('TEXCOORD_0' in attrs and (
+                            (em.get('shader_ref') or {}).get('source_decal')
+                            or '_STK_' in sh_name.upper() or '|DECAL|' in up_name)):
+                        if original_uv.min() >= -.1 and .48 <= original_uv.max() <= .6:
+                            uv = _decal_uv(original_uv)
+                    # Preserve actual diffuse bindings even on named carbon or trim shaders.
+                    if g_mats[gi].get('extras', {}).get('gt5_diffuse') is not None and bucket != 'glass':
+                        bucket = 'paint'
+                if getattr(atlas, 'window_glass', False) and any(
+                        token in {'GLASS', 'GRASS', 'TRANSPARENCY_GLASS', 'OUTSIDE_WINDOW_GLASS'}
+                        or token.startswith(('FRONT_GRASS_OUT', 'FRONT_GRASS_IN'))
+                        for token in up_name.split('|')):
+                    bucket = 'glass'
+
+                if getattr(atlas, 'source_uv', False) and _window_surface(up_name):
+                    bucket = 'glass'
+                # The lower LOD may flatten Transparency_Glass into the
+                # shape name instead of retaining a parent group.
+                if getattr(atlas, 'source_uv', False) and ('|LIGHT|GLASS|' in up_name or (
+                        '|TRANSPARENCY_GLASS_' in up_name and pos[:,2].min()>0
+                        and not (em.get('shader_ref') or {}).get('samplers'))):
+                    bucket = 'lens'
+                if (hasattr(atlas,'axles') and bucket == 'metal_chrome' and sh_name.lower().startswith('cbaseenv')
+                        and g_mats[gi].get('extras',{}).get('gt5_diffuse') is not None
+                        and 'alphaMapSampler' in em.get('shader_ref',{}).get('samplers',{})
+                        and atlas._read(g_mats[gi]['extras']['gt5_diffuse']).height > 4):
+                    bucket = 'paint'
+                if hasattr(atlas, 'brake_states') and ('|GT_BRAKE_ON|' in mname or '|GT_BRAKE_OFF|' in mname):
+                    branch = int('|GT_BRAKE_ON|' in mname)
+                    if lighting and '|GT_NIGHT|' in up_name:
+                        tid = g_mats[gi]['extras']['gt5_diffuse']
+                        if not hasattr(atlas,'night_tail'):
+                            atlas.night_tail = {}
+                        if branch in atlas.night_tail:
+                            raise ValueError('Multiple night brake cards')
+                        atlas.night_tail[branch] = (tid,(pos,nrm,uv,idx))
+                        record.update(route='night_brake' if branch else 'night_marker',texture=tid)
+                        continue
+                    if branch in atlas.brake_states:
+                        raise ValueError('Multiple brake surfaces need an explicit merge')
+                    tid = g_mats[gi]['extras']['gt5_diffuse']
+                    if branch and getattr(atlas, 'source_tail', False):
+                        atlas.tail_image = atlas._read(tid)
+                        record['texture'] = tid
+                    else:
+                        uv, idx = atlas.map_mesh(tid, pos, uv, idx, front_z)
+                    record['route'] = 'brake_on' if branch else 'brake_off'
+                    atlas.brake_states[branch] = (pos, nrm, uv, idx)
+                    continue
+                if atlas and atlas.canopy and orig_mi in (15, 16):
+                    if bucket != 'glass' or g_mats[gi]['extras']['gt5_diffuse'] != 12:
+                        raise ValueError('Unexpected Furai roof material')
+                    bucket = 'paint'
+                # Furai's GT_DAY glow is an additive overlay on top of the
+                # carbon splitter. An opaque GT7 lamp turns it into a white
+                # panel. Leave the actual splitter and other lights intact.
+                if atlas and atlas.omit_splitter_glow and '|GT_DAY|Furai_H1_OC_Add_pPlane23|' in mname:
+                    if (sh_name != 'CAdd' or g_mats[gi]['extras']['gt5_diffuse'] != 5
+                            or len(idx) != 48 * 3 or pos[:, 1].max() > .10 or pos[:, 2].max() > -2):
+                        raise ValueError('Unexpected Furai splitter glow geometry')
+                    record['route'] = 'unresolved_additive'
+                    continue
+                if atlas and atlas.finishing and atlas.dome and orig_mi == 22:
+                    if len(idx) != 15 or g_mats[gi]['extras']['gt5_diffuse'] != 12:
+                        raise ValueError('Unexpected wiper base decal')
+                    record['route'] = 'baked_decal'
+                    wiper_base = (pos, uv, idx)
+                    continue
+                if orig_mi in getattr(atlas,'panel_slots',()):
+                    if bucket != 'paint':
+                        raise ValueError('Solid paint material in non-opaque pass')
+                    bucket = 'factory'
+                if atlas is not None and bucket == 'paint':
+                    tid = g_mats[gi].get('extras', {}).get('gt5_diffuse') if 0 <= gi < len(g_mats) else None
+                    cabin = getattr(atlas, 'separate_cabin', False) and atlas.cabin_surface(mname)
+                    if (lighting and tid is not None and 'TEXCOORD_0' in attrs
+                            and (((em.get('shader_ref') or {}).get('front_lamp_alpha') and pos[:,2].max()<0)
+                                 or ((em.get('shader_ref') or {}).get('rear_cover') and pos[:,2].min()>0))):
+                        faces = idx.reshape(-1,3)
+                        clear = source_lights.cover_faces(atlas._read(tid),original_uv,idx,
+                                                          trim=bool(em['shader_ref'].get('rear_cover')))
+                        if clear.any():
+                            ids, remap = np.unique(faces[clear].ravel(),return_inverse=True)
+                            buckets.setdefault('lens',[]).append(
+                                (pos[ids],nrm[ids],original_uv[ids],remap.astype(np.uint32)))
+                            record['lens_triangles'] = int(clear.sum())
+                            record.update(route='lens',emitted_triangles=int(clear.sum()))
+                            if clear.all():
+                                continue
+                            ids, remap = np.unique(faces[~clear].ravel(),return_inverse=True)
+                            pos,nrm,uv,original_uv,idx = (pos[ids],nrm[ids],uv[ids],original_uv[ids],
+                                                         remap.astype(np.uint32))
+                    if (not cabin and tid is not None and tid == getattr(atlas, 'weave_id', None)
+                            and 'TEXCOORD_0' in attrs):
+                        if not np.isfinite(original_uv).all():
+                            raise ValueError('Invalid repeat coordinates')
+                        bucket, uv = 'weave', original_uv
+                    else:
+                        if getattr(atlas,'source_uv',False) and tid is not None:
+                            pos,nrm,uv,idx = atlas.chart(tid,(pos,nrm,uv,idx))
+                            uv = np.clip(uv,0.,1.)
+                            record['texture'] = tid
+                        uv, idx = atlas.map_mesh(tid, pos, uv, idx, front_z)
+                    if not len(idx):
+                        continue
+
+            if (lighting and getattr(atlas,'native_lod',False) and not atlas.window_glass
+                    and (em.get('shader_ref') or {}).get('tail_control')
+                    and pos[:,2].min()>0 and bucket=='paint'):
+                bucket = 'tail'
+            if lighting:
+                role = source_lights.classify(mname,em.get('shader_ref') or {},pos)
+                if role:
+                    if bucket not in ('paint','factory'):
+                        uv,idx = atlas.map_mesh(None,pos,uv,idx,front_z)
+                    if bucket == 'factory':
+                        raise ValueError('Lamp requires body colour')
+                    record['route'] = 'light_'+role
+                    atlas.light_groups.setdefault(role,{})[len(atlas.routes)] = (pos,nrm,uv,idx)
+                    continue
+            if (getattr(atlas, 'separate_cabin', False) and atlas.cabin_surface(mname)
+                    and bucket not in ('glass','weave','lens','factory','tail')):
+                if bucket != 'paint':
+                    uv, idx = atlas.map_mesh(None, pos, uv, idx, front_z)
+                bucket = 'cabin'
+            record.update(route=bucket, emitted_triangles=len(idx)//3+record.get('lens_triangles',0))
+            buckets.setdefault(bucket, []).append((pos, nrm, uv, idx))
+
+    merged: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    for bname, parts in buckets.items():
+        all_p, all_n, all_u, all_i = [], [], [], []
+        vbase = 0
+        for p, n, u, i in parts:
+            all_p.append(p)
+            all_n.append(n)
+            all_u.append(u)
+            all_i.append(i + vbase)
+            vbase += len(p)
+        merged[bname] = (
+            np.concatenate(all_p, axis=0).astype(np.float32),
+            np.concatenate(all_n, axis=0).astype(np.float32),
+            np.concatenate(all_u, axis=0).astype(np.float32),
+            np.concatenate(all_i, axis=0).astype(np.uint32),
+        )
+    if wiper_base is not None:
+        atlas.bake_wiper_base(merged['paint'], wiper_base)
+    return merged
+
+
+def _patch_mesh_entry_with_buffers(
+    buf: bytearray,
+    mesh_tbl: int,
+    mesh_idx: int,
+    fvfs: List[gt7_mdl4.FvfFormat],
+    pos: np.ndarray,
+    nrm: np.ndarray,
+    uv: np.ndarray,
+    idx: np.ndarray,
+    existing_vb_ib: Optional[Tuple[int, int, int, int]] = None,
+    *,
+    patch_lod_and_bbox: bool = True,
+    r2_legacy_pack: bool = False,
+) -> Tuple[int, int, int, int]:
+    """
+    Append packed VB+IB for (pos, nrm, uv, idx) at end of buf (or reuse existing_vb_ib)
+    and patch mesh[mesh_idx]'s ptr3 and ptr4 cleanly.
+    """
+    base = mesh_tbl + mesh_idx * 0x80
+    fvf_idx = struct.unpack_from('<I', buf, base + 8)[0]
+    u14 = struct.unpack_from('<I', buf, base + 0x38)[0]
+    p3, p4 = struct.unpack_from('<QQ', buf, base + 0x70)
+    if p3 == 0 or p4 == 0:
+        raise RuntimeError(f'Mesh {mesh_idx} missing ptr3/ptr4')
+
+    nv = len(pos)
+    ni = len(idx)
+
+    if existing_vb_ib is None:
+        vb = pack_vertices_for_fvf(fvfs[fvf_idx], pos, nrm, uv, idx, r2_legacy_pack=r2_legacy_pack)
+        if nv <= 65535:
+            ib = idx.astype(np.uint16).tobytes()
+        else:
+            ib = idx.astype(np.uint32).tobytes()
+
+        pad1 = align_up(len(buf), 256) - len(buf)
+        if pad1:
+            buf.extend(b'\x00' * pad1)
+        voff = len(buf)
+        buf.extend(vb)
+
+        pad2 = align_up(len(buf), 256) - len(buf)
+        if pad2:
+            buf.extend(b'\x00' * pad2)
+        ioff = len(buf)
+        buf.extend(ib)
+        vsz, isz = len(vb), len(ib)
+    else:
+        voff, ioff, vsz, isz = existing_vb_ib
+
+    orig_unk = struct.unpack_from('<I', buf, p3 + 12)[0]
+    struct.pack_into('<IIIIIIQQ', buf, p3, nv, nv, ni, orig_unk, vsz, isz, voff, ioff)
+
+    if patch_lod_and_bbox:
+        # Single-stream, one triangle range. Clear the old range metadata
+        # and secondary stream field together with the new draw descriptor.
+        if any(a.stream != 0 for a in fvfs[fvf_idx].attrs):
+            raise ValueError('Unexpected secondary stream in inline draw')
+        struct.pack_into('<II', buf, base + 0x18, 0, 0)
+        # Update mesh_tbl LOD0/LOD1 index counts (+0x30 = u12, +0x3C = u15) & single-range flags
+        struct.pack_into('<IIIIII', buf, base + 0x28, 4, 0x10000, ni, 4, 0x10000, ni)
+
+        # Update p0 (+0x58, 96 bytes = 8 bounding-box corners)
+        p0 = struct.unpack_from('<Q', buf, base + 0x58)[0]
+        if p0 != 0 and p0 + 96 <= len(buf) and len(pos) > 0:
+            x0, y0, z0 = [float(v) for v in pos.min(axis=0)]
+            x1, y1, z1 = [float(v) for v in pos.max(axis=0)]
+            corners = [
+                (x1, y1, z0), (x0, y1, z0), (x0, y1, z1), (x1, y1, z1),
+                (x1, y0, z0), (x0, y0, z0), (x0, y0, z1), (x1, y0, z1),
+            ]
+            for ci, (cx, cy, cz) in enumerate(corners):
+                struct.pack_into('<3f', buf, p0 + ci * 12, cx, cy, cz)
+
+    # Set draw range 0 to full triangle list (et = 0x00000000), zero any remaining ranges
+    n_ranges = max(1, (u14 & 0xFFFF) + ((u14 >> 16) & 0xFFFF))
+    struct.pack_into('<IIII', buf, p4, 0x00000000, 0, ni, 0)
+    for ri in range(1, n_ranges):
+        struct.pack_into('<IIII', buf, p4 + ri * 16, 0x00000000, 0, 0, 0)
+
+    return voff, ioff, vsz, isz
+
+
+def _collapse_mesh_ranges_r2(buf: bytearray, mesh_tbl: int, mesh_idx: int) -> None:
+    """Zero ALL 4 p4 draw-range words (including tess/subdiv flags and patch count) while preserving p3, u12/u15, and p0."""
+    base = mesh_tbl + mesh_idx * 0x80
+    u14 = struct.unpack_from('<I', buf, base + 0x38)[0]
+    p4 = struct.unpack_from('<Q', buf, base + 0x78)[0]
+    if p4 == 0:
+        return
+    n_ranges = max(1, (u14 & 0xFFFF) + ((u14 >> 16) & 0xFFFF))
+    for ri in range(n_ranges):
+        struct.pack_into('<4I', buf, p4 + ri * 16, 0, 0, 0, 0)
+
+
+_HIDDEN_MIN = (-0.08, 0.22, 0.45)
+_HIDDEN_MAX = (0.08, 0.32, 0.65)
+
+
+def _collapse_mesh_ranges(
+    buf: bytearray, mesh_tbl: int, mesh_idx: int, *,
+    patch_fvfs: Optional[List[gt7_mdl4.FvfFormat]] = None,
+) -> None:
+    base = mesh_tbl + mesh_idx * 0x80
+    u14 = struct.unpack_from('<I', buf, base + 0x38)[0]
+    p3, p4 = struct.unpack_from('<QQ', buf, base + 0x70)
+    n_ranges = max(1, (u14 & 0xFFFF) + (u14 >> 16))
+    if patch_fvfs is not None and p4:
+        # The race LOD VM still addresses unused meshes (including 787B
+        # wing endplates, mesh 24). Move their control points before
+        # clearing p3, while the original vertex count is still available.
+        ranges = struct.iter_unpack('<4I', buf[p4:p4 + n_ranges * 16])
+        if any(flags or patches for flags, _, _, patches in ranges):
+            _scale_mesh_in_place_to_bbox(buf, mesh_tbl, mesh_idx, patch_fvfs, _HIDDEN_MIN, _HIDDEN_MAX)
+        _collapse_mesh_ranges_r2(buf, mesh_tbl, mesh_idx)
+    elif p4:
+        # Preserve the original Round #10 encoding for reference builds.
+        for ri in range(n_ranges):
+            struct.pack_into('<II', buf, p4 + ri * 16 + 4, 0, 0)
+    struct.pack_into('<I', buf, base + 0x30, 0)
+    struct.pack_into('<I', buf, base + 0x3C, 0)
+    if p3 != 0 and p3 + 12 <= len(buf):
+        struct.pack_into('<III', buf, p3, 0, 0, 0)
+
+
+_PAINT_PALETTES: Dict[str, Dict[str, Tuple[Tuple[float, float, float], float, float]]] = {
+    'charcoal': {
+        'paint': ((0.055, 0.058, 0.065), 0.60, 0.30),
+        'metal_chrome': ((0.78, 0.80, 0.84), 1.0, 0.18),
+        'dark_trim': ((0.025, 0.025, 0.028), 0.10, 0.65),
+        'red_accent': ((0.80, 0.03, 0.02), 0.30, 0.25),
+        'glass': ((0.02, 0.025, 0.035), 0.0, 0.08),
+        'light': ((0.95, 0.90, 0.75), 0.20, 0.15),
+    },
+    'silver': {
+        'paint': ((0.68, 0.70, 0.74), 0.88, 0.20),
+        'metal_chrome': ((0.88, 0.90, 0.92), 1.0, 0.14),
+        'dark_trim': ((0.035, 0.035, 0.040), 0.10, 0.55),
+        'red_accent': ((0.75, 0.04, 0.03), 0.30, 0.25),
+        'glass': ((0.025, 0.03, 0.04), 0.0, 0.08),
+        'light': ((0.95, 0.75, 0.35), 0.20, 0.18),
+    },
+}
+
+
+def _unlink_p150_materials(buf: bytearray, mat_indices: set[int]) -> None:
+    """Remove material parameter bindings in p150 (sph_0_*/basicLight*) for active exterior materials."""
+    p150 = struct.unpack_from('<Q', buf, 0x150)[0]
+    if p150 == 0 or not mat_indices:
+        return
+    cnt150 = struct.unpack_from('<H', buf, p150)[0]
+    arr150 = struct.unpack_from('<Q', buf, p150 + 8)[0]
+    if arr150 == 0 or cnt150 == 0:
+        return
+    for i in range(cnt150):
+        eoff = arr150 + i * 0x20
+        _sp, code, _u1, tptr, _u2 = struct.unpack_from('<QIIQQ', buf, eoff)
+        tcnt = code >> 16
+        if tptr == 0 or tcnt == 0:
+            continue
+        recs = [bytes(buf[tptr + j * 16 : tptr + (j + 1) * 16]) for j in range(tcnt)]
+        kept = [rec for rec in recs if struct.unpack_from('<H', rec, 0)[0] not in mat_indices]
+        if len(kept) != tcnt:
+            buf[tptr : tptr + tcnt * 16] = b''.join(kept) + b'\x00' * ((tcnt - len(kept)) * 16)
+            struct.pack_into('<I', buf, eoff + 8, (len(kept) << 16) | (code & 0xFFFF))
+
+
+def _set_material_hq_pbr_0x67(
+    buf: bytearray,
+    mat_idx: int,
+    rgb: Tuple[float, float, float],
+    metallic: float,
+    roughness: float,
+    shared_tptr: int = 0x1F418,
+) -> None:
+    """Convert an FVF[0] HQ material slot to clean zero-car-texture mdw2=0x67 PBR without overflowing 0x58."""
+    hdr08 = struct.unpack_from('<I', buf, 0x08)[0]
+    mat_set_off = struct.unpack_from('<Q', buf, 0x100)[0]
+    p_mats = struct.unpack_from('<Q', buf, mat_set_off + 0x48)[0]
+    m_off = p_mats + mat_idx * 0x30
+    dws = struct.unpack_from('<12I', buf, m_off)
+    uptr = dws[6]
+    if uptr == 0 or uptr + 0x58 > hdr08:
+        raise ValueError(f'Material {mat_idx} invalid for 0x67 HQ PBR rewrite (uptr=0x{uptr:x}, hdr08=0x{hdr08:x})')
+    struct.pack_into('<4I', buf, m_off + 8, 0x67, 0x00020000, int(shared_tptr), 0)
+    buf[uptr : uptr + 0x40] = b'\x00' * 0x40
+    struct.pack_into(
+        '<6f', buf, uptr + 0x40,
+        float(rgb[0]), float(rgb[1]), float(rgb[2]), float(metallic), 0.60, float(roughness),
+    )
+
+
+def _set_material_hq_glass_0x72(
+    buf: bytearray,
+    mat_idx: int,
+    rgb: Tuple[float, float, float],
+    alpha: float = 0.60,
+    clear_rgb: Tuple[float, float, float] = (0.10, 0.12, 0.16),
+    clearcoat: float = 1.0,
+    reflectance: float = 0.75,
+    shared_tptr: int = 0x1F418,
+) -> None:
+    """Configure native transparent clearcoat glass shader mdw2=0x72 without overflowing 0x64."""
+    hdr08 = struct.unpack_from('<I', buf, 0x08)[0]
+    mat_set_off = struct.unpack_from('<Q', buf, 0x100)[0]
+    p_mats = struct.unpack_from('<Q', buf, mat_set_off + 0x48)[0]
+    m_off = p_mats + mat_idx * 0x30
+    dws = struct.unpack_from('<12I', buf, m_off)
+    uptr = dws[6]
+    if dws[2] != 0x72 or dws[3] != 0x00020001 or dws[4] != shared_tptr or uptr == 0 or uptr + 0x64 > hdr08:
+        raise ValueError(
+            f'Material {mat_idx} invalid for 0x72 glass rewrite '
+            f'(dw2=0x{dws[2]:x}, dw3=0x{dws[3]:x}, tptr=0x{dws[4]:x}, uptr=0x{uptr:x}, hdr08=0x{hdr08:x})'
+        )
+    buf[uptr : uptr + 0x40] = b'\x00' * 0x40
+    struct.pack_into(
+        '<9f', buf, uptr + 0x40,
+        float(alpha),
+        float(rgb[0]), float(rgb[1]), float(rgb[2]),
+        float(clear_rgb[0]), float(clear_rgb[1]), float(clear_rgb[2]),
+        float(clearcoat), float(reflectance),
+    )
+
+
+def _set_material_hq_pbr_0x00(
+    buf: bytearray,
+    mat_idx: int,
+    rgb: Tuple[float, float, float],
+    metallic: float,
+    roughness: float,
+) -> None:
+    """Configure native zero-texture mdw2=0x00 PBR slot without overflowing 0x14."""
+    hdr08 = struct.unpack_from('<I', buf, 0x08)[0]
+    mat_set_off = struct.unpack_from('<Q', buf, 0x100)[0]
+    p_mats = struct.unpack_from('<Q', buf, mat_set_off + 0x48)[0]
+    m_off = p_mats + mat_idx * 0x30
+    dws = struct.unpack_from('<12I', buf, m_off)
+    tc = (dws[3] >> 16) & 0xFF
+    sh = dws[3] & 0xFFFF
+    uptr = dws[6]
+    if dws[2] != 0x00 or tc != 0 or sh != 0 or uptr == 0 or uptr + 0x14 > hdr08:
+        raise ValueError(
+            f'Material {mat_idx} invalid for 0x00 PBR rewrite '
+            f'(dw2=0x{dws[2]:x}, tc={tc}, sh={sh}, uptr=0x{uptr:x}, hdr08=0x{hdr08:x})'
+        )
+    struct.pack_into('<5f', buf, uptr, float(rgb[0]), float(rgb[1]), float(rgb[2]), float(metallic), float(roughness))
+
+
+def _set_material_pbr_color(
+    buf: bytearray,
+    mat_idx: int,
+    rgb: Tuple[float, float, float],
+    roughness: float,
+    opaque_shader_dw2: int,
+    metallic: float = 1.0,
+) -> None:
+    """Convert a tc==0 MDL4 material to verified opaque PBR shader & write only its five declared floats."""
+    hdr08 = struct.unpack_from('<I', buf, 0x08)[0]
+    mat_set_off = struct.unpack_from('<Q', buf, 0x100)[0]
+    p_mats = struct.unpack_from('<Q', buf, mat_set_off + 0x48)[0]
+    m_off = p_mats + mat_idx * 0x30
+    dws = struct.unpack_from('<12I', buf, m_off)
+    tc = (dws[3] >> 16) & 0xFF
+    sh = dws[3] & 0xFFFF
+    uptr = dws[6]
+    layouts, = struct.unpack_from('<Q', buf, mat_set_off + 80)
+    size, = struct.unpack_from('<H', buf, layouts + 40 * opaque_shader_dw2 + 8)
+    # A sampler can start immediately after roughness. Never pad into the next material.
+    if size != 20 or tc != 0 or sh != 0 or uptr == 0 or uptr + size > hdr08:
+        raise ValueError(
+            f'Material {mat_idx} invalid for opaque PBR rewrite (tc={tc}, sh={sh}, uptr=0x{uptr:x}, hdr08=0x{hdr08:x})'
+        )
+    struct.pack_into('<I', buf, m_off + 8, int(opaque_shader_dw2))
+    struct.pack_into(
+        '<5f', buf, uptr,
+        float(rgb[0]), float(rgb[1]), float(rgb[2]), float(metallic), float(roughness),
+    )
+
+
+def _scale_mesh_in_place_to_bbox(
+    buf: bytearray,
+    mesh_tbl: int,
+    mesh_idx: int,
+    fvfs: List[gt7_mdl4.FvfFormat],
+    target_min: Sequence[float],
+    target_max: Sequence[float],
+    *,
+    xz_only: bool = False,
+    xz_margin: float = 1.0,
+) -> None:
+    """Scale native MDL4 mesh vertices in-place to target bounds, preserving winding, FVF attrs & inline voff."""
+    base = mesh_tbl + mesh_idx * 0x80
+    fvf_idx = struct.unpack_from('<I', buf, base + 8)[0]
+    p0 = struct.unpack_from('<Q', buf, base + 0x58)[0]
+    p3 = struct.unpack_from('<Q', buf, base + 0x70)[0]
+    if p3 == 0:
+        return
+    nv, _, _ni, _unk, _vsz, _isz, voff, _ioff = struct.unpack_from('<IIIIIIQQ', buf, p3)
+    if nv == 0 or voff == 0:
+        return
+    fvf = fvfs[fvf_idx]
+    pos_attr = next((a for a in fvf.attrs if a.name == 'position'), None)
+    if pos_attr is None or pos_attr.offset != 0 or pos_attr.dtype not in (6, 7) or pos_attr.stream != 0:
+        raise ValueError(f'Mesh {mesh_idx} FVF[{fvf_idx}] incompatible for in-place position scaling')
+    stride = fvf.stride1
+    end = voff + nv * stride
+    if end > len(buf):
+        raise ValueError(f'Mesh {mesh_idx} VB out of bounds: 0x{end:x} > 0x{len(buf):x}')
+
+    vb_view = np.frombuffer(memoryview(buf)[voff:end], dtype=np.uint8).reshape(nv, stride)
+    if pos_attr.dtype == 6:
+        pos = vb_view[:, :12].copy().view(np.float32).reshape(nv, 3)
+    else:
+        pos = vb_view[:, :6].copy().view(np.float16).astype(np.float32).reshape(nv, 3)
+    smin = pos.min(axis=0)
+    smax = pos.max(axis=0)
+    sspan = np.where((smax - smin) > 1e-5, smax - smin, 1.0)
+
+    tmin = np.array(target_min, dtype=np.float32)
+    tmax = np.array(target_max, dtype=np.float32)
+    if xz_margin != 1.0:
+        for ax in (0, 2):
+            mid = 0.5 * (tmin[ax] + tmax[ax])
+            half = 0.5 * (tmax[ax] - tmin[ax]) * float(xz_margin)
+            tmin[ax] = mid - half
+            tmax[ax] = mid + half
+
+    norm = (pos - smin) / sspan
+    new_pos = (tmin + norm * (tmax - tmin)).astype(np.float32)
+    if xz_only:
+        new_pos[:, 1] = pos[:, 1]
+
+    if pos_attr.dtype == 6:
+        vb_view[:, :12] = new_pos.view(np.uint8).reshape(nv, 12)
+    else:
+        vb_view[:, :6] = new_pos.astype(np.float16).view(np.uint8).reshape(nv, 6)
+    del vb_view
+
+    if p0 != 0 and p0 + 96 <= len(buf):
+        x0, y0, z0 = [float(v) for v in new_pos.min(axis=0)]
+        x1, y1, z1 = [float(v) for v in new_pos.max(axis=0)]
+        corners = [
+            (x1, y1, z0), (x0, y1, z0), (x0, y1, z1), (x1, y1, z1),
+            (x1, y0, z0), (x0, y0, z0), (x0, y0, z1), (x1, y0, z1),
+        ]
+        for ci, (cx, cy, cz) in enumerate(corners):
+            struct.pack_into('<3f', buf, p0 + ci * 12, cx, cy, cz)
+
+
+def _merge_bucket_geometry(
+    buckets: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Merge all material buckets into one contiguous geometry buffer."""
+    all_p, all_n, all_u, all_i = [], [], [], []
+    vbase = 0
+    for pos, nrm, uv, idx in buckets.values():
+        all_p.append(pos)
+        all_n.append(nrm)
+        all_u.append(uv)
+        all_i.append(idx + vbase)
+        vbase += len(pos)
+    return (
+        np.concatenate(all_p, axis=0).astype(np.float32),
+        np.concatenate(all_n, axis=0).astype(np.float32),
+        np.concatenate(all_u, axis=0).astype(np.float32),
+        np.concatenate(all_i, axis=0).astype(np.uint32),
+    )
+
+
+def _short_draws(pos, nrm, uv, idx):
+    # Preserve triangle order and complete vertex attributes across UV seams.
+    if len(pos) <= 65535:
+        yield pos, nrm, uv, idx
+        return
+    tri = idx.reshape(-1, 3)
+    while len(tri):
+        vertices, first = np.unique(tri, return_index=True)
+        count = len(tri)
+        if len(vertices) > 65535:
+            count = int(np.partition(first, 65535)[65535]) // 3
+        src = tri[:count].reshape(-1)
+        vertices, local = np.unique(src, return_inverse=True)
+        local = local.reshape(-1).astype(np.uint32)
+        if len(vertices) > 65535 or not np.array_equal(vertices[local], src):
+            raise ValueError('Invalid body index remap')
+        yield pos[vertices], nrm[vertices], uv[vertices], local
+        tri = tri[count:]
+
+
+def _compile_body_with_slots(
+    template_bytes: bytes,
+    exterior_glb_path: str,
+    materials_json_path: str,
+    front_z: float,
+    rear_z: float,
+    half_tread_f: float,
+    half_tread_r: float,
+    hub_y: float,
+    paint_style: str,
+    body_slot_map: Dict[str, int],
+    opaque_shader_dw2: Optional[int],
+    shadow_box_slot: Optional[int],
+    scale_in_place_slots: Sequence[int],
+    shadow_plane_slots: Sequence[int],
+    *,
+    hq_mode: bool = False,
+    patch_lod_and_bbox: bool = True,
+    collapse_mode: str = 'all_non_active',
+    hide_animated_interior: bool = False,
+    atlas=None,
+    suppress_race_patches: bool = False,
+    inset_race_proxies: bool = False,
+    shrink_ss_body_bounds: Optional[Tuple[Sequence[float], Sequence[float]]] = None,
+) -> Tuple[bytes, dict]:
+    """Compile GT5 exterior geometry into a GT7 MDL4 body template using pure PBR & clean occlusion."""
+    mdl = gt7_mdl4.parse_mdl4(template_bytes, None)
+    buckets = load_glb_buckets(
+        exterior_glb_path,
+        materials_json_path,
+        front_z=front_z,
+        rear_z=rear_z,
+        half_tread_f=half_tread_f,
+        half_tread_r=half_tread_r,
+        hub_y=hub_y,
+        atlas=atlas,
+    )
+    palette = _PAINT_PALETTES.get(paint_style, _PAINT_PALETTES['charcoal'])
+
+    buf = bytearray(template_bytes)
+    active_slots: set[int] = set()
+    active_rms: set[int] = set()
+    used_uoffs: set[int] = set()
+    mat_set_off = struct.unpack_from('<Q', buf, 0x100)[0]
+    p_mats = struct.unpack_from('<Q', buf, mat_set_off + 0x48)[0]
+    total_tris = 0
+    total_verts = 0
+    texture_info = None
+
+    # Unconditional unskinned body draws in the shared runtime.
+    pool = (145, 147, 146, 23, 135, 143, 144, 141, 138, 139, 140) if hq_mode else (16, 14, 15, 107, 115)
+    separate = {'cabin','weave','lens','factory','tail'}
+    reserved = {body_slot_map[key] for key in buckets if key not in separate}
+    spare = iter(i for i in pool if i not in reserved)
+    for bname, geom in buckets.items():
+        if bname in separate:
+            continue
+        pos, nrm, uv, idx = geom
+        b_mi = body_slot_map[bname]
+        clear_race = not hq_mode and bname == 'glass' and getattr(atlas, 'source_uv', False)
+        if clear_race:
+            # Reuse the native race pane layout in a live unconditional draw.
+            src, dest = (mdl._mesh_tbl + i*128 for i in (96, b_mi))
+            buf[dest:dest+12] = template_bytes[src:src+12]
+            buf[dest+20:dest+22] = template_bytes[src+20:src+22]
+        textured_paint = atlas is not None and bname == 'paint'
+        if textured_paint:
+            rm, texture_info = atlas.bind(buf, mdl, p_mats, b_mi, hq_mode)
+            if hasattr(atlas, 'selector'):
+                # Keep mixed triangles and decal regions on the GT5 texture.
+                tri = idx.reshape(-1, 3)
+                sample = uv[tri] * atlas.image.size
+                sample = np.concatenate((sample, sample.mean(axis=1, keepdims=True)), axis=1)
+                x, y = sample.astype(int).transpose(2, 0, 1)
+                h, w = atlas.selector.shape
+                inside = (x >= 0) & (x < w) & (y >= 0) & (y < h)
+                panel = np.all(inside & (atlas.selector[y.clip(0,h-1), x.clip(0,w-1)] == 0), axis=1)
+                slot = 137 if hq_mode else 81
+                native = mdl.materials[mdl.resolve_mesh_material(slot)[0]]
+                if native.paint_group != 'body' or not panel.any() or panel.all():
+                    raise ValueError('Missing native paint channel or invalid selector')
+                if getattr(atlas, 'factory_rows', False):
+                    sample_slot = 145 if hq_mode else 14
+                    offset = mdl._mesh_tbl + sample_slot*128
+                    buf[mdl._mesh_tbl+slot*128+8:mdl._mesh_tbl+slot*128+12] = buf[offset+8:offset+12]
+                vertices, remap = np.unique(tri[panel].reshape(-1), return_inverse=True)
+                _patch_mesh_entry_with_buffers(buf, mdl._mesh_tbl, slot, mdl.fvfs, pos[vertices],
+                                               nrm[vertices], uv[vertices], remap.astype(np.uint32))
+                active_slots.add(slot)
+                total_tris += int(panel.sum())
+                total_verts += len(vertices)
+                texture_info['native_paint'] = {'slot': slot, 'triangles': int(panel.sum())}
+                idx = tri[~panel].reshape(-1)
+        else:
+            rm, _ = mdl.resolve_mesh_material(96 if clear_race else b_mi)
+        dws = struct.unpack_from('<12I', buf, p_mats + rm * 0x30)
+        u_off = dws[6]
+        assert u_off not in used_uoffs, f'Duplicate uniform offset 0x{u_off:x} for bucket {bname} (mi={b_mi})'
+        used_uoffs.add(u_off)
+
+        rgb, metallic, rough = palette[bname]
+        if not textured_paint and hq_mode:
+            if bname == 'glass':
+                if getattr(atlas, 'source_uv', False):
+                    if dws[2] != 0x72:
+                        raise ValueError('Expected native clear glass')
+                else:
+                    _set_material_hq_glass_0x72(buf, rm, rgb, alpha=0.58 if paint_style == 'charcoal' else 0.62)
+            elif bname == 'light':
+                _set_material_hq_pbr_0x00(buf, rm, rgb, metallic, rough)
+            else:
+                _set_material_hq_pbr_0x67(buf, rm, rgb, metallic, rough)
+        elif clear_race:
+            if dws[2:4] != (0x40, 0x20001) or mdl.materials[rm].tex_ids != [0xffffffff]*2:
+                raise ValueError('Unknown race pane material')
+        elif not textured_paint:
+            if opaque_shader_dw2 is None:
+                raise ValueError('opaque_shader_dw2 must be set when hq_mode is False')
+            _set_material_pbr_color(buf, rm, rgb, rough, opaque_shader_dw2=opaque_shader_dw2, metallic=metallic)
+        active_rms.add(rm)
+        draws = _short_draws(pos, nrm, uv, idx) if getattr(atlas, 'short_indices', False) else [(pos,nrm,uv,idx)]
+        for part, (xyz, normals, tex, indices) in enumerate(draws):
+            slot = next(spare, None) if part else b_mi
+            if slot is None:
+                raise ValueError(f'No remaining body draw for {bname}')
+            if part:
+                src, dst = (mdl._mesh_tbl + k*128 for k in (b_mi, slot))
+                buf[dst+4:dst+12] = buf[src+4:src+12]
+            active_slots.add(slot)
+            _patch_mesh_entry_with_buffers(buf, mdl._mesh_tbl, slot, mdl.fvfs,
+                                           xyz, normals, tex, indices, patch_lod_and_bbox=patch_lod_and_bbox or getattr(atlas, "separate_cabin", False))
+            total_tris += len(indices) // 3
+            total_verts += len(xyz)
+
+    if 'factory' in buckets:
+        slot = 137 if hq_mode else 81
+        native = mdl.materials[mdl.resolve_mesh_material(slot)[0]]
+        geometry = buckets['factory']
+        source = body_slot_map['paint']
+        ref = mdl.resolve_mesh_material(source)[0]
+        if native.paint_group != 'body' or len(geometry[0]) > 65535 or not texture_info:
+            raise ValueError('Invalid factory paint panel')
+        fvf = struct.unpack_from('<I',template_bytes,mdl._mesh_tbl+source*128+8)[0]
+        struct.pack_into('<I',buf,mdl._mesh_tbl+slot*128+8,fvf)
+        _patch_mesh_entry_with_buffers(buf,mdl._mesh_tbl,slot,mdl.fvfs,*geometry)
+        active_slots.add(slot)
+        total_tris += len(geometry[3])//3
+        total_verts += len(geometry[0])
+        texture_info['native_paint'] = dict(slot=slot,triangles=len(geometry[3])//3,reference_material=ref)
+    passes = {}
+    cabin_transfer = {}
+    panes = []
+    for kind in ('cabin', 'weave', 'lens'):
+        if kind not in buckets:
+            continue
+        if kind == 'lens':
+            # Native transparent front lamp covers have a separate two-tangent
+            # layout with no external samplers, distinct from windscreen glass.
+            reference = 152 if hq_mode else 101
+            rm = mdl.resolve_mesh_material(reference)[0]
+            if (mdl.materials[rm].tex_ids != [0xffffffff]*4 or
+                    struct.unpack_from('<I',buf,p_mats+48*rm+8)[0] != (0x76 if hq_mode else 0x44)):
+                raise ValueError('Unexpected lens shader')
+            targets = (reference,) if hq_mode else spare
+            active_rms.add(rm)
+        elif kind == 'cabin':
+            # Use the native exterior-only low cockpit or static menu interior.
+            reference = body_slot_map['paint']
+            if hasattr(atlas,'source_root'):
+                from modkit.targets.gt7 import cabin_light
+                panes = cabin_light.source_apertures(atlas.source_root)
+                if panes:
+                    # An exterior paint program also reflects the room on upholstery.
+                    # Use the native interior program and share only the albedo atlas.
+                    reference,old_tex,layout = (65,90,16) if hq_mode else (35,60,6)
+                    rm = mdl.resolve_mesh_material(reference)[0]
+                    record = p_mats+48*rm
+                    sampler, = struct.unpack_from('<Q',buf,record+16)
+                    if (mdl.materials[rm].tex_ids != [old_tex]
+                            or struct.unpack_from('<I',buf,record+8)[0] != layout
+                            or struct.unpack_from('<I',buf,sampler)[0] != old_tex):
+                        raise ValueError('Unexpected native cabin shader')
+                    struct.pack_into('<I',buf,sampler,texture_info['slot'])
+                    active_rms.add(rm)
+            targets = (41,68,39,48) if hq_mode else (35,)
+            if hq_mode:
+                fixed = {d.mesh_idx for d in mdl.walk_model_vm('GTBE_MENU_INTERIOR') if d.bone_slot < 0}
+                targets = tuple(i for i in targets if i in fixed)
+            else:
+                start,end = mdl.model_vm_ranges[mdl.models['GTBE_BODY']]
+                if bytes.fromhex('56030002020010003b23005b00') not in template_bytes[start:end]:
+                    raise ValueError('Missing native low cockpit draw')
+        else:
+            # Dedicated repeat sampler retains unwrapped GT5 UV across seams.
+            from modkit.targets.gt7.body_textures import _append_bc7
+            reference, tid, old_tid, layout = (153,59,92,101) if hq_mode else (102,36,48,53)
+            rm = mdl.resolve_mesh_material(reference)[0]
+            record = p_mats+48*rm
+            table, = struct.unpack_from('<Q',buf,record+16)
+            if (struct.unpack_from('<II',buf,record+8) != (layout,0x01030000)
+                    or struct.unpack_from('<3i',buf,table) != (-1,-1,old_tid)):
+                raise ValueError('Unexpected repeat sampler')
+            digest = _append_bc7(buf, mdl, tid, atlas._read(atlas.weave_id).convert('RGBA'), srgb=True)
+            struct.pack_into('<I', buf, table+8, tid)
+            active_rms.add(rm)
+            texture_info['repeat'] = dict(source=atlas.weave_id, slot=tid, sha256=digest)
+            targets = spare
+        passes[kind] = []
+        choices = iter(targets)
+        for chunk in _short_draws(*buckets[kind]):
+            slot = next(choices, None)
+            if slot is None or slot in active_slots:
+                raise ValueError('No free draw for '+kind)
+            src, dst = (mdl._mesh_tbl+i*128 for i in (reference,slot))
+            buf[dst:dst+12] = buf[src:src+12]
+            buf[dst+20:dst+22] = buf[src+20:src+22]
+            _patch_mesh_entry_with_buffers(buf, mdl._mesh_tbl, slot, mdl.fvfs, *chunk)
+            if kind == 'cabin' and panes:
+                cabin_transfer[slot] = cabin_light.bind(buf,mdl,slot,chunk,panes,low=not hq_mode)
+            passes[kind].append(slot)
+            active_slots.add(slot)
+            total_tris += len(chunk[-1])//3
+            total_verts += len(chunk[0])
+
+    if hasattr(atlas,'night_tail'):
+        day = atlas.brake_states[1]
+        off_tid,marker = atlas.night_tail[0]
+        on_tid,braking = atlas.night_tail[1]
+        if (set(atlas.brake_states) != {1} or not atlas.source_tail or off_tid!=on_tid
+                or atlas.tail_image.tobytes()!=atlas._read(on_tid).tobytes()
+                or not all(np.array_equal(x,y) for x,y in zip(day,braking))
+                or not np.array_equal(day[0],marker[0])):
+            raise ValueError('Independent night brake inputs require more states')
+        atlas.brake_states[0] = marker
+    if hasattr(atlas, 'brake_states'):
+        if 1 not in atlas.brake_states:
+            raise ValueError('Missing GT5 braking surface')
+        source = mdl._mesh_tbl + body_slot_map['paint'] * 128
+        for branch, geom in atlas.brake_states.items():
+            slot = ((158, 8) if hq_mode else (108, 20))[branch]
+            dest = mdl._mesh_tbl + slot * 128
+            buf[dest+4:dest+12] = buf[source+4:source+12]
+            buf[dest+20:dest+22] = buf[source+20:source+22]
+            if branch==0 and hasattr(atlas,'night_tail'):
+                ref = mdl._mesh_tbl+20*128
+                buf[dest:dest+12] = buf[ref:ref+12]
+                buf[dest+20:dest+22] = buf[ref+20:ref+22]
+            tail = branch == 1 and getattr(atlas, 'native_tail', False)
+            if tail:
+                # Native race basicTail uses one atlas sampler and a constant R1 attribute.
+                ref = mdl._mesh_tbl + 12 * 128
+                rm = mdl.resolve_mesh_material(12)[0]
+                mat = mdl.materials[rm]
+                sampler = struct.unpack_from('<Q', buf, p_mats + rm * 48 + 16)[0]
+                if (hq_mode or mat.light_channel != 'taillight' or mat.tex_ids != [41]
+                        or struct.unpack_from('<I', buf, sampler)[0] != 41
+                        or struct.unpack_from('<I', buf, ref + 8)[0] != 10):
+                    raise ValueError('Unknown native tail material')
+                buf[dest:dest+12] = buf[ref:ref+12]
+                buf[dest+20:dest+22] = buf[ref+20:ref+22]
+                if getattr(atlas, 'source_tail', False):
+                    from modkit.targets.gt7.body_textures import _append_bc7
+                    # A separate inline texture keeps the emissive mip chain free of body pixels.
+                    digest = _append_bc7(buf, mdl, 42, atlas.tail_image, srgb=True)
+                    texture_info['tail'] = dict(slot=42, material=rm, bc7_sha256=digest)
+                    struct.pack_into('<I', buf, sampler, 42)
+                else:
+                    struct.pack_into('<I', buf, sampler, texture_info['slot'])
+                src = struct.unpack_from('<Q', buf, ref+112)[0]
+                n, = struct.unpack_from('<I', buf, src)
+                vb, = struct.unpack_from('<Q', buf, src+24)
+                values = np.ndarray((n,), dtype='<f2', buffer=bytes(buf), offset=vb+20, strides=(28,))
+                if not n or not np.all(values == values[0]):
+                    raise ValueError('Missing constant tail attribute')
+            _patch_mesh_entry_with_buffers(buf, mdl._mesh_tbl, slot, mdl.fvfs, *geom)
+            if tail or hasattr(atlas,'night_tail'):
+                ptr, = struct.unpack_from('<Q', buf, dest+112)
+                vb, = struct.unpack_from('<Q', buf, ptr+24)
+                np.ndarray((len(geom[0]),), dtype='<f2', buffer=buf, offset=vb+20, strides=(28,))[:] = values[0]
+            active_slots.add(slot)
+    if 'tail' in buckets:
+        # Native basicTail follows the GT7 light-mode and brake curves.
+        # Feed it only source-controlled surfaces. Do not draw opaque
+        # duplicates over the light or include the surrounding reflectors.
+        slot = 12
+        rm = mdl.resolve_mesh_material(slot)[0]
+        geom = buckets['tail']
+        if (hq_mode or slot in active_slots or len(geom[0])>65535 or
+                mdl.materials[rm].tex_ids != [41] or mdl.materials[rm].light_channel!='taillight'):
+            raise ValueError('Unexpected native tail draw')
+        base = mdl._mesh_tbl+128*slot
+        from modkit.targets.gt7.source_lights import check_inline
+        check_inline(buf,base)
+        sampler, = struct.unpack_from('<Q',buf,p_mats+48*rm+16)
+        struct.pack_into('<I',buf,sampler,texture_info['slot'])
+        ptr, = struct.unpack_from('<Q',buf,base+112)
+        old, = struct.unpack_from('<Q',buf,ptr+24)
+        value, = struct.unpack_from('<e',buf,old+20)
+        vb,_,_,_ = _patch_mesh_entry_with_buffers(buf,mdl._mesh_tbl,slot,mdl.fvfs,*geom)
+        np.ndarray((len(geom[0]),),dtype='<f2',buffer=buf,offset=vb+20,strides=(28,))[:] = value
+        active_slots.add(slot)
+        texture_info['controlled_tail'] = dict(material=rm,draw=slot)
+        total_tris += len(geom[3])//3
+        total_verts += len(geom[0])
+    light_states = None
+    if getattr(atlas,'light_groups',None):
+        from modkit.targets.gt7 import source_lights
+        light_states = source_lights.bind(buf,mdl,hq_mode,body_slot_map['paint'],atlas.light_groups,active_slots)
+    _unlink_p150_materials(buf, active_rms)
+
+    gmin = [0.0, 0.0, 0.0]
+    gmax = [0.0, 0.0, 0.0]
+    if buckets:
+        all_pos, all_nrm, all_uv, all_idx = _merge_bucket_geometry(buckets)
+        gmin = [float(x) for x in all_pos.min(axis=0).tolist()]
+        gmax = [float(x) for x in all_pos.max(axis=0).tolist()]
+
+        if shadow_box_slot is not None:
+            active_slots.add(shadow_box_slot)
+            shadow = all_pos, all_nrm, all_uv, all_idx
+            if getattr(atlas, 'native_lod', False) and not hq_mode:
+                fmt = mdl.fvfs[struct.unpack_from('<I', buf, mdl._mesh_tbl + shadow_box_slot*128+8)[0]]
+                if fmt.stride1 != 12:
+                    raise ValueError('Expected position-only shadow geometry')
+                # Merge only bit-identical positions in the shadow pass.
+                words = np.ascontiguousarray(all_pos).view('V12').reshape(-1)
+                _, first, remap = np.unique(words, return_index=True, return_inverse=True)
+                shadow = (all_pos[first], all_nrm[first], all_uv[first], remap[all_idx].astype(np.uint32))
+            _patch_mesh_entry_with_buffers(
+                buf, mdl._mesh_tbl, shadow_box_slot, mdl.fvfs, *shadow,
+                patch_lod_and_bbox=patch_lod_and_bbox,
+            )
+
+        # A 787B shell scaled to the full car bounds crosses the sloping GT5
+        # nose and rear deck. Keep the proxy topology and CPU/GPU placement,
+        # but fit it inside the body. The actual silhouette and ground quad
+        # above/below still use the full exterior dimensions.
+        proxy_min, proxy_max = gmin, gmax
+        if inset_race_proxies:
+            proxy_min = [gmin[0] * 0.55, 0.16, gmin[2] * 0.55]
+            proxy_max = [gmax[0] * 0.55, gmax[1] * 0.60, gmax[2] * 0.55]
+        for occ_mi in scale_in_place_slots:
+            active_slots.add(occ_mi)
+            _scale_mesh_in_place_to_bbox(buf, mdl._mesh_tbl, occ_mi, mdl.fvfs, proxy_min, proxy_max)
+
+        for sp_mi in shadow_plane_slots:
+            active_slots.add(sp_mi)
+            _scale_mesh_in_place_to_bbox(
+                buf, mdl._mesh_tbl, sp_mi, mdl.fvfs, gmin, gmax, xz_only=True, xz_margin=1.18
+            )
+
+    if shrink_ss_body_bounds is not None:
+        ss_min, ss_max = shrink_ss_body_bounds
+        for dc in mdl.walk_model_vm('GTBE_SS_BODY'):
+            _scale_mesh_in_place_to_bbox(buf, mdl._mesh_tbl, dc.mesh_idx, mdl.fvfs, ss_min, ss_max)
+
+    if collapse_mode == 'r2_body_only':
+        # Include the 7 unwalked GTBE_BODY VM meshes and zero+shrink all unused GTBE_BODY meshes inside mid-engine bay
+        unwalked_body = {0, 1, 2, 106, 108, 111, 132}
+        all_body_meshes = {dc.mesh_idx for dc in mdl.walk_model_vm('GTBE_BODY')} | unwalked_body
+        tiny_min, tiny_max = _HIDDEN_MIN, _HIDDEN_MAX
+        for mi in sorted(all_body_meshes - active_slots):
+            _collapse_mesh_ranges_r2(buf, mdl._mesh_tbl, mi)
+            _scale_mesh_in_place_to_bbox(buf, mdl._mesh_tbl, mi, mdl.fvfs, tiny_min, tiny_max)
+
+        core_proxies = (165, 190, 191, 192, 193)
+        if buckets:
+            if 171 < mdl._mesh_cnt:
+                _scale_mesh_in_place_to_bbox(
+                    buf, mdl._mesh_tbl, 171, mdl.fvfs, gmin, gmax, xz_only=True, xz_margin=1.10
+                )
+            inner_min = [gmin[0] * 0.65, 0.12, gmin[2] * 0.65]
+            inner_max = [gmax[0] * 0.65, max(0.45, gmax[1] * 0.72), gmax[2] * 0.65]
+            for mi in core_proxies:
+                if mi < mdl._mesh_cnt:
+                    _scale_mesh_in_place_to_bbox(buf, mdl._mesh_tbl, mi, mdl.fvfs, inner_min, inner_max)
+
+        core_keep = all_body_meshes | set(core_proxies) | {171} | active_slots
+        for mi in range(mdl._mesh_cnt):
+            if mi not in core_keep:
+                _scale_mesh_in_place_to_bbox(buf, mdl._mesh_tbl, mi, mdl.fvfs, tiny_min, tiny_max)
+        if hide_animated_interior:
+            # Transforming a tiny steering wheel or pedal can still put it
+            # outside the car. Stop its draws while preserving the proxy passes.
+            animated = {dc.mesh_idx for dc in mdl.walk_model_vm('GTBE_MENU_INTERIOR') if dc.bone_slot >= 0}
+            if animated & core_keep:
+                raise ValueError('Animated cockpit overlaps body or shadow/occlusion meshes')
+            for mi in sorted(animated):
+                _collapse_mesh_ranges_r2(buf, mdl._mesh_tbl, mi)
+    else:
+        for mi in range(mdl._mesh_cnt):
+            if mi not in active_slots:
+                _collapse_mesh_ranges(
+                    buf, mdl._mesh_tbl, mi, patch_fvfs=mdl.fvfs if suppress_race_patches else None,
+                )
+
+    ground = None
+    if atlas is not None and atlas.finishing:
+        ground = atlas.bind_ground(buf, mdl, p_mats, hq_mode, all_pos, all_idx)
+    tail_pad = align_up(len(buf), 256) - len(buf)
+    if tail_pad:
+        buf.extend(b'\x00' * tail_pad)
+    hdr08 = struct.unpack_from('<I', buf, 0x08)[0]
+    struct.pack_into('<I', buf, 0x0C, len(buf) - hdr08)
+
+    stats = {
+        'buckets': {k: int(len(v[3]) // 3) for k, v in buckets.items()},
+        'total_tris': total_tris,
+        'total_verts': total_verts,
+        'bbox_min': gmin,
+        'bbox_max': gmax,
+        'output_size': len(buf),
+        'paint_style': paint_style,
+        'mode': 'hq_pbr_preserve_special' if collapse_mode == 'r2_body_only' else 'race_opaque',
+    }
+    if passes:
+        stats['surface_passes'] = passes
+    if light_states:
+        stats['light_states'] = light_states
+        if hasattr(atlas,'night_tail'):
+            light_states['night_marker'] = 108
+    if cabin_transfer:
+        stats['cabin_transfer'] = cabin_transfer
+    if 'cabin' in buckets and hq_mode:
+        floor = float(buckets['cabin'][0][:,1].min())
+        if floor > 0:
+            stats['cabin_floor'] = floor
+    if hasattr(atlas, 'routes'):
+        stats['source_routes'] = atlas.routes
+    if texture_info:
+        stats['diffuse_atlas'] = texture_info
+    if ground:
+        stats['ground_shadow'] = ground
+    return bytes(buf), stats
+
+
+def compile_body_mdl4(
+    template_body_bytes: bytes,
+    exterior_glb_path: str,
+    materials_json_path: str,
+    front_z: float,
+    rear_z: float,
+    half_tread_f: float,
+    half_tread_r: float,
+    hub_y: float = 0.30,
+    paint_style: str = 'charcoal',
+    collapse_interior: bool = False,
+    atlas=None,
+) -> Tuple[bytes, dict]:
+    """
+    Graft real GT5 exterior_hq.glb into car/0001/0102/hq/body MDL4 template using strictly
+    verified zero-lightIdxs, zero-car-texture FVF[0]/FVF[13] slots, gentle p4-only collapse on GTBE_BODY,
+    in-place shrunk GTBE_SS_BODY and optionally suppressed bone-driven menu interior draws.
+    """
+    body_slot_map = {
+        'paint': 136,
+        'metal_chrome': 145,
+        'dark_trim': 146,
+        'red_accent': 147,
+        'glass': 148,
+        'light': 23,
+    }
+    return _compile_body_with_slots(
+        template_body_bytes,
+        exterior_glb_path,
+        materials_json_path,
+        front_z,
+        rear_z,
+        half_tread_f,
+        half_tread_r,
+        hub_y,
+        paint_style,
+        body_slot_map=body_slot_map,
+        opaque_shader_dw2=None,
+        shadow_box_slot=None,
+        scale_in_place_slots=(),
+        shadow_plane_slots=(),
+        hq_mode=True,
+        patch_lod_and_bbox=False,
+        collapse_mode='r2_body_only',
+        hide_animated_interior=collapse_interior,
+        atlas=atlas,
+        shrink_ss_body_bounds=None,
+    )
+
+
+def compile_body_mdl4_r2_control(
+    template_body_bytes: bytes,
+    exterior_glb_path: str,
+    materials_json_path: str,
+    front_z: float,
+    rear_z: float,
+    half_tread_f: float,
+    half_tread_r: float,
+    hub_y: float = 0.30,
+    paint_style: str = 'silver',
+    collapse_interior: bool = False,
+) -> Tuple[bytes, dict]:
+    """
+    Exact Round #2 (e2cd4e6) gold-standard control for A/B Showroom/Scene diagnostics:
+    uses original R2 slots (135/121/114/143/120 + SS 177/178/173/175/174), legacy packing,
+    p4-only collapse on body+SS, ZERO mat_set/p150 edits, and ZERO changes to non-body models.
+    """
+    _ = (paint_style, collapse_interior)
+    mdl = gt7_mdl4.parse_mdl4(template_body_bytes, None)
+    buckets = load_glb_buckets(
+        exterior_glb_path,
+        materials_json_path,
+        front_z=front_z,
+        rear_z=rear_z,
+        half_tread_f=half_tread_f,
+        half_tread_r=half_tread_r,
+        hub_y=hub_y,
+        raw_uvs=True,
+    )
+
+    body_slot_map = {
+        'paint': 135,
+        'metal_chrome': 121,
+        'dark_trim': 114,
+        'glass': 143,
+        'light': 120,
+        'red_accent': 135,
+    }
+    ss_slot_map = {
+        'paint': 177,
+        'metal_chrome': 178,
+        'dark_trim': 173,
+        'glass': 175,
+        'light': 174,
+        'red_accent': 177,
+    }
+
+    body_meshes = {dc.mesh_idx for dc in mdl.walk_model_vm('GTBE_BODY')}
+    ss_meshes = {dc.mesh_idx for dc in mdl.walk_model_vm('GTBE_SS_BODY')}
+    interior_meshes = {dc.mesh_idx for dc in mdl.walk_model_vm('GTBE_INTERIOR_SHARE')} | {
+        dc.mesh_idx for dc in mdl.walk_model_vm('GTBE_MENU_INTERIOR')
+    }
+    assert not ((body_meshes | ss_meshes) & interior_meshes), 'Unexpected interior/body mesh overlap'
+
+    buf = bytearray(template_body_bytes)
+    active_slots: set[int] = set()
+    total_tris = 0
+    total_verts = 0
+
+    for bname, geom in buckets.items():
+        pos, nrm, uv, idx = geom
+        b_mi = body_slot_map[bname]
+        s_mi = ss_slot_map[bname]
+        active_slots.add(b_mi)
+        active_slots.add(s_mi)
+
+        b_fvf = struct.unpack_from('<I', buf, mdl._mesh_tbl + b_mi * 0x80 + 8)[0]
+        s_fvf = struct.unpack_from('<I', buf, mdl._mesh_tbl + s_mi * 0x80 + 8)[0]
+
+        vb_ib = _patch_mesh_entry_with_buffers(
+            buf, mdl._mesh_tbl, b_mi, mdl.fvfs, pos, nrm, uv, idx,
+            patch_lod_and_bbox=False, r2_legacy_pack=True,
+        )
+        _patch_mesh_entry_with_buffers(
+            buf, mdl._mesh_tbl, s_mi, mdl.fvfs, pos, nrm, uv, idx,
+            existing_vb_ib=vb_ib if b_fvf == s_fvf else None,
+            patch_lod_and_bbox=False, r2_legacy_pack=True,
+        )
+        total_tris += len(idx) // 3
+        total_verts += len(pos)
+
+    for mi in sorted((body_meshes | ss_meshes) - active_slots):
+        _collapse_mesh_ranges_r2(buf, mdl._mesh_tbl, mi)
+
+    tail_pad = align_up(len(buf), 256) - len(buf)
+    if tail_pad:
+        buf.extend(b'\x00' * tail_pad)
+    hdr08 = struct.unpack_from('<I', buf, 0x08)[0]
+    struct.pack_into('<I', buf, 0x0C, len(buf) - hdr08)
+
+    all_pos = _merge_bucket_geometry(buckets)[0] if buckets else np.zeros((1, 3), dtype=np.float32)
+    return bytes(buf), {
+        'buckets': {k: int(len(v[3]) // 3) for k, v in buckets.items()},
+        'total_tris': total_tris,
+        'total_verts': total_verts,
+        'bbox_min': [float(x) for x in all_pos.min(axis=0).tolist()],
+        'bbox_max': [float(x) for x in all_pos.max(axis=0).tolist()],
+        'output_size': len(buf),
+        'mode': 'r2_control',
+    }
+
+
+def compile_race_body_mdl4(
+    template_race_body_bytes: bytes,
+    exterior_glb_path: str,
+    materials_json_path: str,
+    front_z: float,
+    rear_z: float,
+    half_tread_f: float,
+    half_tread_r: float,
+    hub_y: float = 0.30,
+    paint_style: str = 'charcoal',
+    *,
+    suppress_race_patches: bool = False,
+    inset_race_proxies: bool = True,
+    atlas=None,
+    offline_preview: bool = False,
+) -> Tuple[bytes, dict]:
+    """
+    Graft real GT5 exterior_hq.glb into compact car/0001/0102/race/body MDL4 template
+    using verified unconditional opaque PBR (mdw2=0x4a, FVF[1]) slots. The live compiler applies the project budget.
+    """
+    race_slot_map = {
+        'paint': 105,
+        'metal_chrome': 16,
+        'dark_trim': 115,
+        'red_accent': 14,
+        'glass': 107,
+        'light': 15,
+    }
+    compiled, stats = _compile_body_with_slots(
+        template_race_body_bytes,
+        exterior_glb_path,
+        materials_json_path,
+        front_z,
+        rear_z,
+        half_tread_f,
+        half_tread_r,
+        hub_y,
+        paint_style,
+        body_slot_map=race_slot_map,
+        opaque_shader_dw2=0x4A,
+        shadow_box_slot=117,
+        scale_in_place_slots=(131, 132, 134),
+        shadow_plane_slots=(123,),
+        suppress_race_patches=suppress_race_patches,
+        inset_race_proxies=inset_race_proxies,
+        atlas=atlas,
+    )
+    stats['suppress_race_patches'] = suppress_race_patches
+    stats['inset_race_proxies'] = inset_race_proxies
+    # Historical project guard for live builds, not a GT7 engine constant.
+    stats['over_project_budget'] = len(compiled) >= PROJECT_RACE_BODY_BUDGET
+    if stats['over_project_budget'] and not offline_preview:
+        raise ValueError(f'race/body exceeds compiler budget: {len(compiled):,} B')
+    return compiled, stats
+
+
+def _wheel_groups(mesh_geoms):
+    """Resolve instanced names only when an alternate FIX confirms the axle geometry."""
+    result = list(mesh_geoms)
+    seen = set()
+    for i, (name, geom) in enumerate(mesh_geoms):
+        if '|FIX|' not in name:
+            continue
+        if name in seen:
+            axle = name.strip('|').split('|')[0]
+            matches = {n.strip('|').split('|')[0] for n, other in mesh_geoms
+                       if '|FIX|' not in n and '|FIX' in n
+                       and np.array_equal(geom[0], other[0]) and np.array_equal(geom[3], other[3])}
+            if len(matches) == 1 and axle not in matches and matches <= {'FIX1','FIX3'}:
+                result[i] = (name.replace(axle, next(iter(matches)), 1), geom)
+        seen.add(name)
+    return result
+
+
+def load_wheel_front_rear(
+    wheel_glb_path: str,
+    *,
+    raw_uvs: bool = False,
+) -> Tuple[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """
+    Extract deduplicated single front and rear wheel meshes from wheel_hq.glb,
+    avoiding overlapping 8x LOD/duplicate merges and preserving staggered front/rear sizes.
+    """
+    raw = open(wheel_glb_path, 'rb').read()
+    jlen = struct.unpack_from('<I', raw, 12)[0]
+    g = json.loads(raw[20 : 20 + jlen])
+    bin_data = raw[20 + jlen + 8 :]
+
+    mesh_geoms: List[Tuple[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = []
+    for mesh in g.get('meshes', []):
+        all_p, all_n, all_u, all_i = [], [], [], []
+        vbase = 0
+        for prim in mesh.get('primitives', []):
+            attrs = prim['attributes']
+            pos = _read_accessor(g, bin_data, attrs['POSITION']).astype(np.float32)
+            idx = _read_accessor(g, bin_data, prim['indices']).astype(np.uint32).reshape(-1)
+            idx = idx[: (len(idx) // 3) * 3]
+            if len(idx) < 3:
+                continue
+            if 'NORMAL' in attrs:
+                nrm = _read_accessor(g, bin_data, attrs['NORMAL']).astype(np.float32)
+            else:
+                nrm = _compute_smooth_normals(pos, idx)
+            if 'TEXCOORD_0' in attrs:
+                uv = _read_accessor(g, bin_data, attrs['TEXCOORD_0']).astype(np.float32)
+                if not raw_uvs:
+                    uv = np.where(np.isfinite(uv) & (np.abs(uv) <= 8.0), uv, 0.0).astype(np.float32)
+                    uv = np.mod(uv, 1.0).astype(np.float32)
+            else:
+                uv = np.zeros((len(pos), 2), dtype=np.float32)
+            all_p.append(pos)
+            all_n.append(nrm)
+            all_u.append(uv)
+            all_i.append(idx + vbase)
+            vbase += len(pos)
+        if all_p:
+            merged = (
+                np.concatenate(all_p, axis=0).astype(np.float32),
+                np.concatenate(all_n, axis=0).astype(np.float32),
+                np.concatenate(all_u, axis=0).astype(np.float32),
+                np.concatenate(all_i, axis=0).astype(np.uint32),
+            )
+            mesh_geoms.append((mesh.get('name', '').upper(), merged))
+
+    if not mesh_geoms:
+        raise ValueError(f'No valid wheel meshes found in {wheel_glb_path}')
+
+    def _pick(
+        tokens: Sequence[str],
+        default_geom: Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        # A stock rim may be split across several material primitives. Merge
+        # one FIX group only, never FIX5/FIX6 duplicates or optional variants.
+        stock = [(name, geom) for name, geom in mesh_geoms
+                 if '|FIX|' in name and any(tok in name for tok in tokens)]
+        if stock:
+            group = stock[0][0].strip('|').split('|')[0]
+            pieces = [geom for name, geom in stock if name.strip('|').split('|')[0] == group]
+            if len(pieces) > 1:
+                offsets = np.cumsum([0]+[len(g[0]) for g in pieces[:-1]])
+                return (*[np.concatenate([g[i] for g in pieces]) for i in range(3)],
+                        np.concatenate([g[3]+int(off) for g, off in zip(pieces, offsets)]))
+            return pieces[0]
+        for name_up, geom in mesh_geoms:
+            if any(tok in name_up for tok in tokens):
+                return geom
+        return default_geom
+
+    mesh_geoms = _wheel_groups(mesh_geoms)
+    front_geom = _pick(('FIX1', 'FRONT_LEFT', 'H_F_WHEEL'), mesh_geoms[0][1])
+    rear_geom = _pick(('FIX3', 'REAR_LEFT', 'H_R_WHEEL', '_WHEEL_REAR|'), front_geom)
+    return front_geom, rear_geom
+
+
+def wheel_branch(node):
+    # Re-read names for archived IR created before numbered switches were known.
+    from modkit.frontends.gt5.mdl3 import wheel_switch
+    return wheel_switch(node['name'].split('|')) or node['extras']['switches'].get('wheel', 'common')
+
+
+def race_wheel_states(path):
+    """Read the explicit GT5 MODEL and BLUR branches, retaining the common barrel."""
+    with open(path, 'rb') as fp:
+        raw = fp.read()
+    n = struct.unpack_from('<I', raw, 12)[0]
+    doc = json.loads(raw[20:20 + n])
+    binary = raw[28 + n:]
+    groups = {}
+    for node in doc['nodes']:
+        tokens = node['name'].strip('|').split('|')
+        if 'FIX' not in tokens:
+            continue
+        group = tokens[0].upper()
+        axis = wheel_branch(node)
+        groups.setdefault(group, {}).setdefault(axis, []).append(node)
+    axles = {}
+    for group, parts in groups.items():
+        if 'model' not in parts or 'blur' not in parts:
+            continue
+        if 'SHADOW' in group:
+            continue
+        if group == 'FIX1' or 'FRONT_LEFT' in group or group.endswith('_WHEEL_FRONT'):
+            axle = 'front'
+        elif group == 'FIX3' or 'REAR_LEFT' in group or group.endswith('_WHEEL_REAR'):
+            axle = 'rear'
+        else:
+            continue
+        if axle in axles:
+            raise ValueError('Ambiguous GT5 wheel groups')
+        axles[axle] = parts
+    if 'front' not in axles:
+        raise ValueError('No GT5 front wheel speed switch')
+    if 'rear' not in axles and any('REAR' in k or k == 'FIX3' for k in groups):
+        raise ValueError('Rear wheel exists without a mapped speed switch')
+    report = {}
+    def merge(axle, branch):
+        parts = axles.get(axle, axles['front'])
+        arrays = [[], [], [], []]
+        base = 0
+        sources = report[axle + '_' + branch] = {'used': [], 'deferred_billboards': []}
+        for node in parts.get('common', []) + parts[branch]:
+            prim, = doc['meshes'][node['mesh']]['primitives']
+            attrs = prim['attributes']
+            pos, normal, uv = [_read_accessor(doc, binary, attrs[k]).astype(np.float32)
+                               for k in ('POSITION', 'NORMAL', 'TEXCOORD_0')]
+            idx = _read_accessor(doc, binary, prim['indices']).astype(np.uint32).reshape(-1)
+            mid = node['extras']['gt5_mesh']
+            # A flat two-triangle effect needs its mask. An opaque rim shader
+            # would turn it into a square. Keep it in the source scene.
+            if branch == 'blur' and len(idx) == 6 and np.ptp(pos[:, 0]) < 1e-6:
+                sources['deferred_billboards'].append(mid)
+                continue
+            if idx.max() >= len(pos) or len(idx) % 3 or not np.isfinite(pos).all():
+                raise ValueError('Invalid GT5 race wheel mesh')
+            sources['used'].append(mid)
+            for dst, values in zip(arrays, (pos, normal, uv, idx + base)):
+                dst.append(values)
+            base += len(pos)
+        if not any(node['extras']['gt5_mesh'] in sources['used'] for node in parts[branch]):
+            raise ValueError('Missing renderable GT5 wheel branch')
+        return tuple(np.concatenate(a) for a in arrays)
+    return {key: [merge(axle, key) for axle in ('front', 'rear')] for key in ('model', 'blur')}, report
+
+
+def compile_wheel_mdl4_r2_control(template_wheel_bytes: bytes, wheel_glb_path: str) -> Tuple[bytes, dict]:
+    """Exact Round #2 (e2cd4e6) hq/wheel control: raw_uvs, FVF[1] slots (1,7,13,18), p4-only collapse, shadows untouched."""
+    mdl = gt7_mdl4.parse_mdl4(template_wheel_bytes, None)
+    merged = load_glb_buckets(wheel_glb_path, materials_json_path=None, raw_uvs=True)
+    pos, nrm, uv, idx = merged['all']
+
+    wheel_slots = (1, 7, 13, 18)
+    all_draw_meshes: set[int] = set()
+    for mn in ('FIX1_wheel_front_left|FIX', 'FIX2_wheel_front_right|FIX', 'FIX3_wheel_rear_left|FIX', 'FIX4_wheel_rear_right|FIX'):
+        all_draw_meshes.update(dc.mesh_idx for dc in mdl.walk_model_vm(mn))
+
+    buf = bytearray(template_wheel_bytes)
+    shared_vb_ib = _patch_mesh_entry_with_buffers(
+        buf, mdl._mesh_tbl, wheel_slots[0], mdl.fvfs, pos, nrm, uv, idx,
+        patch_lod_and_bbox=False, r2_legacy_pack=True,
+    )
+    for slot in wheel_slots[1:]:
+        _patch_mesh_entry_with_buffers(
+            buf, mdl._mesh_tbl, slot, mdl.fvfs, pos, nrm, uv, idx,
+            existing_vb_ib=shared_vb_ib, patch_lod_and_bbox=False, r2_legacy_pack=True,
+        )
+
+    for mi in sorted(all_draw_meshes - set(wheel_slots)):
+        _collapse_mesh_ranges_r2(buf, mdl._mesh_tbl, mi)
+
+    tail_pad = align_up(len(buf), 256) - len(buf)
+    if tail_pad:
+        buf.extend(b'\x00' * tail_pad)
+    hdr08 = struct.unpack_from('<I', buf, 0x08)[0]
+    struct.pack_into('<I', buf, 0x0C, len(buf) - hdr08)
+    return bytes(buf), {'wheel_tris': int(len(idx) // 3), 'wheel_verts': int(len(pos)), 'output_size': len(buf), 'mode': 'r2_control'}
+
+
+def compile_wheel_mdl4(template_wheel_bytes: bytes, wheel_glb_path: str, *, source_shadows=False) -> Tuple[bytes, dict]:
+    """Keep native draw programs. Optionally cast shadows from the actual GT5 rims."""
+    mdl = gt7_mdl4.parse_mdl4(template_wheel_bytes, None)
+    (f_pos, f_nrm, f_uv, f_idx), (r_pos, r_nrm, r_uv, r_idx) = load_wheel_front_rear(wheel_glb_path)
+
+    all_draw_meshes: set[int] = set()
+    for mn in ('FIX1_wheel_front_left|FIX', 'FIX2_wheel_front_right|FIX', 'FIX3_wheel_rear_left|FIX', 'FIX4_wheel_rear_right|FIX'):
+        all_draw_meshes.update(dc.mesh_idx for dc in mdl.walk_model_vm(mn))
+
+    buf = bytearray(template_wheel_bytes)
+    # Outer FVF[1] slots: front=(1, 7), rear=(13, 18)
+    f_out_vb = _patch_mesh_entry_with_buffers(
+        buf, mdl._mesh_tbl, 1, mdl.fvfs, f_pos, f_nrm, f_uv, f_idx, patch_lod_and_bbox=False
+    )
+    _patch_mesh_entry_with_buffers(
+        buf, mdl._mesh_tbl, 7, mdl.fvfs, f_pos, f_nrm, f_uv, f_idx, existing_vb_ib=f_out_vb, patch_lod_and_bbox=False
+    )
+    r_out_vb = _patch_mesh_entry_with_buffers(
+        buf, mdl._mesh_tbl, 13, mdl.fvfs, r_pos, r_nrm, r_uv, r_idx, patch_lod_and_bbox=False
+    )
+    _patch_mesh_entry_with_buffers(
+        buf, mdl._mesh_tbl, 18, mdl.fvfs, r_pos, r_nrm, r_uv, r_idx, existing_vb_ib=r_out_vb, patch_lod_and_bbox=False
+    )
+
+    # Inner FVF[0] slots: front=(0, 6), rear=(12, 17)
+    f_in_vb = _patch_mesh_entry_with_buffers(
+        buf, mdl._mesh_tbl, 0, mdl.fvfs, f_pos, f_nrm, f_uv, f_idx, patch_lod_and_bbox=False
+    )
+    _patch_mesh_entry_with_buffers(
+        buf, mdl._mesh_tbl, 6, mdl.fvfs, f_pos, f_nrm, f_uv, f_idx, existing_vb_ib=f_in_vb, patch_lod_and_bbox=False
+    )
+    r_in_vb = _patch_mesh_entry_with_buffers(
+        buf, mdl._mesh_tbl, 12, mdl.fvfs, r_pos, r_nrm, r_uv, r_idx, patch_lod_and_bbox=False
+    )
+    _patch_mesh_entry_with_buffers(
+        buf, mdl._mesh_tbl, 17, mdl.fvfs, r_pos, r_nrm, r_uv, r_idx, existing_vb_ib=r_in_vb, patch_lod_and_bbox=False
+    )
+
+    keep_wheel = {0, 1, 6, 7, 12, 13, 17, 18}
+    wheel_shadows = {27, 28, 29, 30}
+    w_tiny_min = (-0.005, -0.005, -0.005)
+    w_tiny_max = (0.005, 0.005, 0.005)
+    if source_shadows:
+        for corner in range(4):
+            side = ('front_left', 'front_right', 'rear_left', 'rear_right')[corner]
+            name = f'FIX{corner + 1}_wheel_shadow_{side}|FIX'
+            draw, = mdl.walk_model_vm(name)
+            if draw.mesh_idx != 27 + corner:
+                raise ValueError('Unexpected wheel shadow draw')
+            geom = (f_pos, f_nrm, f_uv, f_idx) if corner < 2 else (r_pos, r_nrm, r_uv, r_idx)
+            _patch_mesh_entry_with_buffers(buf, mdl._mesh_tbl, draw.mesh_idx, mdl.fvfs, *geom)
+    for mi in range(mdl._mesh_cnt):
+        if mi not in (keep_wheel | wheel_shadows):
+            _collapse_mesh_ranges_r2(buf, mdl._mesh_tbl, mi)
+            _scale_mesh_in_place_to_bbox(buf, mdl._mesh_tbl, mi, mdl.fvfs, w_tiny_min, w_tiny_max)
+
+    tail_pad = align_up(len(buf), 256) - len(buf)
+    if tail_pad:
+        buf.extend(b'\x00' * tail_pad)
+    hdr08 = struct.unpack_from('<I', buf, 0x08)[0]
+    struct.pack_into('<I', buf, 0x0C, len(buf) - hdr08)
+    front_tris = int(len(f_idx) // 3)
+    rear_tris = int(len(r_idx) // 3)
+    return bytes(buf), {
+        'wheel_tris': front_tris,
+        'source_shadows': source_shadows,
+        'wheel_front_tris': front_tris,
+        'wheel_rear_tris': rear_tris,
+        'wheel_verts': int(len(f_pos)),
+        'output_size': len(buf),
+    }
+
+
+def compile_race_wheel_mdl4(template_race_wheel_bytes: bytes, wheel_glb_path: str, *, state_path=None) -> bytes:
+    """Keep the native draw programs and pack each axle and FVF independently."""
+    mdl = gt7_mdl4.parse_mdl4(template_race_wheel_bytes, None)
+    if state_path:
+        states, _ = race_wheel_states(state_path)
+    else:
+        states = {'model': load_wheel_front_rear(wheel_glb_path)}
+    buf = bytearray(template_race_wheel_bytes)
+    # Order preserves the byte-identical legacy output when BLUR shares MODEL.
+    shared = {}
+    for axle, slots in enumerate(((3, 11, 8, 16), (20, 28, 24, 32))):
+        for slot in slots:
+            branch = 'blur' if state_path and slot in slots[:2] else 'model'
+            key = (axle, branch)
+            shared[key] = _patch_mesh_entry_with_buffers(
+                buf, mdl._mesh_tbl, slot, mdl.fvfs, *states[branch][axle], existing_vb_ib=shared.get(key))
+    # Inner faces have their own FVF and cannot alias the outer vertex buffers.
+    for axle, slots in enumerate(((9, 17), (25, 33))):
+        pair = None
+        for slot in slots:
+            pair = _patch_mesh_entry_with_buffers(
+                buf, mdl._mesh_tbl, slot, mdl.fvfs, *states['model'][axle], existing_vb_ib=pair)
+
+    keep_slots = {3, 8, 9, 11, 16, 17, 20, 24, 25, 28, 32, 33}
+    for mi in range(mdl._mesh_cnt):
+        if mi not in keep_slots:
+            _collapse_mesh_ranges(buf, mdl._mesh_tbl, mi)
+
+    tail_pad = align_up(len(buf), 256) - len(buf)
+    if tail_pad:
+        buf.extend(b'\x00' * tail_pad)
+    hdr08 = struct.unpack_from('<I', buf, 0x08)[0]
+    struct.pack_into('<I', buf, 0x0C, len(buf) - hdr08)
+    return bytes(buf)
+
+
+def retire_wheel_geometry(template, compiled, shader_start):
+    """Blank only original wheel VB/IB spans after every live draw has moved."""
+    original = gt7_mdl4.parse_mdl4(template, None)
+    model = gt7_mdl4.parse_mdl4(compiled, None)
+    gpu = struct.unpack_from('<I', template, 8)[0]
+    if (original._mesh_cnt != model._mesh_cnt or original._mesh_tbl != model._mesh_tbl
+            or not gpu < shader_start < len(template) < len(compiled)
+            or compiled[shader_start:len(template)] != template[shader_start:]):
+        raise ValueError('Wheel runtime or shader boundary changed')
+    out = bytearray(compiled)
+    retired = bytearray(shader_start - gpu)
+    live = []
+    for i in range(model._mesh_cnt):
+        mesh = model._mesh_tbl + i * 128
+        p3, p4 = struct.unpack_from('<QQ', template, mesh + 112)
+        if not p3 or not p4 or (p3, p4) != struct.unpack_from('<QQ', compiled, mesh + 112):
+            raise ValueError('Unexpected wheel range pointers')
+        vs, size, vb, ib = struct.unpack_from('<IIQQ', template, p3 + 16)
+        for start, length in ((vb, vs), (ib, size)):
+            if not length or not gpu <= start < start + length <= shader_start:
+                raise ValueError('Wheel buffer outside geometry region')
+            retired[start-gpu:start-gpu+length] = b'\x01' * length
+            out[start:start+length] = bytes(length)
+        vs, size, vb, ib = struct.unpack_from('<IIQQ', compiled, p3 + 16)
+        if model.decode_mesh(i) is None:
+            a, b = struct.unpack_from('<HH', compiled, mesh + 56)
+            for j in range(max(1, a + b)):
+                if any(struct.unpack_from('<II', compiled, p4 + 16*j + 4)):
+                    raise ValueError('Undecoded wheel slot still has a draw range')
+        elif len(template) <= vb < vb + vs <= ib < ib + size <= len(compiled):
+            live.append(i)
+        else:
+            raise ValueError('Live wheel draw still uses template storage')
+    if len(live) != 12:
+        raise ValueError('Expected twelve independent wheel draws')
+    return bytes(out), {'live': live, 'retired_bytes': sum(retired), 'runtime_size': len(template)}
+
+
+def _source_hulls(root):
+    import hashlib
+    from pathlib import Path
+    from modkit.frontends.gt5.mdl3 import Mdl3ModelSet
+    root = Path(root)
+    inv = json.loads((root/'source_inventory.json').read_text('utf8'))
+    key = 'car/hq/'+inv['model_code']
+    raw = (root/'source'/key).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != inv['files'][key]['sha256']:
+        raise ValueError('Stale GT5 shadow source')
+    model = Mdl3ModelSet(raw, textured=True)
+    result = {}
+    for name,slot in [('GTBE_SHADOW_BOX',165), ('GTBE_SS_SHADOW_BOX',190)]:
+        parts = {}
+        for i,path in sorted(model.mesh_names.items()):
+            if not path.startswith('|'+name+'|') or any(t in path.upper() for t in (
+                    '|OPTION_', '|GT_NIGHT|', '|GT_BRAKE_ON|', '|GT5_CUSTOM_')):
+                continue
+            mesh = model.decode_mesh(i)
+            if mesh:
+                parts[i] = mesh.positions, mesh.normals, mesh.uvs, mesh.indices.reshape(-1)
+        if parts:
+            xyz, _, _, indices = _merge_bucket_geometry(parts)
+            if np.max(np.abs(xyz)) > 20 or len(xyz)>65535 or indices.max()>=len(xyz):
+                raise ValueError('Invalid GT5 shadow volume')
+            result[slot] = (xyz,indices.astype('<u2'),list(parts))
+    return result
+
+
+def build_body_proxies(raw, stats, hq, *, root=None):
+    """Generate closed auxiliary hulls, keeping CPU and GPU allocations separate."""
+    buf = bytearray(raw)
+    mdl = gt7_mdl4.parse_mdl4(raw, None)
+    low, high = np.array(stats['bbox_min']), np.array(stats['bbox_max'])
+    if not np.all(high > low):
+        raise ValueError('Empty source exterior')
+    # The roof envelope includes aerials. A proxy extending into the open
+    # cockpit can occlude the windshield. Keep it below the wheel centre.
+    ceiling = stats.get('proxy_ceiling')
+    if hq and ceiling is not None and stats.get('cabin_floor'):
+        ceiling = min(ceiling,stats['cabin_floor'])
+        stats['proxy_ceiling'] = ceiling
+    if ceiling is not None:
+        if not 0 < ceiling < high[1]:
+            raise ValueError('Invalid proxy ceiling')
+        high[1] = ceiling / .59
+    slots = (165, 190, 191, 192, 193) if hq else (131, 132, 134)
+    hulls = _source_hulls(root) if root and hq else {}
+    for slot in slots:
+        # Latitude rings along Z. Leave clearance under sloping decks.
+        rings, sides = 5, 12
+        angles = np.arange(sides) * (2*np.pi/sides)
+        pos = [(0, 0, -1)]
+        tris = []
+        for ring in range(rings):
+            lat = (ring+1)*np.pi/(rings+1)
+            pos.extend(zip(np.cos(angles)*np.sin(lat), np.sin(angles)*np.sin(lat),
+                           np.full(sides, -np.cos(lat))))
+            for i in range(sides):
+                a = 1+ring*sides+i
+                b = 1+ring*sides+(i+1)%sides
+                if ring == 0:
+                    tris.append((0, b, a))
+                else:
+                    tris.extend(((a-sides, b-sides, b), (a-sides, b, a)))
+                if ring == rings-1:
+                    tris.append((a, b, 1+rings*sides))
+        pos.append((0, 0, 1))
+        unit = np.asarray(pos)
+        # Distinct nested passes avoid coincident triangles.
+        extent = (high-low)*(.65 if hq else .55)/2
+        center = (high+low)/2
+        center[1] = high[1]*.39
+        extent[1] = high[1]*.20
+        points = (center + unit*extent*(1-slots.index(slot)*.05)).astype('<f4')
+        idx = np.asarray(tris, '<u2').ravel()
+        mesh = mdl._mesh_tbl + 128*slot
+        fmt = mdl.fvfs[struct.unpack_from('<I', raw, mesh+8)[0]]
+        p3, p4 = struct.unpack_from('<QQ', raw, mesh+112)
+        vs, size, vb, ib = struct.unpack_from('<IIQQ', raw, p3+16)
+        stride = fmt.stride1
+        if struct.unpack_from('<4I', raw, p4) != (0, 0, size//2, 0):
+            raise ValueError('Unexpected auxiliary draw range')
+        if slot in hulls:
+            points, idx, meshes = hulls[slot]
+            stats.setdefault('source_hulls', {})[slot] = dict(meshes=meshes, triangles=len(idx)//3)
+            if slot == 165:
+                if stride != 12:
+                    raise ValueError('Expected position-only shadow hull')
+                _patch_mesh_entry_with_buffers(buf, mdl._mesh_tbl, slot, mdl.fvfs,
+                    points, np.zeros_like(points), np.zeros((len(points),2)), idx)
+                continue
+            unit = points.copy()
+            unit[:,1] = 2*(points[:,1]-points[:,1].min()) / np.ptp(points[:,1])-1
+            if stride == 20 and (len(points)*stride > vs or idx.nbytes > size):
+                # Previously generated SS hulls may have a compact allocation.
+                buf.extend(bytes(-len(buf)%256))
+                vb, vs = len(buf), len(points)*stride
+                buf.extend(bytes(vs))
+                buf.extend(bytes(-len(buf)%256))
+                ib, size = len(buf), idx.nbytes
+                buf.extend(bytes(size))
+        if stride not in (12, 20) or len(points)*stride > vs or idx.nbytes > size:
+            raise ValueError('Unexpected auxiliary mesh storage')
+        buf[vb:vb+vs] = bytes(vs)
+        buf[ib:ib+size] = bytes(size)
+        np.ndarray(points.shape, '<f4', buf, vb, (stride, 4))[:] = points
+        if stride == 20:
+            np.ndarray((len(points),), '<f2', buf, vb+18, (stride,))[:] = (1-unit[:, 1])/2
+        buf[ib:ib+idx.nbytes] = idx.tobytes()
+        _patch_mesh_entry_with_buffers(buf, mdl._mesh_tbl, slot, mdl.fvfs, points, None, None, idx,
+                                       existing_vb_ib=(vb, ib, len(points)*stride, idx.nbytes))
+    if hulls:
+        buf.extend(bytes(-len(buf)%256))
+        struct.pack_into('<I',buf,12,len(buf)-struct.unpack_from('<I',buf,8)[0])
+    stats['generated_proxies'] = [i for i in slots if i not in hulls]
+    return bytes(buf)
+
+
+def _reuse_retired_buffers(out, model, active, mask, template_size):
+    """Repack only the contiguous appended VB/IB tail into retired race storage."""
+    spans = {}
+    for i in active:
+        p3, = struct.unpack_from('<Q', out, model._mesh_tbl + 128*i + 112)
+        vs, size, vb, ib = struct.unpack_from('<IIQQ', out, p3+16)
+        for offset, length, field in ((vb, vs, p3+24), (ib, size, p3+32)):
+            if offset >= template_size:
+                spans.setdefault((offset, length), []).append(field)
+    if not spans:
+        return 0
+    # A repeat texture may sit between the atlas and geometry chains.
+    txs, = struct.unpack_from('<Q', out, 0x108)
+    images, = struct.unpack_from('<Q', out, txs+40)
+    for slot in (36, 37):
+        record = images+slot*48
+        tex, size = struct.unpack_from('<QI', out, record)
+        if tex >= template_size and size:
+            spans.setdefault((tex, size), []).append(record)
+    original = len(out)
+    first = cursor = min(spans)[0]
+    for start, length in sorted(spans):
+        if start != cursor or start % 256 or length <= 0:
+            raise ValueError(f'Unexpected appended mesh layout {start=} {length=} {cursor=} {spans=}')
+        cursor = align_up(start + length, 256)
+    txs, = struct.unpack_from('<Q', out, 0x108)
+    images, = struct.unpack_from('<Q', out, txs+40)
+    ground = images + 8*48
+    offset, length = struct.unpack_from('<QI', out, ground)
+    if offset != cursor or align_up(offset+length, 256) != original:
+        raise ValueError('Expected only the ground BC7 chain after race geometry')
+    runs = np.flatnonzero(np.diff(np.r_[False, mask, False])).reshape(-1, 2)
+    holes = [(align_up(int(a), 256), int(b)) for a, b in runs]
+    tail = bytearray()
+    for (start, length), fields in sorted(spans.items(), key=lambda item: -item[0][1]):
+        payload = out[start:start+length]
+        choices = [(b-a, a, b) for a, b in holes if b-a >= length]
+        if choices:
+            _, dest, end = min(choices)
+            holes.remove((dest, end))
+            holes.append((align_up(dest+length, 256), end))
+            out[dest:dest+length] = payload
+        else:
+            dest = first + len(tail)
+            tail.extend(payload)
+            tail.extend(bytes(-len(tail) % 256))
+        for field in fields:
+            struct.pack_into('<Q', out, field, dest)
+    struct.pack_into('<Q', out, ground, first+len(tail))
+    tail.extend(out[cursor:])
+    out[first:] = tail
+    struct.pack_into('<I', out, 12, len(out)-struct.unpack_from('<I', out, 8)[0])
+    return original-len(out)
+
+
+def retire_body_geometry(template, compiled, shader_start, *, hq, repack=False):
+    """Discard legacy geometry while protecting shared buffers and proxy passes."""
+    mdl = gt7_mdl4.parse_mdl4(compiled, None)
+    gpu = struct.unpack_from('<I', template, 8)[0]
+    if not gpu < shader_start < len(template) or mdl._mesh_tbl != struct.unpack_from('<Q', template, 0xe8)[0]:
+        raise ValueError('Unknown body geometry layout')
+    proxies = {165, 171, 190, 191, 192, 193} if hq else {123, 131, 132, 134}
+    out = bytearray(compiled)
+    mask = np.zeros(shader_start, dtype=bool)
+    protected, patches, hidden, active = [], [], [], []
+    for i in range(mdl._mesh_cnt):
+        base = mdl._mesh_tbl + i * 128
+        p3, p4 = struct.unpack_from('<QQ', template, base + 112)
+        if not p3 or not p4 or (p3, p4) != struct.unpack_from('<QQ', compiled, base + 112):
+            raise ValueError('Body mesh pointers changed')
+        nv, _, _, _, vs, size, vb, ib = struct.unpack_from('<6IQQ', template, p3)
+        for start, length in ((vb, vs), (ib, size)):
+            if start < gpu and i in proxies:
+                continue
+            if not gpu <= start < start + length <= shader_start:
+                raise ValueError(f'Unexpected body GPU span {i}')
+            mask[start:start+length] = True
+        mesh = mdl.decode_mesh(i)
+        if mesh is not None and i not in proxies:
+            if (hq and np.all(mesh.positions >= np.asarray(_HIDDEN_MIN) - 1e-5)
+                    and np.all(mesh.positions <= np.asarray(_HIDDEN_MAX) + 1e-5)):
+                hidden.append(i)
+                mesh = None
+        if mesh is not None:
+            active.append(i)
+            vs2, size2, vb2, ib2 = struct.unpack_from('<IIQQ', compiled, p3 + 16)
+            if i not in proxies and min(vb2, ib2) < len(template):
+                raise ValueError(f'Unclassified template draw {i}')
+            protected.extend(((vb2, vs2), (ib2, size2)))
+            continue
+        if i in proxies:
+            raise ValueError(f'Missing proxy {i}')
+        _collapse_mesh_ranges_r2(out, mdl._mesh_tbl, i)
+        struct.pack_into('<3I', out, p3, 0, 0, 0)
+        for delta in (48, 60):
+            struct.pack_into('<I', out, base + delta, 0)
+        # Race subdivision can read control points even with an empty draw.
+        a, b = struct.unpack_from('<HH', template, base + 56)
+        if not hq and any(flags or count for flags, _, _, count in struct.iter_unpack(
+                '<4I', template[p4:p4 + 16 * max(1, a+b)])):
+            stride = mdl.fvfs[struct.unpack_from('<I', template, base+8)[0]].stride1
+            if nv * stride > vs or stride < 12:
+                raise ValueError('Invalid control point stride')
+            patches.append((vb, nv, stride))
+    if repack and not hq:
+        # Adjacent GPU allocations have 16-byte alignment padding. Never
+        # bridge a live proxy, patch or any nonzero bytes.
+        spans = np.flatnonzero(np.diff(np.r_[False, mask, False])).reshape(-1, 2)
+        for end, start in zip(spans[:-1, 1], spans[1:, 0]):
+            if start == align_up(int(end), 16) and not any(out[end:start]):
+                mask[end:start] = True
+    for start, length in protected:
+        mask[start:start+length] = False
+    np.frombuffer(out, dtype=np.uint8, count=shader_start)[mask] = 0
+    for start, count, stride in patches:
+        if not mask[start:start + count*stride].all():
+            raise ValueError('Shared patch and proxy storage')
+        np.ndarray((count, 3), '<f4', out, start, (stride, 4))[:] = (0, .27, .55)
+    saved = 0
+    if repack and not hq:
+        for start, count, stride in patches:
+            mask[start:start+count*stride] = False
+        saved = _reuse_retired_buffers(out, mdl, active, mask, len(template))
+    if hq:
+        from modkit.targets.gt7.cockpit import _write_model_bounds
+        for group in ('GTBE_BODY','GTBE_MENU_INTERIOR','GTBE_SHADOW_BOX','GTBE_SHADOW_PLANE',
+                      'GTBE_SS_SHADOW_BOX','GTBE_OCCLUSION','GTBE_OCCLUSION_MAIN'):
+            slots = {v.mesh_idx for v in mdl.walk_model_vm(group)} & set(active)
+            if slots:
+                points = np.vstack([mdl.decode_mesh(i).positions for i in sorted(slots)])
+                _write_model_bounds(out, mdl, group, points)
+    result = bytes(out)
+    check = gt7_mdl4.parse_mdl4(result, None)
+    for i in range(mdl._mesh_cnt):
+        after = check.decode_mesh(i)
+        if i in active:
+            before = mdl.decode_mesh(i)
+            if after is None or not np.array_equal(before.positions, after.positions) or not np.array_equal(before.indices, after.indices):
+                raise ValueError(f'Live body geometry changed at {i}')
+        elif after is not None:
+            raise ValueError(f'Legacy draw remains at {i}')
+    return result, dict(live=active, hidden=hidden, retired_bytes=int(mask.sum()), patches=len(patches), saved=saved)
+
+
+def retire_unused_car_images(raw, resource, stats):
+    """Keep named engine effects and every live binding. Blank dormant ct_ BC7 slots."""
+    import hashlib
+    mdl = gt7_mdl4.parse_mdl4(raw, None)
+    cpu = struct.unpack_from('<I', raw, 8)[0]
+    txs = struct.unpack_from('<Q', raw, 0x108)[0]
+    descs = struct.unpack_from('<Q', raw, txs + 32)[0]
+    used = set(stats.get('retired_images', []))
+    for i in stats['geometry_cleanup']['live']:
+        used.update(mdl.materials[mdl.resolve_mesh_material(i)[0]].tex_ids)
+    out = bytearray(raw)
+    removed = []
+    # Transparent black BC7 mode 6 block. Fill all tiled mip levels and padding.
+    block = bytes([0x40]) + bytes(15)
+    for i, td in enumerate(mdl.txs3.descs):
+        if i in used or not td.name.startswith('ct_'):
+            continue
+        start, length, *_ = mdl.txs3.img_entries[td.img_idx]
+        key = struct.unpack_from('<Q', raw, descs + 72*i + 64)[0]
+        if (td.img_idx != i or td.dfmt != gt7_txs3.DFMT_BC7 or len(td.name) != 51
+                or not cpu <= start < start+length <= len(raw) or length % 16
+                or key+51 >= cpu or out[key:key+51] != td.name.encode()):
+            raise ValueError(f'Unsupported inactive texture {resource}/{i}')
+        for j, other in enumerate(mdl.txs3.descs):
+            if i == j:
+                continue
+            off, size, *_ = mdl.txs3.img_entries[other.img_idx]
+            if off < start+length and start < off+size:
+                raise ValueError('Aliased texture storage')
+        tag = hashlib.sha256(f'{resource}/{i}/unused'.encode()).hexdigest()[:48]
+        out[key:key+51] = ('ct_' + tag).encode()
+        out[start:start+length] = block * (length//16)
+        removed.append(i)
+    stats['inactive_images'] = removed
+    return bytes(out)
+
+
+def retire_body_streams(raw, resource, *, hq):
+    """Retire the compatibility body's unneeded external images without moving CPU pointers."""
+    from modkit.targets.gt7.body_textures import _bc7_mips
+    import hashlib
+    from PIL import Image
+
+    mdl = gt7_mdl4.parse_mdl4(raw)
+    if mdl.mesh_sep or not mdl.img_sep:
+        raise ValueError('Only image-only manifests can be retired')
+    # Reject a new active texture consumer. The compatibility HQ body keeps
+    # several old draws inside the documented hidden bounds.
+    hidden = []
+    for mi in range(mdl._mesh_cnt):
+        mesh = mdl.decode_mesh(mi)
+        if mesh is None:
+            continue
+        material = mdl.materials[mdl.resolve_mesh_material(mi)[0]]
+        if not set(material.tex_ids).intersection(mdl.img_sep):
+            continue
+        if (not hq or not np.isfinite(mesh.positions).all()
+                or np.any(mesh.positions < np.asarray(_HIDDEN_MIN) - 1e-5)
+                or np.any(mesh.positions > np.asarray(_HIDDEN_MAX) + 1e-5)):
+            raise ValueError(f'Visible mesh {mi} still uses streamed images')
+        hidden.append(mi)
+
+    buf = bytearray(raw)
+    cpu = struct.unpack_from('<I', raw, 8)[0]
+    txs = struct.unpack_from('<Q', raw, 0x108)[0]
+    descs, images = struct.unpack_from('<QQ', raw, txs + 32)
+    # Keep texture indices and color space stable for dormant shader layouts.
+    # Each 32x32 BC7 binding receives six complete padded mip levels.
+    blank = _bc7_mips(Image.new('RGBA', (32, 32), (0, 0, 0, 0)))
+    for tid in sorted(mdl.img_sep):
+        td = mdl.txs3.descs[tid]
+        if (td.img_idx != tid or td.dfmt != gt7_txs3.DFMT_BC7 or td.tile_mode != 13
+                or mdl.txs3.img_entries[tid][0] or len(td.name) < 51):
+            raise ValueError(f'Unexpected streamed image {tid}')
+        desc = descs + tid * 72
+        key = struct.unpack_from('<Q', raw, desc + 64)[0]
+        if key + len(td.name) >= cpu or raw[key:key+len(td.name)] != td.name.encode('ascii'):
+            raise ValueError('Invalid texture name range')
+        tag = hashlib.sha256(f'{resource}/{tid}/inline-bc7'.encode()).hexdigest()[:48]
+        buf[key:key+len(td.name)] = ('ct_' + tag).encode().ljust(len(td.name), b'\0')
+        buf.extend(bytes(-len(buf) % 256))
+        struct.pack_into('<3I', buf, desc + 8, 0x7007C01F, 0x96D50FAC, 31 << 13)
+        struct.pack_into('<I', buf, desc + 28, len(blank))
+        struct.pack_into('<QIIHHI', buf, images + 48 * tid, len(buf), len(blank), 0x01060700, 32, 32, 1)
+        buf.extend(blank)
+    start = struct.unpack_from('<Q', raw, 0x188)[0]
+    a, b, chunks, entries = struct.unpack_from('<4Q', raw, start + 32)
+    end = entries + len(mdl.img_sep) * 16
+    if ((a, b, chunks, entries) != (start+96, start+112, start+128, start+256)
+            or end > cpu or struct.unpack_from('<5I', raw, start) != (0, 1, 1, 5, len(mdl.img_sep))):
+        raise ValueError('Unsupported body stream directory')
+    buf[start:end] = bytes(end - start)
+    struct.pack_into('<5I', buf, start, 0, 1, 1, 1, 0)
+    struct.pack_into('<3Q', buf, start + 32, a, b, chunks)
+    struct.pack_into('<II', buf, a, 0, 1)
+    struct.pack_into('<I', buf, 12, len(buf) - cpu)
+    return bytes(buf), {'retired_images': sorted(mdl.img_sep), 'hidden_consumers': hidden,
+                        'output_size': len(buf)}
+
+
+def _write_part_box(buf, name, low, high):
+    ref = buf.index(struct.pack('<Q', buf.index(name + bytes(1))))
+    if struct.unpack_from('<I', buf, ref+8)[0] != 8:
+        raise ValueError('Unexpected CAR5 part box')
+    for i in range(8):
+        corner = (high[0] if i & 1 else low[0],
+                  high[1] if i in (2, 3, 4, 5) else low[1],
+                  high[2] if i < 4 else low[2])
+        struct.pack_into('<3f', buf, ref+12+12*i, *corner)
+
+
+def source_tail_boxes(info, body, switch):
+    """Derive CAR5 rear light bounds from the compiled GT5 brake surfaces."""
+    mdl = gt7_mdl4.parse_mdl4(body, None)
+    points = mdl.decode_mesh(switch['braking']).positions
+    if not np.isfinite(points).all() or np.any(points[:, 2] <= 0):
+        raise ValueError('Invalid rear brake geometry')
+    out = bytearray(info)
+    for name, group in ((b'L_TAILLIGHT', points[points[:, 0] < 0]),
+                        (b'R_TAILLIGHT', points[points[:, 0] > 0]), (b'TAIL_BB', points)):
+        if len(group) < 3:
+            raise ValueError('Expected bilateral brake lamps')
+        low, high = group.min(axis=0), group.max(axis=0)
+        # Enclose planar additive cards in a nonzero box at millimetre precision.
+        _write_part_box(out, name, np.floor(low*1000-0.5)/1000, np.ceil(high*1000+0.5)/1000)
+    return bytes(out)
+
+
+def _driving_cameras(raw, buf, main):
+    """CAR5 camera translations are already in view space in both generations."""
+    count, src = struct.unpack_from('>II', raw, 0x58)
+    size, dst = struct.unpack_from('<I4xQ', buf, main+0x78)
+    if (count != 30 or size != 34 or not 0 < src <= len(raw)-count*32
+            or not 0 < dst <= len(buf)-size*32):
+        raise ValueError('Unknown CAR5 camera table')
+    # GT7 keeps a second array of the same camera transforms, stride 40.
+    count2, mirror = struct.unpack_from('<I4xQ', buf, main+0x1a8)
+    if count2 or mirror:
+        if count2 != size or not 0 < mirror <= len(buf)-40*size:
+            raise ValueError('Unknown CAR5 extended camera table')
+        if any(buf[dst+32*i:dst+32*i+28] != buf[mirror+40*i:mirror+40*i+28]
+               for i in (26,27,33)):
+            raise ValueError('Inconsistent native eye transforms')
+    for index in (3,4,14,15,16,17,18,19,26,27,28,29,33):
+        row = struct.unpack_from('>7f', raw, src+32*(26 if index == 33 else index))
+        if not np.isfinite(row).all() or not 0 < row[6] < 10:
+            if index not in (26,27,33):
+                continue
+            raise ValueError('Invalid GT5 camera')
+        # The extra GT7 driving view has its own lens, sharing the eye position.
+        values = row[:6] if index == 33 else row
+        struct.pack_into('<%df' % len(values), buf, dst+32*index, *values)
+        if mirror:
+            buf[mirror+40*index:mirror+40*index+28] = buf[dst+32*index:dst+32*index+28]
+    if mirror:
+        # The lateral observation offset points toward the other seat.
+        side = mirror+40*33+32
+        x, = struct.unpack_from('<f',buf,dst+26*32)
+        base, = struct.unpack_from('<f',buf,side)
+        if abs(abs(base)-.35) < 1e-5 and abs(x) > .001:
+            struct.pack_into('<f',buf,side,float(np.copysign(abs(base),x)))
+
+
+def _source_driver(buf, main, source_dir, bbox_min, bbox_max):
+    """Translate the shared CAR5 pose prefix and re-anchor GT7 camera/seat records."""
+    import hashlib
+    import json
+    path, = (source_dir / 'source/car/info').iterdir()
+    raw = path.read_bytes()
+    meta = json.loads((source_dir / 'car_info.json').read_text('utf8'))
+    if (raw[:4] != b'CAR5' or buf[:4] != b'CAR5' or hashlib.sha256(raw).hexdigest() != meta['sha256']
+            or struct.unpack_from('>I', raw, 8)[0] != len(raw)):
+        raise ValueError('Unexpected CAR5 source')
+    src, = struct.unpack_from('>I', raw, 0x68)
+    dst, = struct.unpack_from('<Q', buf, main+0x98)
+    if not (0 < src <= len(raw)-104 and 0 < dst <= len(buf)-312):
+        raise ValueError('Missing CAR5 driver')
+    pose = np.array(struct.unpack_from('>26f', raw, src))
+    hip = pose[13:16]
+    if (not np.isfinite(pose).all() or np.any(hip < bbox_min) or np.any(hip > bbox_max)
+            or abs(np.linalg.norm(pose[3:6])-1) > .01 or not .08 < pose[6] < .3):
+        raise ValueError('Unsupported driver pose')
+    delta = hip - struct.unpack_from('<3f', buf, dst+0x34)
+    # Wheel, pedals, hip, back angle and shift controls share the same layout.
+    struct.pack_into('<26f', buf, dst, *pose)
+    if any((source_dir / 'source/car/interior').glob('????????')):
+        _driving_cameras(raw, buf, main)
+        # The common block extends through secondary controls and mirror positions.
+        controls = struct.unpack_from('>23f', raw, src+104)
+        if not np.isfinite(controls).all() or max(map(abs, controls)) > 10:
+            raise ValueError('Unexpected CAR5 controls')
+        struct.pack_into('<23f', buf, dst+104, *controls)
+        # The second seat reference uses the opposite lateral convention.
+        struct.pack_into('<3f', buf, dst+196, -hip[0], hip[1], hip[2])
+        axis = pose[3:6]
+        radius = pose[6]
+        extent = radius * np.sqrt(np.maximum(0., 1.-axis**2))
+        _write_part_box(buf, b'STEERING_BB', pose[:3]-extent, pose[:3]+extent)
+
+    def translate(offset):
+        xyz = struct.unpack_from('<3f', buf, offset)
+        struct.pack_into('<3f', buf, offset, *(xyz+delta))
+
+    def record(name):
+        at = buf.index(name + bytes(1))
+        return buf.index(struct.pack('<Q', at))
+
+    for offset in (0x120, 0x12c):
+        translate(dst+offset)
+    translate(record(b'interior_driver')+16)
+    seat = record(b'SEAT_BB')
+    if struct.unpack_from('<I', buf, seat+8)[0] != 8:
+        raise ValueError('Unexpected CAR5 seat box')
+    for i in range(8):
+        translate(seat+12+12*i)
+    _write_part_box(buf, b'BODY_BB', bbox_min, bbox_max)
+
+
+def compile_car5_info(
+    template_car5_bytes: bytes,
+    bbox_min: Sequence[float],
+    bbox_max: Sequence[float],
+    front_axle_z: float,
+    rear_axle_z: float,
+    tire_diameter: Optional[float] = None,
+    driver_pos: Optional[Tuple[float, float, float]] = None,
+    seat_dy: float = 0.0,
+    driver_blk_dy: float = 0.0,
+    source_dir=None,
+) -> bytes:
+    """Update GT7 CAR5 info bounds, axle Z coordinates, tire diameter, and track/replay driver poses."""
+    buf = bytearray(template_car5_bytes)
+    off_main = struct.unpack_from('<Q', buf, 0x10)[0]
+    off_bbox_n = struct.unpack_from('<Q', buf, 0x28)[0]
+
+    struct.pack_into('<6f', buf, off_bbox_n, *bbox_min[:3], *bbox_max[:3])
+
+    cnt_axles = struct.unpack_from('<I', buf, off_main + 0x58)[0]
+    off_axles = struct.unpack_from('<Q', buf, off_main + 0x60)[0]
+    if off_axles != 0 and 0 < cnt_axles <= 8:
+        for i in range(cnt_axles):
+            ax, ay, az = struct.unpack_from('<3f', buf, off_axles + i * 16)
+            if az < 0.0:
+                struct.pack_into('<f', buf, off_axles + i * 16 + 8, float(front_axle_z))
+            else:
+                struct.pack_into('<f', buf, off_axles + i * 16 + 8, float(rear_axle_z))
+
+    if tire_diameter is not None and 0.40 <= tire_diameter <= 1.00:
+        struct.pack_into('<f', buf, off_main + 0xA8, float(tire_diameter))
+
+    if source_dir is not None:
+        _source_driver(buf, off_main, source_dir, bbox_min, bbox_max)
+        return bytes(buf)
+
+    if driver_blk_dy != 0.0:
+        p_drv = struct.unpack_from('<Q', buf, off_main + 0x98)[0]
+        if p_drv != 0 and p_drv + 0x138 <= len(buf):
+            for rel in (0x004, 0x020, 0x02C, 0x038, 0x050, 0x124, 0x130):
+                cur_y = struct.unpack_from('<f', buf, p_drv + rel)[0]
+                struct.pack_into('<f', buf, p_drv + rel, max(0.02, cur_y + float(driver_blk_dy)))
+
+    if driver_pos is not None:
+        s_drv = buf.find(b'interior_driver\x00')
+        if s_drv != -1:
+            ref_drv = buf.find(struct.pack('<Q', s_drv))
+            if ref_drv != -1 and ref_drv + 0x1C <= len(buf):
+                struct.pack_into('<3f', buf, ref_drv + 0x10, *[float(v) for v in driver_pos])
+
+    if seat_dy != 0.0:
+        s_seat = buf.find(b'SEAT_BB\x00')
+        if s_seat != -1:
+            ref_seat = buf.find(struct.pack('<Q', s_seat))
+            if ref_seat != -1 and ref_seat + 0x0C + 8 * 12 <= len(buf):
+                for i in range(8):
+                    off_c = ref_seat + 0x0C + i * 12
+                    cur_y = struct.unpack_from('<f', buf, off_c + 4)[0]
+                    struct.pack_into('<f', buf, off_c + 4, max(0.01, cur_y + float(seat_dy)))
+
+    return bytes(buf)
+
+
+def _p150_bound_mats(raw: bytes) -> set[int]:
+    p150 = struct.unpack_from('<Q', raw, 0x150)[0]
+    if p150 == 0:
+        return set()
+    cnt150 = struct.unpack_from('<H', raw, p150)[0]
+    arr150 = struct.unpack_from('<Q', raw, p150 + 8)[0]
+    bound: set[int] = set()
+    for i in range(cnt150):
+        _sp, code, _u1, tptr, _u2 = struct.unpack_from('<QIIQQ', raw, arr150 + i * 0x20)
+        tcnt = code >> 16
+        if tptr and tcnt:
+            for j in range(tcnt):
+                bound.add(struct.unpack_from('<H', raw, tptr + j * 16)[0])
+    return bound
+
+
+def retain_live_bindings(raw, stats):
+    """Drop p150 targets only when no live mesh references their material."""
+    mdl = gt7_mdl4.parse_mdl4(raw, None)
+    live = {mdl.resolve_mesh_material(i)[0] for i in stats['geometry_cleanup']['live']}
+    if not live or not live <= set(range(len(mdl.materials))):
+        raise ValueError('Invalid live material set')
+    out = bytearray(raw)
+    _unlink_p150_materials(out, set(range(len(mdl.materials))) - live)
+    check = gt7_mdl4.parse_mdl4(out, None)
+    for i in live:
+        if check.materials[i] != mdl.materials[i]:
+            raise ValueError(f'Live material binding changed: {i}')
+    return bytes(out), sorted(live)
+
+
+def install_factory_rows(raw, stats, colors, hq):
+    """Use GT7's per-variation material rows plus the two reserved fallback rows."""
+    mdl = gt7_mdl4.parse_mdl4(raw, None)
+    out = bytearray(raw)
+    def q(at):
+        return struct.unpack_from('<Q', raw, at)[0]
+    ms = q(0x100)
+    mats, layouts, table = q(ms+72), q(ms+80), q(ms+96)+24
+    panel, sample = (137, 145) if hq else (81, 14)
+    desc = mdl.t4_tables[1]
+    live = stats['geometry_cleanup']['live']
+    def group(i):
+        return struct.unpack_from('<H', raw, mdl._mesh_tbl+i*128+20)[0]
+    solid_ref = stats['diffuse_atlas']['native_paint'].get('reference_material')
+    if (desc.n_rows != 3 or [i for i in live if group(i) == 1] != [panel]
+            or (sample not in live and solid_ref is None) or panel not in live):
+        raise ValueError('Unexpected paint table consumers')
+    slot = struct.unpack_from('<I', raw, mdl._mesh_tbl+panel*128+4)[0]
+    ref = mats + (solid_ref if solid_ref is not None else mdl.resolve_mesh_material(sample)[0])*48
+    if struct.unpack_from('<I', raw, ref+8)[0] != (103 if hq else 74):
+        raise ValueError('Unexpected solid surface shader')
+    protected = {mdl.resolve_mesh_material(i)[0] for i in live}
+    if solid_ref is not None:
+        protected.add(solid_ref)
+    uniforms = [q(mats+i*48+24) for i in range(len(mdl.materials))]
+    ids = []
+    for i, ptr in enumerate(uniforms):
+        dest = mats+i*48
+        layout, = struct.unpack_from('<H', raw, dest+8)
+        capacity, = struct.unpack_from('<H', raw, layouts+40*layout+8)
+        if (not ptr or i in protected or not q(dest+16) or capacity < 88
+                or uniforms.count(ptr) != 1 or not ms <= ptr < ptr+88 <= q(0x108)):
+            continue
+        out[dest:dest+24] = raw[ref:ref+24]
+        size = 88 if hq else 20
+        out[ptr:ptr+size] = raw[q(ref+24):q(ref+24)+size]
+        struct.pack_into('<3f', out, ptr+(64 if hq else 0), *(v/255 for v in colors[len(ids)]))
+        ids.append(i)
+        if len(ids) == len(colors):
+            break
+    if len(ids) != len(colors):
+        raise ValueError('Insufficient independent material storage')
+    tail = stats['diffuse_atlas'].get('tail')
+    keep = {tail['material']} if tail else set()
+    if 'controlled_tail' in stats['diffuse_atlas']:
+        keep.add(stats['diffuse_atlas']['controlled_tail']['material'])
+    if 'material' in stats.get('light_states',{}):
+        keep.add(stats['light_states']['material'])
+    # Keep the native tail controller outside the reclaimed area.
+    # Reuse only consecutive cleared p150 target arrays, never pointer records.
+    _unlink_p150_materials(out, set(range(len(mdl.materials))) - keep)
+    p = q(0x150)
+    ar = q(p+8)
+    start = end = q(ar+16)
+    rows = []
+    for n, material in enumerate(ids + [ids[0], ids[0]]):
+        row = list(desc.rows[0 if n < len(ids) else n-len(ids)+1])
+        row[slot] = material
+        rows.extend(row)
+    for i in range(struct.unpack_from('<H', raw, p)[0]):
+        entry = ar+i*32
+        if struct.unpack_from('<H', out, entry+10)[0]:
+            start = end = 0
+            continue
+        if q(entry+16) != end:
+            start = end = q(entry+16)
+        end += struct.unpack_from('<H', raw, entry+10)[0]*16
+        if end-start >= 4*len(rows):
+            break
+    if end-start < len(rows)*4 or any(out[start:end]):
+        raise ValueError('Insufficient retired control storage')
+    struct.pack_into('<I', out, table+8, len(ids)+2)
+    struct.pack_into('<Q', out, table+16, start)
+    struct.pack_into(f'<{len(rows)}I', out, start, *rows)
+    # Each t4 record also indexes a sorted (pool-relative name, local row)
+    # slice in ms+0x70. Leaving the original 3 entries reads into TXS3.
+    pool = q(ms+64)
+    names = q(ms+112)
+    first, = struct.unpack_from('<I', raw, table+12)
+    count, = struct.unpack_from('<I', raw, ms+32)
+    if first != 1 or count != first + desc.n_rows or pool != q(0xc8):
+        raise ValueError('Unexpected material name directory')
+    keys = [f'extColor{i}' for i in range(len(ids))] + ['patternPaint', 'paint']
+    directory = q(0x188) + 256
+    strings = directory + 8*(first+len(keys))
+    blob = bytearray()
+    records = bytearray(raw[names:names+8*first])
+    for key, index in sorted((key, i) for i, key in enumerate(keys)):
+        records.extend(struct.pack('<II', strings+len(blob)-pool, index))
+        blob.extend(key.encode('ascii') + b'\0')
+    limit = strings + len(blob)
+    if not q(0x188) or limit > q(0x1a8) or any(raw[directory:limit]):
+        raise ValueError('No retired stream space for material names')
+    out[directory:limit] = records + blob
+    struct.pack_into('<Q', out, ms+112, directory)
+    struct.pack_into('<I', out, ms+32, first+len(keys))
+    stats['factory_rows'] = dict(mesh=panel, materials=ids, colors=colors)
+    return bytes(out)

@@ -1,0 +1,13 @@
+# Default owners. Replace with additional maintainers as the project grows.
+* @DarkLink
+
+# Sensitive governance and security surface requires owner review.
+/LICENSE @DarkLink
+/LICENSES/ @DarkLink
+/PROVENANCE.md @DarkLink
+/THIRD_PARTY_NOTICES.md @DarkLink
+/SECURITY.md @DarkLink
+/scripts/check_repo_hygiene.py @DarkLink
+/scripts/hygiene_allowlist.toml @DarkLink
+/.github/ @DarkLink
+/.githooks/ @DarkLink

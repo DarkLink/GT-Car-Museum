@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GT-Car-Museum reference pack manifest v0.1",
+  "type": "object",
+  "description": "Generic manifest schema for a local, non-public reference pack. Public examples are synthetic.",
+  "required": [
+    "pack_id",
+    "schema_version",
+    "files",
+    "files_sha256"
+  ],
+  "properties": {
+    "pack_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]+$"
+    },
+    "schema_version": {
+      "const": "0.1"
+    },
+    "created_at": {
+      "type": "string"
+    },
+    "visibility": {
+      "type": "string"
+    },
+    "source_snapshot": {
+      "type": "object"
+    },
+    "note": {
+      "type": "string"
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1
+    },
+    "files_sha256": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      }
+    },
+    "content_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}
