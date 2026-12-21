@@ -41,7 +41,7 @@ jobs:
       # If this repository moves under an organization account, verify
       # gitleaks-action licensing/secret requirements first.
       - name: Secret scan (gitleaks)
-        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2 (SHA pinned)
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v2 (SHA pinned)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Synthetic unit tests
