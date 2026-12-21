@@ -48,6 +48,11 @@ Keep a Changelog; the project uses semantic versioning for its own source.
   tree does not generate encrypted game overlays.
 - Split synthetic unit tests from local integration tests; integration tests
   skip with explicit reasons when their workspace is not configured.
+- Updated pinned GitHub Actions (`actions/checkout` v7.0.1,
+  `actions/setup-python` v7.1.0, `gitleaks/gitleaks-action` v3.0.0) for
+  SHA-256 repository support and allowed the history guard to ignore full
+  object IDs that resolve in the repository (for example SHA-256 merge-commit
+  messages) while still rejecting unrelated long hex tokens.
 
 ### Removed
 

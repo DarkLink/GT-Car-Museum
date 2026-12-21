@@ -138,6 +138,35 @@ class TestHygieneGuard(unittest.TestCase):
             self.assertIn(b"import gt7_vfs", contents)
             self.assertIn("add sample".encode(), contents)
 
+    def test_history_message_allows_existing_object_ids_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
+            (repo / "ok.py").write_text("print('ok')\n", encoding="utf-8")
+            subprocess.run(["git", "add", "ok.py"], cwd=repo, check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            oid = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True,
+                                 stdout=subprocess.PIPE, text=True).stdout.strip()
+            subprocess.run(["git", "commit", "--allow-empty", "-m", f"Merge {oid} into {oid}"], cwd=repo,
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            random_digest = "a1b2c3d4" * 8
+            subprocess.run(["git", "commit", "--allow-empty", "-m", f"bad {random_digest}"], cwd=repo,
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with mock.patch.object(guard, "ROOT", repo):
+                candidates = guard.history_candidates()
+                merge = [c for c in candidates if c.path.startswith("<commit-message:") and b"Merge " in c.data]
+                bad = [c for c in candidates if c.path.startswith("<commit-message:") and b"bad " in c.data]
+            self.assertTrue(merge and bad)
+            self.assertEqual(
+                [v for c in merge for v in guard.check_content(c.path, c.data, self.allow(), code_only=True)
+                 if v.rule == "long-hex"], [])
+            self.assertIn("long-hex", {v.rule for c in bad for v in guard.check_content(c.path, c.data, self.allow(), code_only=True)})
+
     def test_committed_tree_passes_repository_guard(self):
         result = subprocess.run(
             [sys.executable, str(ROOT / "scripts" / "check_repo_hygiene.py"), "--all", "--quiet"],

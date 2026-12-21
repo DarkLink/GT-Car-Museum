@@ -365,10 +365,32 @@ def history_candidates() -> list[Candidate]:
     return out
 
 
+_MESSAGE_OBJECT_ID_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64,}(?![0-9a-fA-F])")
+
+
+def _git_object_exists(oid: str) -> bool:
+    proc = subprocess.run(
+        ["git", "cat-file", "-e", oid],
+        cwd=ROOT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return proc.returncode == 0
+
+
+def _sanitize_message_for_scan(text: str) -> str:
+    """Allow full object IDs in SHA-256 merge/tag messages, not random digests."""
+    def repl(match: re.Match[str]) -> str:
+        token = match.group(0)
+        return "x" * len(token) if _git_object_exists(token) else token
+    return _MESSAGE_OBJECT_ID_RE.sub(repl, text)
+
+
 def _message_candidates(oid: str, kind: str, label: str) -> list[Candidate]:
     text = _run_git(["cat-file", "-p", oid], text=True)
     assert isinstance(text, str)
     body = text.split("\n\n", 1)[1] if "\n\n" in text else text
+    body = _sanitize_message_for_scan(body)
     path = f"<{kind}-message:{label}:{oid[:12]}>"
     return [Candidate(path, body.encode("utf-8"), "100644", f"history:{kind}")]
 
