@@ -67,7 +67,7 @@ class TestWorkspaceAdopt(unittest.TestCase):
             self.assertTrue(report["ok"], report["errors"])
             self.assertTrue(report["copied"])
             self.assertTrue(report["verify_mismatches"] == [])
-            dest_glb = dest / "data/modkit/ir/gt5/demo/geometry/exterior_hq.glb"
+            dest_glb = (dest / "data/modkit/ir/gt5/demo/geometry/exterior_hq.glb").resolve()
             self.assertTrue(dest_glb.is_file())
             materials = json.loads((dest / "data/modkit/ir/gt5/demo/geometry/materials.json").read_text(encoding="utf-8"))
             self.assertEqual(materials["parts"]["exterior_hq"]["glb_file"], str(dest_glb))

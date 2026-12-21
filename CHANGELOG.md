@@ -53,7 +53,9 @@ Keep a Changelog; the project uses semantic versioning for its own source.
   gitleaks action step with a pinned, checksum-verified gitleaks 8.30.1 CLI
   download on Windows, and allowed the history guard to ignore full object IDs
   that resolve in the repository (for example SHA-256 merge-commit messages)
-  while still rejecting unrelated long hex tokens.
+  while still rejecting unrelated long hex tokens. Also made the workspace-adopt
+  unit test compare resolved temporary paths so it passes on Windows runners
+  with short temp names.
 
 ### Removed
 
