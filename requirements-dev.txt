@@ -1,0 +1,4 @@
+-r requirements.txt
+# The test suite uses the standard library unittest runner; no test framework
+# dependency is required. Ruff is optional and non-blocking in CI.
+ruff>=0.6
