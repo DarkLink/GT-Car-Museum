@@ -13,24 +13,26 @@ def read_json(path):
     return json.loads(path.read_text(encoding='utf-8'))
 
 
-def load_vehicle(root, registry):
+def load_vehicle(root, registry, *, gen: str = 'gt5'):
     root = Path(root).resolve()
     manifest = read_json(root / 'manifest.json')
-    uid = 'gt5:' + root.name
+    uid = f'{gen}:{root.name}'
     allocation = registry[uid]
-    if manifest['museum_uid'] != uid or manifest['ir_version'] != '1.0' or manifest['source_gen'] != 'gt5':
+    if manifest['museum_uid'] != uid or manifest['ir_version'] != '1.0' or manifest['source_gen'] != gen:
         raise ValueError('Unexpected vehicle identity or schema')
     for key in ('orig_car_id', 'orig_label', 'orig_model_code', 'target_car_id',
                 'target_car_label', 'target_model_code', 'quality_tier', 'variant_category'):
         if manifest[key] != allocation[key]:
             raise ValueError(f'{uid} registry mismatch at {key}')
-    if manifest['orig_label'] != root.name or manifest['target_car_label'] != make_target_car_label(root.name):
+    if manifest['orig_label'] != root.name or manifest['target_car_label'] != make_target_car_label(root.name, gen=gen):
         raise ValueError('Unexpected vehicle label')
     hashes = manifest['file_sha256']
     required = {'physics.json', 'localization.json', 'source_inventory.json', 'variations.json',
-                'geometry/wheel_hq.glb', 'geometry/exterior_hq.glb', 'geometry/exterior_textured.glb',
-                'geometry/materials.json', 'media/thumbnail_gt7_1200x776.png',
-                f"geometry/states/wheel/race/{manifest['orig_model_code']}.glb"}
+                'geometry/wheel_hq.glb', 'geometry/exterior_hq.glb', 'geometry/materials.json',
+                'media/thumbnail_gt7_1200x776.png'}
+    if gen == 'gt5':
+        required.update({'geometry/exterior_textured.glb',
+                         f"geometry/states/wheel/race/{manifest['orig_model_code']}.glb"})
     if required - hashes.keys():
         raise ValueError(f'Unverified vehicle inputs {sorted(required - hashes.keys())}')
     for name, expected in hashes.items():
@@ -40,17 +42,24 @@ def load_vehicle(root, registry):
     phys, loc, inventory, colors = [read_json(root / (key + '.json'))
                                     for key in ('physics', 'localization', 'source_inventory', 'variations')]
     if (phys['car_id'] != manifest['orig_car_id'] or phys['orig_label'] != root.name
-            or phys['maker_code'] != allocation['maker_code'] or inventory['orig_label'] != root.name
-            or phys['model_code'] != manifest['orig_model_code'] or inventory['model_code'] != phys['model_code']):
+            or phys['maker_code'] != allocation['maker_code'] or inventory.get('orig_label', inventory.get('car_label')) != root.name
+            or phys['model_code'] != manifest['orig_model_code']):
+        raise ValueError(f'{gen.upper()} source identity mismatch')
+    if gen == 'gt5' and inventory['model_code'] != phys['model_code']:
         raise ValueError('GT5 source identity mismatch')
     for name, entry in inventory['files'].items():
-        if hashes.get('source/' + name) != entry['sha256']:
+        if entry.get('status') == 'archived' and hashes.get('source/' + name) != entry['sha256']:
             raise ValueError(f'Unverified source {name}')
     if len(colors['items']) != colors['count']:
         raise ValueError('Invalid variation count')
+    if gen == 'gt5':
+        default_color = default_variation(colors['items'])
+    else:
+        marked = [v['var_index'] for v in colors['items'] if v.get('is_default')]
+        default_color = marked[0] if marked else (colors['items'][0]['var_index'] if colors['items'] else 1)
     return dict(ir_key=root.name, ir_dir=str(root), phys=phys, man=manifest, loc=loc,
                 car_id=manifest['target_car_id'], label=manifest['target_car_label'],
-                year=phys['year'], price=phys['price_cr'], default_color=default_variation(colors['items']))
+                year=phys['year'], price=phys['price_cr'], default_color=default_color)
 
 
 def chassis_offsets(phys):

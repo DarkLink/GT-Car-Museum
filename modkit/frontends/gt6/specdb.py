@@ -125,3 +125,154 @@ class Gt6SpecDb:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?", (name,)
         ).fetchone()
         return row is not None
+
+
+def build_normalized_physics(rec: dict[str, Any]) -> dict[str, Any]:
+    """Build generation-neutral physics fields from a raw GT6 SpecDB car record.
+
+    All raw GT6 table dicts remain untouched under ``gt6_raw`` in IR output.
+    """
+    gc = rec.get("GENERIC_CAR") or {}
+    maker = rec.get("MAKER") or {}
+    ch = rec.get("CHASSIS") or {}
+    en = rec.get("ENGINE") or {}
+    ge = rec.get("GEAR") or {}
+    lsd = rec.get("LSD") or {}
+    dt = rec.get("DRIVETRAIN") or {}
+    br = rec.get("BRAKE") or {}
+
+    mc_raw = gc.get("ModelCode")
+    model_code = f"{int(mc_raw):08d}" if isinstance(mc_raw, int) else str(mc_raw or "")
+
+    # Torque curve (rpmA..rpmS are in 100 rpm steps; torqueA..torqueS in 0.01 kgf*m)
+    curve: list[dict[str, float]] = []
+    for ch_idx in "ABCDEFGHIJKLMNOPQRST":
+        rk = en.get(f"rpm{ch_idx}")
+        tk = en.get(f"torque{ch_idx}")
+        if rk is None or tk is None or int(rk) <= 0:
+            continue
+        rpm = int(rk) * 100
+        kgfm = round(float(tk) / 100.0, 3)
+        nm = round(kgfm * 9.80665, 3)
+        ps = round(kgfm * rpm / 716.2, 2)
+        curve.append({"rpm": rpm, "torque_kgfm": kgfm, "torque_nm": nm, "power_ps": ps})
+
+    gear_count = int(ge.get("Nshift") or 0)
+    gear_cols = (
+        "Gear1st", "Gear2nd", "Gear3rd", "Gear4th", "Gear5th", "Gear6th",
+        "Gear7th", "Gear8th", "Gear9th", "Gear10th", "Gear11th",
+    )
+    ratios = [round(float(ge[c]) / 1000.0, 4) for c in gear_cols[:gear_count] if ge.get(c)]
+    rev_raw = ge.get("GearReverse")
+    final_min = float(ge.get("finalgearMIN") or 0) / 1000.0
+    final_max = float(ge.get("finalgearMAX") or 0) / 1000.0
+    final_df = float(ge.get("finalgearDF") or 0) / 1000.0
+
+    brake_f_nm = int(br.get("BraketorqueF") or 0)
+    brake_r_nm = int(br.get("BraketorqueR") or 0)
+    max_bt = max(brake_f_nm, brake_r_nm, 1)
+    # Preserve GT6 physical torques verbatim; provide bounded 0..255 ratios only for legacy validators.
+    front_raw = int(round(brake_f_nm / max_bt * 200)) if brake_f_nm > 0 else 0
+    rear_raw = int(round(brake_r_nm / max_bt * 200)) if brake_r_nm > 0 else 0
+
+    def _lsd_triplet(prefix: str, suffix: str) -> list[int]:
+        lo = int(lsd.get(f"{prefix}{suffix}MIN") or 0)
+        hi = int(lsd.get(f"{prefix}{suffix}MAX") or 0)
+        df = int(lsd.get(f"{prefix}{suffix}DF") or 0)
+        return [lo, hi, df]
+
+    rear_init = _lsd_triplet("LSDparam", "R")
+    rear_acc = _lsd_triplet("LSDparam2", "R")
+    rear_brk = _lsd_triplet("LSDparam3", "R")
+    lsd_adj = int(any(v[0] != v[1] for v in (rear_init, rear_acc, rear_brk)))
+
+    return {
+        "car_id": int(gc.get("CarID") or gc.get("ID") or 0),
+        "orig_label": str(gc.get("CarLabel") or ""),
+        "model_code": model_code,
+        "year": int(gc.get("Year") or 0),
+        "price_cr": int(gc.get("Price") or 0),
+        "maker_id": int(gc.get("Maker") or 0),
+        "maker_code": str(maker.get("MakerString") or ""),
+        "tuner_id": int(gc.get("Tuner") or 0),
+        "engine": {
+            "engine_id": int(en.get("ID") or 0),
+            "sound_id": int(en["soundNum"]) if en.get("soundNum") is not None else None,
+            "displacement": f"{en['displacement']}cc" if en.get("displacement") else "",
+            "layout": str(en.get("enginetype") or ""),
+            "valvetrain": str(en.get("cam") or ""),
+            "aspiration": str(en.get("aspiration") or ""),
+            "peak_display_ps": int(en.get("psvalue") or 0),
+            "redline_rpm": int(en.get("RedLine") or 0) * 100,
+            "limiter_rpm": int(en.get("revlimit") or 0),
+            "shift_rpm": int(en.get("shiftlimit") or 0),
+            "torque_curve": curve,
+        },
+        "chassis": {
+            "chassis_id": int(ch.get("ID") or 0),
+            "length_mm": int(ch.get("length") or 0),
+            "width_mm": int(ch.get("width") or 0),
+            "height_mm": int(ch.get("height") or 0),
+            "wheelbase_mm": int(ch.get("wheelbase") or 0),
+            "mass_kg": int(ch.get("mass") or gc.get("Weight") or 0),
+            "tread_front_mm": int(ch.get("treadF") or 0),
+            "tread_rear_mm": int(ch.get("treadR") or 0),
+            "front_weight_pct": round(float(ch.get("percentageF") or 0) / 10.0, 1),
+            "ride_height_mm": [
+                int(ch.get("original_rideHeight_F") or 0),
+                int(ch.get("original_rideHeight_R") or 0),
+            ],
+            "drag_coefficient": float(ch["cd"]) / 1000.0 if ch.get("cd") is not None else None,
+            "front_downforce": [
+                float(ch.get("clMINF") or 0) / 100.0,
+                float(ch.get("clMAXF") or 0) / 100.0,
+                float(ch.get("clDFF") or 0) / 100.0,
+            ],
+            "rear_downforce": [
+                float(ch.get("clMINR") or 0) / 100.0,
+                float(ch.get("clMAXR") or 0) / 100.0,
+                float(ch.get("clDFR") or 0) / 100.0,
+            ],
+        },
+        "gear": {
+            "gear_id": int(ge.get("ID") or 0),
+            "gear_count": gear_count,
+            "ratios": ratios,
+            "reverse_ratio": round(float(rev_raw) / 1000.0, 4) if rev_raw else 0.0,
+            "final_drive_min": round(final_min, 4),
+            "final_drive_max": round(final_max, 4),
+            "final_drive": round(final_df, 4),
+            "auto_set": False,
+        },
+        "lsd": {
+            "lsd_id": int(lsd.get("ID") or 0),
+            "category": lsd_adj,
+            "front": {
+                "type_code": int(lsd.get("difftypeF") or 0),
+                "initial_torque": _lsd_triplet("LSDparam", "F"),
+                "acceleration": _lsd_triplet("LSDparam2", "F"),
+                "braking": _lsd_triplet("LSDparam3", "F"),
+            },
+            "rear": {
+                "type_code": int(lsd.get("difftypeR") or 0),
+                "initial_torque": rear_init,
+                "acceleration": rear_acc,
+                "braking": rear_brk,
+            },
+        },
+        "drivetrain": {
+            "drivetrain_id": int(dt.get("ID") or 0),
+            "layout": int(dt.get("drivetype") or 0),
+            "layout_name": str(dt.get("DriveTypeName") or ""),
+            "inertia": round(float(dt.get("iflywheel") or 0) / 1000.0, 4),
+        },
+        "brake": {
+            "brake_id": int(br.get("ID") or 0),
+            "brake_torque_f_nm": brake_f_nm,
+            "brake_torque_r_nm": brake_r_nm,
+            "sidebrake_torque_nm": int(br.get("Sidebraketorque") or 0),
+            "front_raw": front_raw,
+            "rear_raw": rear_raw,
+        },
+        "gt6_raw": rec,
+    }

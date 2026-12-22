@@ -33,7 +33,7 @@ from modkit.frontends.gt6.mdl3_gt6 import (
     write_glb,
 )
 from modkit.frontends.gt6.rtext_rt04 import Gt6RtextReader
-from modkit.frontends.gt6.specdb import Gt6SpecDb
+from modkit.frontends.gt6.specdb import Gt6SpecDb, build_normalized_physics
 
 
 def _sha256_file(path: Path) -> str:
@@ -160,16 +160,26 @@ def export_car_ir_from_dir(
         encoding="utf-8",
     )
 
-    # 2. Physics / SpecDB
+    # 2. Physics / SpecDB (normalized generation-neutral top level + verbatim gt6_raw)
     spec_rec: dict[str, Any] = {}
+    phys_doc: dict[str, Any] = {}
     if specdb is not None:
         try:
             spec_rec = specdb.get_car_record(car_label)
+            phys_doc = build_normalized_physics(spec_rec)
         except KeyError:
             spec_rec = {"missing": True}
-    (out_dir / "physics.json").write_text(json.dumps(spec_rec, indent=2, ensure_ascii=False), encoding="utf-8")
+            phys_doc = {"missing": True}
+    (out_dir / "physics.json").write_text(json.dumps(phys_doc, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    variations_list = spec_rec.get("VARIATIONS", [])
+    raw_vars = spec_rec.get("VARIATIONS", [])
+    variations_list = []
+    for idx, v in enumerate(raw_vars, start=1):
+        item = dict(v)
+        item["var_index"] = int(v.get("var_order") or idx)
+        if len(raw_vars) == 1:
+            item["is_default"] = True
+        variations_list.append(item)
     (out_dir / "variations.json").write_text(
         json.dumps({"count": len(variations_list), "items": variations_list}, indent=2, ensure_ascii=False),
         encoding="utf-8",
@@ -229,6 +239,25 @@ def export_car_ir_from_dir(
     interior_path = _find_asset(src_dir, "interior")
     interior_s_path = _find_asset(src_dir, "interior_s")
     meter_path = _find_asset(src_dir, "meter")
+    hq_wheel = _find_asset(src_dir, "hq/wheel")
+    race_wheel = _find_asset(src_dir, "race/wheel")
+
+    for key, wpath, out_name in (
+        ("wheel_hq", hq_wheel, "wheel_hq.glb"),
+        ("wheel_race", race_wheel, "wheel_race.glb"),
+        ("interior", interior_path, "interior.glb"),
+    ):
+        if wpath is None:
+            continue
+        raw_mdl = wpath.read_bytes()
+        if not raw_mdl.startswith(b"MDL3"):
+            continue
+        try:
+            wmdl = Mdl3ModelSet(raw_mdl)
+            geom_stats[key] = wmdl.export_glb(geom_dir / out_name, filter_primary=False)
+        except (ValueError, IndexError, struct.error, OverflowError):
+            pass
+
     materials_doc["cockpit"] = {
         "has_interior": interior_path is not None,
         "has_interior_s": interior_s_path is not None,
@@ -290,7 +319,9 @@ def export_car_ir_from_dir(
         "museum_uid": f"gt6:{car_label}",
         "source_gen": "gt6",
         "source_build": source_build,
+        "orig_car_id": phys_doc.get("car_id", 0),
         "orig_label": car_label,
+        "orig_model_code": phys_doc.get("model_code", ""),
         "source_inventory": "source_inventory.json",
         "normalized": spec_rec.get("normalized", {}),
         "geometry_summary": geom_stats,
