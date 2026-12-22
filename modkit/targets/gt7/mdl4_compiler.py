@@ -2422,7 +2422,13 @@ def _source_driver(buf, main, source_dir, bbox_min, bbox_max):
     """Translate the shared CAR5 pose prefix and re-anchor GT7 camera/seat records."""
     import hashlib
     import json
-    path, = (source_dir / 'source/car/info').iterdir()
+    gt5_info_dir = source_dir / 'source/car/info'
+    if gt5_info_dir.is_dir():
+        path, = gt5_info_dir.iterdir()
+        has_interior = any((source_dir / 'source/car/interior').glob('????????'))
+    else:
+        path, = (source_dir / 'source').glob('*__info')
+        has_interior = any((source_dir / 'source').glob('*__interior'))
     raw = path.read_bytes()
     meta = json.loads((source_dir / 'car_info.json').read_text('utf8'))
     if (raw[:4] != b'CAR5' or buf[:4] != b'CAR5' or hashlib.sha256(raw).hexdigest() != meta['sha256']
@@ -2440,7 +2446,7 @@ def _source_driver(buf, main, source_dir, bbox_min, bbox_max):
     delta = hip - struct.unpack_from('<3f', buf, dst+0x34)
     # Wheel, pedals, hip, back angle and shift controls share the same layout.
     struct.pack_into('<26f', buf, dst, *pose)
-    if any((source_dir / 'source/car/interior').glob('????????')):
+    if has_interior:
         _driving_cameras(raw, buf, main)
         # The common block extends through secondary controls and mirror positions.
         controls = struct.unpack_from('>23f', raw, src+104)

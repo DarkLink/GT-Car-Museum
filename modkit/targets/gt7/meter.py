@@ -25,7 +25,7 @@ def _sprites(raw, entries, rendered=None):
                 raise ValueError('Invalid rendered instrument layer')
         else:
             image, = parse_txs3_entries(raw, offset)
-            if (reserved or (w,h) != (image.width,image.height) or image.fmt not in (0x9e,0xa5)
+            if (reserved or (w,h) != (image.width,image.height) or image.fmt not in (0x85,0x9e,0xa5,0xbe)
                     or image.data_size != 4*w*h or image.mip_count != 1
                     or offset+size > len(raw)):
                 raise ValueError('Unsupported STRB sprite')
@@ -118,12 +118,21 @@ def convert(raw, *, rendered=None):
     for i in range(number):
         shape = shapes+24*i
         ptr, count = read('II',shape+16)
-        if count != 1 or read('6I',ptr) != (ptr+8,1,i,ptr+20,1,0x1ffff) or read('II',ptr+32) != (ptr+40,4):
-            raise ValueError('Expected a single STRB quad')
+        if count < 1:
+            raise ValueError('Empty STRB shape')
         here = len(out)
-        struct.pack_into('<16sQQ',out,table+32*i,raw[shape:shape+16],here,1)
-        out.extend(struct.pack('<6Q8sQQ',here+16,1,i,here+40,1,0x1ffff,raw[ptr+24:ptr+32],here+72,4))
-        out.extend(raw[ptr+40:ptr+120])
+        struct.pack_into('<16sQQ',out,table+32*i,raw[shape:shape+16],here,count)
+        entries_off = reserve(16*count)
+        for q in range(count):
+            qptr, qone = read('II',ptr+8*q)
+            tid, p1, one2, mask, p2, four = read('4I8x2I',qptr)
+            if (qone != 1 or p1 != qptr+12 or one2 != 1 or mask != 0x1ffff
+                    or p2 != qptr+32 or four != 4):
+                raise ValueError('Expected STRB quad layout')
+            q_out = len(out)
+            struct.pack_into('<QQ',out,entries_off+16*q,q_out,1)
+            out.extend(struct.pack('<4Q8sQQ',tid,q_out+24,1,0x1ffff,raw[qptr+16:qptr+24],q_out+56,4))
+            out.extend(raw[qptr+32:qptr+112])
     for i in range(2,16):
         src, count = sections[i]
         section(i,count)

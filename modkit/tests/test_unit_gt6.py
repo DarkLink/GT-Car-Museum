@@ -365,6 +365,130 @@ class TestGt6RaceStreams(unittest.TestCase):
         tris = decode_gt6_pfmt_spu(buf, 16, 48, nv=20, qcnt=2, flags=0x00020A00)
         np.testing.assert_array_equal(tris, np.array([0, 1, 2, 10, 11, 12], dtype=np.uint32))
 
+    def test_terminal_draw_count_trims_trailing_padding_tris(self) -> None:
+        from modkit.frontends.gt6.mdl3_gt6 import decode_gt6_pfmt_spu
+
+        # Pack 5 triangles in qcnt=2 (first 4 valid, 5th is trailing padding).
+        # Terminal opcode 0110011100 has ntri//4 = 1 at bits [p+39:p+50], so tri #4 must be trimmed.
+        tris_raw = [0, 1, 2, 1, 2, 3, 2, 3, 4, 3, 4, 5, 0, 5, 9]
+        bits = "".join(f"{v:010b}" for v in tris_raw).ljust(256, "0")
+        idx_blob = int(bits, 2).to_bytes(32, "big")
+        op_final = "0110011100" + "0" * 29 + f"{1:011b}" + "0" * 10
+        fmt_bits = (f"{0x28000800:032b}" + "0" * 20 + op_final).ljust(256, "0")
+        fmt_blob = int(fmt_bits, 2).to_bytes(32, "big")
+        buf = b"\x00" * 16 + idx_blob + fmt_blob
+        tris = decode_gt6_pfmt_spu(buf, 16, 48, nv=10, qcnt=2, flags=0x00020A00)
+        np.testing.assert_array_equal(
+            tris, np.array([0, 1, 2, 1, 2, 3, 2, 3, 4, 3, 4, 5], dtype=np.uint32)
+        )
+
+
+class TestGt6V11Regressions(unittest.TestCase):
+    def test_dmsb_true_string_offsets_scans_all_rows(self) -> None:
+        from modkit.formats.gt7.dmsb_writer import DmsbEditor
+
+        hdr = bytearray(0x20)
+        hdr[0:4] = b"dmsb"
+        row_size = 32
+        pool = b"\x00abc\x00_15\x00"
+        rows = bytearray()
+        for i in range(70):
+            r = bytearray(row_size)
+            struct.pack_into("<I", r, 0, i + 1)
+            struct.pack_into("<Q", r, 8, 1)  # real string "abc"
+            # First 65 rows hold 5 (start of "_15"); row 65+ hold 9000 (invalid ptr).
+            struct.pack_into("<Q", r, 24, 5 if i < 65 else 9000)
+            rows.extend(r)
+        struct.pack_into("<QQQ", hdr, 8, 70, len(hdr), len(hdr) + len(rows))
+        ed = DmsbEditor(bytes(hdr) + bytes(rows) + pool, "SUSPENSION.dmsb")
+        self.assertEqual(ed.true_string_offsets(), [8])
+
+    def test_extract_gt6_textures_matches_by_explicit_tid(self) -> None:
+        from dataclasses import dataclass
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from PIL import Image
+        from modkit.frontends.gt6.mdl3_gt6 import extract_gt6_textures_from_packs
+
+        @dataclass
+        class _FakeTex:
+            index: int
+            width: int
+            height: int
+            fmt: int
+            data_size: int
+            data_off: int = 0
+
+        body = bytearray(0x80)
+        body[0:4] = b"MDL3"
+        struct.pack_into(">I", body, 0x38, 0x40)  # non-zero p_txs3
+        # Pack directory has tid=5 FIRST (offset 0x40) and tid=2 SECOND (offset 0x50).
+        dec = bytearray(0x60)
+        struct.pack_into(">H", dec, 0x16, 2)  # n_tex_dir
+        struct.pack_into(">I", dec, 0x1C, 0x20)  # p_tex_tbl
+        struct.pack_into(">IIII", dec, 0x20, 5, 0x40, 0, 0)
+        struct.pack_into(">IIII", dec, 0x30, 2, 0x50, 0, 0)
+        dec[0x40:0x44] = b"FIVE"
+        dec[0x50:0x54] = b"TWOO"
+
+        fake_entries = [
+            _FakeTex(index=2, width=2, height=2, fmt=0x86, data_size=4),
+            _FakeTex(index=5, width=2, height=2, fmt=0x86, data_size=4),
+        ]
+        seen = {}
+
+        def fake_decode(buf, entry):
+            seen[entry.index] = buf[entry.data_off : entry.data_off + entry.data_size]
+            return Image.new("RGBA", (2, 2), (entry.index * 40, 0, 0, 255))
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("modkit.frontends.gt6.mdl3_gt6.Mdl3ModelSet") as mock_ms,
+            patch("modkit.frontends.gt6.mdl3_gt6.parse_txs3_entries", return_value=fake_entries),
+            patch("modkit.frontends.gt6.mdl3_gt6.decode_txs3_entry", side_effect=fake_decode),
+        ):
+            mock_ms.return_value.p_txs3 = 0x40
+            out = extract_gt6_textures_from_packs(bytes(body), (bytes(dec),), Path(tmp))
+
+        self.assertEqual([r["index"] for r in out], [2, 5])
+        self.assertEqual(seen, {5: b"FIVE", 2: b"TWOO"})
+        self.assertEqual([r["body_s_off"] for r in out], ["0x50", "0x40"])
+
+    def test_meter_convert_accepts_multi_quad_and_0x85_0xbe(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from modkit.targets.gt7 import meter
+
+        sh_off, list_off, q0_off, q1_off, tex_off, data_off = 208, 240, 264, 384, 512, 560
+        end_off = data_off + 16
+        raw = bytearray(end_off)
+        struct.pack_into("<4sII", raw, 0, b"STRB", 0, end_off)
+        struct.pack_into("<II", raw, 48 + 8 * 1, sh_off, 1)
+        struct.pack_into("<II", raw, 48 + 8 * 16, tex_off, 1)
+        struct.pack_into("<II", raw, sh_off + 16, list_off, 2)
+        struct.pack_into("<IIII", raw, list_off, q0_off, 1, q1_off, 1)
+        for qoff in (q0_off, q1_off):
+            struct.pack_into("<IIII8xII", raw, qoff, 0, qoff + 12, 1, 0x1FFFF, qoff + 32, 4)
+        struct.pack_into("<IIHHI", raw, tex_off, data_off - 32, 48, 2, 2, 0)
+        for fmt in (0x85, 0xBE):
+            fake = [
+                SimpleNamespace(
+                    width=2, height=2, fmt=fmt, data_size=16, mip_count=1, data_off=data_off, is_linear=(fmt == 0xBE)
+                )
+            ]
+            with patch("modkit.targets.gt7.meter.parse_txs3_entries", return_value=fake):
+                converted, stats = meter.convert(bytes(raw))
+            self.assertEqual(stats["shapes"], 1)
+            self.assertEqual(stats["sprites"], 1)
+            shapes_off, shapes_cnt = struct.unpack_from("<QQ", converted, 64 + 16 * 1)
+            self.assertEqual(shapes_cnt, 1)
+            entries_off, quad_cnt = struct.unpack_from("<QQ", converted, shapes_off + 16)
+            self.assertEqual(quad_cnt, 2)
+            q0_out, q0_one, q1_out, q1_one = struct.unpack_from("<4Q", converted, entries_off)
+            self.assertEqual((q0_one, q1_one), (1, 1))
+            self.assertEqual(q1_out - q0_out, 136)
+
 
 if __name__ == "__main__":
     unittest.main()

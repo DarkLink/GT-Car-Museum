@@ -73,10 +73,24 @@ def bind_body_pose(data, cabin):
     return result, changes
 
 
+def _find_source_asset(root, inv, rel_gt5, suffix_gt6):
+    """Locate a source asset in either GT5 nested layout or GT6 flat ``__`` layout."""
+    gt5_path = root/'source'/rel_gt5
+    if gt5_path.is_file():
+        return gt5_path, rel_gt5
+    for name in sorted(inv.get('files', ())):
+        if name.endswith(suffix_gt6):
+            cand = root/'source'/name
+            if cand.is_file():
+                return cand, name
+    raise FileNotFoundError(f'Missing cockpit source asset ({rel_gt5} / *{suffix_gt6})')
+
+
 def _source_pose(root, inv):
-    path = 'car/info/' + inv['model_code']
-    raw = (root/'source'/path).read_bytes()
-    if hashlib.sha256(raw).hexdigest() != inv['files'][path]['sha256']:
+    rel = 'car/info/' + str(inv.get('model_code', ''))
+    path, key = _find_source_asset(root, inv, rel, '__info')
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != inv['files'][key]['sha256']:
         raise ValueError('Stale cockpit driver data')
     offset, = struct.unpack_from('>I', raw, 104)
     return struct.unpack_from('>43f', raw, offset)
@@ -465,13 +479,20 @@ def build(root, template, *, display=None):
               78: ('GTBE_INTERIOR_SHADOW', 22)}
     screen_slot = None
     inv = json.loads((root/'source_inventory.json').read_text('utf8'))
-    path = 'car/interior/' + inv['model_code']
-    raw = (root/'source'/path).read_bytes()
+    rel = 'car/interior/' + str(inv.get('model_code', ''))
+    asset_path, path = _find_source_asset(root, inv, rel, '__interior')
+    raw = asset_path.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     if digest != inv['files'][path]['sha256']:
         raise ValueError('Stale source cockpit')
     src = Mdl3ModelSet(raw, textured=True)
     src.source_uv = True
+    is_pmsh = b'PMSH' in raw
+    pmsh_map = {}
+    if is_pmsh:
+        from modkit.frontends.gt6.mdl3_gt6 import decode_inline_pmsh_mdl3
+        _pm, _pms, _ = decode_inline_pmsh_mdl3(raw, exclude_proxies=False)
+        pmsh_map = {dm.mesh_idx: dm for dm in _pms}
     materials = src._parse_materials_summary(all_shapes=True)
     entries = parse_txs3_entries(raw, src.p_txs3)
     draws, deferred, gauges, steering = {}, {}, [], {}
@@ -487,7 +508,7 @@ def build(root, template, *, display=None):
         parts = name.upper().split('|')
         if parts[1] in ('GTBE_INTERIOR_DEPTH', 'GTBE_INTERIOR_SHADOW'):
             slot = 82 if parts[1] == 'GTBE_INTERIOR_DEPTH' else (78 if 'STEERING' in parts else 74)
-            mesh = src.decode_mesh(i)
+            mesh = pmsh_map.get(i) or src.decode_mesh(i)
             if mesh is None:
                 raise ValueError('Cannot decode cockpit auxiliary geometry')
             auxiliary.setdefault(slot, {})[i] = (mesh.positions, mesh.normals, mesh.uvs, mesh.indices.reshape(-1))
@@ -499,7 +520,7 @@ def build(root, template, *, display=None):
             deferred[i] = 'analog face mask'
             continue
         if 'GT_INTERIOR_WINDOW' in parts and 'WET' in parts:
-            mesh = src.decode_mesh(i)
+            mesh = pmsh_map.get(i) or src.decode_mesh(i)
             if mesh is None:
                 raise ValueError('Cannot decode GT5 window stencil')
             slot = _window_slot(mesh.positions)
@@ -511,7 +532,7 @@ def build(root, template, *, display=None):
         if any(t in parts for t in ('GT_INTERIOR_WINDOW','GT_NIGHT','GT_BRAKE_ON','WET')):
             deferred[i] = 'conditional'
             continue
-        mesh = src.decode_mesh(i)
+        mesh = pmsh_map.get(i) or src.decode_mesh(i)
         if mesh is None:
             deferred[i] = 'undecoded'
             continue
@@ -520,7 +541,8 @@ def build(root, template, *, display=None):
             continue
         if 'METER' in name.upper() or 'LCD' in parts:
             gauges.append(i)
-        if display and (i == display.get('face') or 'LCD' in parts or any(t.startswith('GT_EXT_METER') for t in parts)):
+        if display and (i == display.get('face') or 'LCD' in parts or 'METER_INTERIOR_FLASH' in parts
+                        or any(t.startswith('GT_EXT_METER') for t in parts)):
             slot = 49 if 'STEERING' in parts else 61
             if screen_slot not in (None, slot):
                 raise ValueError('Mixed moving and fixed display')
@@ -556,7 +578,7 @@ def build(root, template, *, display=None):
                 im = Image.new('RGB',(8,8),tuple(rgb or (96,96,96)))
         else:
             im = layout.images[key]
-        attr = src.fvfs[mesh.fvf_idx].get_attr(('map12','map1'))
+        attr = src.fvfs[mesh.fvf_idx].get_attr(('map12','map1')) if (not is_pmsh and 0 <= mesh.fvf_idx < len(src.fvfs)) else None
         half = bool(attr and attr.dtype == 1 and surfaces.fixed_sheet(mesh.uvs))
         uv = mesh.uvs * (2 if half else 1) if tid is not None or normal else np.full_like(mesh.uvs,.5)
         target = steering if moving else mapped if normal else draws

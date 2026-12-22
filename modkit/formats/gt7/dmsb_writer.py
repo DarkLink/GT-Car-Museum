@@ -144,7 +144,7 @@ class DmsbEditor:
 
     def true_string_offsets(self) -> List[int]:
         """Return 8-byte aligned offsets that consistently point to start of null-terminated strings."""
-        sample = self.rows[: min(len(self.rows), 64)]
+        sample = self.rows
         out: List[int] = []
         pool_len = len(self.str_pool)
         for off in range(0, self.row_size - 7, 8):

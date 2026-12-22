@@ -9,6 +9,7 @@ with zero bounding-box fitting).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace as dc_replace
 import json
 from pathlib import Path
@@ -38,6 +39,59 @@ def decompress_body_s(body_s_bytes: bytes) -> bytes:
         buf.extend(out)
         pos += used
     return bytes(buf)
+
+
+def decompress_body_s_packs(body_bytes: bytes, body_s_bytes: bytes) -> list[tuple[str, bytes]]:
+    """Decompress all named stream packs referenced by GT6 MDL3 header ``0xDC``.
+
+    Falls back to ``[("/", decompress_body_s(body_s_bytes))]`` when the pack table
+    is absent. Handles both raw-deflate (``flag & 0x80000000``) and uncompressed chunks.
+    """
+    if len(body_bytes) < 0xE0:
+        return [("/", decompress_body_s(body_s_bytes))]
+    p_dc = struct.unpack_from(">I", body_bytes, 0xDC)[0]
+    if p_dc <= 0 or p_dc + 12 > len(body_bytes):
+        return [("/", decompress_body_s(body_s_bytes))]
+    n_packs, _u1, p_list = struct.unpack_from(">III", body_bytes, p_dc)
+    if not (0 < n_packs <= 32) or p_list <= 0 or p_list + n_packs * 12 > len(body_bytes):
+        return [("/", decompress_body_s(body_s_bytes))]
+
+    packs: list[tuple[str, bytes]] = []
+    for pi in range(n_packs):
+        name_off, _cnt, p_desc = struct.unpack_from(">III", body_bytes, p_list + pi * 12)
+        if p_desc <= 0 or p_desc + 16 > len(body_bytes):
+            break
+        pack_name = ""
+        if 0 < name_off < len(body_bytes):
+            pack_name = body_bytes[name_off : name_off + 64].split(b"\x00", 1)[0].decode("ascii", "replace")
+        _u0, bs_off, cword, p_chunks = struct.unpack_from(">IIII", body_bytes, p_desc)
+        n_chunks = (cword >> 16) + (cword & 0xFFFF)
+        if n_chunks <= 0 or p_chunks <= 0 or p_chunks + n_chunks * 8 > len(body_bytes):
+            continue
+        cur = bs_off
+        out = bytearray()
+        ok = True
+        for ci in range(n_chunks):
+            flag_len, _raw_len = struct.unpack_from(">II", body_bytes, p_chunks + ci * 8)
+            clen = flag_len & 0x7FFFFFFF
+            if cur < 0 or cur + clen > len(body_s_bytes):
+                ok = False
+                break
+            chunk = body_s_bytes[cur : cur + clen]
+            if flag_len & 0x80000000:
+                try:
+                    out.extend(zlib.decompress(chunk, -15))
+                except zlib.error:
+                    ok = False
+                    break
+            else:
+                out.extend(chunk)
+            cur += clen
+        if ok and out:
+            packs.append((pack_name, bytes(out)))
+    if not packs:
+        return [("/", decompress_body_s(body_s_bytes))]
+    return packs
 
 
 def parse_pmsh_tables(mdl_bytes: bytes) -> dict[str, Any] | None:
@@ -357,10 +411,14 @@ def decode_gt6_pfmt_spu(
     while p + 10 <= len(b) and t_cur < nt_all:
         op = b[p : p + 10]
         if op == "0110011100":
-            # Draw-only final batch (also used for entire small meshes).
-            sl = tris_all[t_cur:nt_all]
+            # Draw-only final batch: bits [p+39:p+50] encode (ntri // 4).
+            # Fall back to remaining buffer capacity only when that field is zero
+            # (e.g. compact synthetic draw-only headers).
+            last_ntri = int(b[p + 39 : p + 50], 2) * 4 if p + 50 <= len(b) else 0
+            end_t = min(nt_all, t_cur + last_ntri) if last_ntri > 0 else nt_all
+            sl = tris_all[t_cur:end_t]
             out_tris.append(cache[sl])
-            t_cur = nt_all
+            t_cur = end_t
             break
         if op != "0110001010":
             break
@@ -539,33 +597,52 @@ def decode_gt6_compressed_indices(buf: bytes, p_idx: int, nv: int, *, p_end: int
     return np.array(tris, dtype=np.uint32)
 
 
-def extract_gt6_textures(body_bytes: bytes, body_s_dec: bytes, tex_dir: Path) -> list[dict[str, Any]]:
-    """Decode GT6 ``TXS3`` textures using ``hq/body`` headers + ``body_s.dec+0x1C`` offset table."""
+def extract_gt6_textures_from_packs(
+    body_bytes: bytes,
+    packs: Sequence[bytes],
+    tex_dir: Path,
+) -> list[dict[str, Any]]:
+    """Decode GT6 ``TXS3`` textures across one or more decompressed ``body_s`` packs.
+
+    Matches each pack's directory entry ``(tid, data_off)`` by explicit ``tid`` against
+    the MDL3 TXS3 header table (never by row ordinal).
+    """
     m = Mdl3ModelSet(body_bytes)
     if not m.p_txs3 or m.p_txs3 + 0x20 > len(body_bytes):
         return []
     entries = parse_txs3_entries(body_bytes, m.p_txs3)
     if not entries:
         return []
-    p_tex_tbl = struct.unpack_from(">I", body_s_dec, 0x1C)[0]
-    if p_tex_tbl <= 0 or p_tex_tbl + len(entries) * 16 > len(body_s_dec):
-        return []
+    entries_by_id = {e.index: e for e in entries}
 
     tex_dir.mkdir(parents=True, exist_ok=True)
     out: list[dict[str, Any]] = []
-    for i, e in enumerate(entries):
-        _tid, data_off = struct.unpack_from(">II", body_s_dec, p_tex_tbl + i * 16)
-        if data_off <= 0 or e.data_size <= 0 or data_off + e.data_size > len(body_s_dec):
+    decoded_ids: set[int] = set()
+    for pack_idx, dec in enumerate(packs):
+        if len(dec) < 0x20:
             continue
-        if e.width <= 0 or e.height <= 0 or e.width > 4096 or e.height > 4096:
+        n_tex_dir = struct.unpack_from(">H", dec, 0x16)[0]
+        p_tex_tbl = struct.unpack_from(">I", dec, 0x1C)[0]
+        if n_tex_dir <= 0 or p_tex_tbl <= 0 or p_tex_tbl + n_tex_dir * 16 > len(dec):
             continue
-        patched = dc_replace(e, data_off=data_off, data_size=e.data_size)
-        try:
-            img = decode_txs3_entry(body_s_dec, patched)
-            fn = f"tex_{e.index:03d}.png"
-            img.save(tex_dir / fn, format="PNG")
-            out.append(
-                {
+        for di in range(n_tex_dir):
+            tid, data_off = struct.unpack_from(">II", dec, p_tex_tbl + di * 16)
+            if tid in decoded_ids:
+                continue
+            e = entries_by_id.get(tid)
+            if e is None:
+                continue
+            if data_off <= 0 or e.data_size <= 0 or data_off + e.data_size > len(dec):
+                continue
+            if e.width <= 0 or e.height <= 0 or e.width > 4096 or e.height > 4096:
+                continue
+            patched = dc_replace(e, data_off=data_off, data_size=e.data_size)
+            try:
+                img = decode_txs3_entry(dec, patched)
+                fn = f"tex_{e.index:03d}.png"
+                img.save(tex_dir / fn, format="PNG")
+                decoded_ids.add(tid)
+                rec: dict[str, Any] = {
                     "index": e.index,
                     "file": fn,
                     "width": e.width,
@@ -573,10 +650,18 @@ def extract_gt6_textures(body_bytes: bytes, body_s_dec: bytes, tex_dir: Path) ->
                     "cell_gcm_fmt": f"0x{e.fmt:02X}",
                     "body_s_off": f"0x{data_off:X}",
                 }
-            )
-        except Exception:
-            continue
+                if pack_idx > 0:
+                    rec["pack"] = pack_idx
+                out.append(rec)
+            except Exception:
+                continue
+    out.sort(key=lambda r: int(r["index"]))
     return out
+
+
+def extract_gt6_textures(body_bytes: bytes, body_s_dec: bytes, tex_dir: Path) -> list[dict[str, Any]]:
+    """Decode GT6 ``TXS3`` textures using ``hq/body`` headers + ``body_s.dec`` ID directory."""
+    return extract_gt6_textures_from_packs(body_bytes, (body_s_dec,), tex_dir)
 
 
 def _decode_pmsh_sub_list(
@@ -641,22 +726,37 @@ def decode_body_s_meshes(
     body_s_dec: bytes,
     *,
     exclude_proxies: bool = True,
+    extra_packs: Sequence[bytes] = (),
 ) -> tuple[Mdl3ModelSet, list[DecodedMesh], dict[str, Any]]:
-    """Decode all meshes in a GT6 ``body`` + decompressed ``body_s`` pair."""
+    """Decode all meshes in a GT6 ``body`` + decompressed ``body_s`` pack(s)."""
     m = Mdl3ModelSet(body_bytes, textured=True)
     all_mats = m._parse_materials_summary(all_shapes=True)
     if all_mats:
         m.materials = all_mats
     sec1_end, _total_sz, tex_sz = struct.unpack_from(">3I", body_s_dec, 4)
     n_entries, n_unk = struct.unpack_from(">HH", body_s_dec, 0x14)
-    p_entries = struct.unpack_from(">I", body_s_dec, 0x18)[0]
     pmsh = parse_pmsh_tables(body_bytes)
     pmsh_q = pmsh["q_list"][0] if (pmsh and pmsh["q_list"]) else None
     pmsh_entries = pmsh["entries"] if pmsh else []
     pmsh_fvfs = pmsh["fvf_list"] if pmsh else []
     pmsh_qs = pmsh["q_list"] if pmsh else []
 
+    non_explicit = [
+        i for i in range(m.mesh_cnt)
+        if struct.unpack_from(">12I", body_bytes, m.p_meshes + i * 0x30)[2] == 0
+    ]
+    pos_in_non_exp = {mi: idx for idx, mi in enumerate(non_explicit)}
+
+    # Collect named groups that already ship LEVEL_0 so paired LEVEL_1/2/3 LODs
+    # are not double-emitted into the same exterior mesh.
+    has_level0 = {
+        nm.split("|LEVEL_0|", 1)[0]
+        for nm in m.mesh_names.values()
+        if "|LEVEL_0|" in nm
+    }
+
     decoded: list[DecodedMesh] = []
+    seen_meshes: set[int] = set()
     stats: dict[str, Any] = {
         "n_entries": n_entries,
         "n_unk": n_unk,
@@ -667,6 +767,8 @@ def decode_body_s_meshes(
         "pmsh_packed_sub_chunks": 0,
         "pmsh_strided_sub_chunks": 0,
         "excluded_proxies": 0,
+        "excluded_lower_lods": 0,
+        "extra_pack_entries": 0,
         "failed_entries": 0,
     }
     if pmsh_q is not None:
@@ -678,56 +780,71 @@ def decode_body_s_meshes(
             "qcnt": pmsh_q["qcnt"],
         }
 
-    for ei in range(n_entries):
-        e_off = p_entries + ei * 0x20
-        mesh_idx, _u1, _u2, p_bbox, _p_lod, p_spu, _p_next, n_sub = struct.unpack_from(">8I", body_s_dec, e_off)
-        if n_sub == 0 or p_spu == 0:
+    all_packs = (body_s_dec, *extra_packs)
+    for pack_idx, pack_buf in enumerate(all_packs):
+        if len(pack_buf) < 0x20:
             continue
-        if exclude_proxies and not m.is_primary_mesh(mesh_idx):
-            stats["excluded_proxies"] += 1
+        pn_entries = struct.unpack_from(">H", pack_buf, 0x14)[0]
+        pp_entries = struct.unpack_from(">I", pack_buf, 0x18)[0]
+        if pn_entries <= 0 or pp_entries <= 0 or pp_entries + pn_entries * 0x20 > len(pack_buf):
             continue
-        if p_bbox <= 0 or p_bbox + 0x60 > len(body_s_dec):
-            stats["failed_entries"] += 1
-            continue
+        for ei in range(pn_entries):
+            e_off = pp_entries + ei * 0x20
+            mesh_idx, _u1, _u2, p_bbox, _p_lod, p_spu, _p_next, n_sub = struct.unpack_from(">8I", pack_buf, e_off)
+            if n_sub == 0 or p_spu == 0 or mesh_idx in seen_meshes:
+                continue
+            name = m.mesh_names.get(mesh_idx, f"mesh_{mesh_idx}")
+            if exclude_proxies and not m.is_primary_mesh(mesh_idx):
+                stats["excluded_proxies"] += 1
+                continue
+            if exclude_proxies and any(f"|LEVEL_{k}|" in name and name.split(f"|LEVEL_{k}|", 1)[0] in has_level0 for k in (1, 2, 3)):
+                stats["excluded_lower_lods"] += 1
+                continue
+            if p_bbox <= 0 or p_bbox + 0x60 > len(pack_buf):
+                stats["failed_entries"] += 1
+                continue
 
-        mat_idx = 0
-        fvf_idx = 0
-        if mesh_idx < m.mesh_cnt:
-            mv = struct.unpack_from(">12I", body_bytes, m.p_meshes + mesh_idx * 0x30)
-            fvf_idx = mv[0] & 0xFFFF
-            mat_idx = (mv[1] >> 16) & 0xFFFF
-        name = m.mesh_names.get(mesh_idx, f"mesh_{mesh_idx}")
+            mat_idx = 0
+            fvf_idx = 0
+            if mesh_idx < m.mesh_cnt:
+                mv = struct.unpack_from(">12I", body_bytes, m.p_meshes + mesh_idx * 0x30)
+                fvf_idx = mv[0] & 0xFFFF
+                mat_idx = (mv[1] >> 16) & 0xFFFF
 
-        qinfo = pmsh_q
-        pfvf = None
-        if ei < len(pmsh_entries):
-            pent = pmsh_entries[ei]
-            if 0 <= pent["q_idx"] < len(pmsh_qs):
-                qinfo = pmsh_qs[pent["q_idx"]]
-            if 0 <= pent["pfvf_idx"] < len(pmsh_fvfs):
-                pfvf = pmsh_fvfs[pent["pfvf_idx"]]
+            qinfo = pmsh_q
+            pfvf = None
+            pm_idx = pos_in_non_exp.get(mesh_idx, ei)
+            if 0 <= pm_idx < len(pmsh_entries):
+                pent = pmsh_entries[pm_idx]
+                if 0 <= pent["q_idx"] < len(pmsh_qs):
+                    qinfo = pmsh_qs[pent["q_idx"]]
+                if 0 <= pent["pfvf_idx"] < len(pmsh_fvfs):
+                    pfvf = pmsh_fvfs[pent["pfvf_idx"]]
 
-        res = _decode_pmsh_sub_list(body_s_dec, p_spu, n_sub, qinfo, pfvf, stats)
-        if res is None:
-            stats["failed_entries"] += 1
-            continue
-        positions, uvs_all, indices = res
-        normals = _compute_smooth_normals(positions, indices)
-        decoded.append(
-            DecodedMesh(
-                mesh_idx=mesh_idx,
-                name=name,
-                mat_idx=mat_idx,
-                fvf_idx=fvf_idx,
-                positions=positions,
-                normals=normals,
-                uvs=uvs_all,
-                indices=indices,
-                bbox_min=tuple(float(x) for x in positions.min(axis=0)),
-                bbox_max=tuple(float(x) for x in positions.max(axis=0)),
+            res = _decode_pmsh_sub_list(pack_buf, p_spu, n_sub, qinfo, pfvf, stats)
+            if res is None:
+                stats["failed_entries"] += 1
+                continue
+            positions, uvs_all, indices = res
+            normals = _compute_smooth_normals(positions, indices)
+            decoded.append(
+                DecodedMesh(
+                    mesh_idx=mesh_idx,
+                    name=name,
+                    mat_idx=mat_idx,
+                    fvf_idx=fvf_idx,
+                    positions=positions,
+                    normals=normals,
+                    uvs=uvs_all,
+                    indices=indices,
+                    bbox_min=tuple(float(x) for x in positions.min(axis=0)),
+                    bbox_max=tuple(float(x) for x in positions.max(axis=0)),
+                )
             )
-        )
-        stats["decoded_entries"] += 1
+            seen_meshes.add(mesh_idx)
+            stats["decoded_entries"] += 1
+            if pack_idx > 0:
+                stats["extra_pack_entries"] += 1
 
     return m, decoded, stats
 

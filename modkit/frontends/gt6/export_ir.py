@@ -30,7 +30,9 @@ from modkit.frontends.gt6.mdl3_gt6 import (
     decode_body_s_meshes,
     decode_inline_pmsh_mdl3,
     decompress_body_s,
+    decompress_body_s_packs,
     extract_gt6_textures,
+    extract_gt6_textures_from_packs,
     write_glb,
 )
 from modkit.frontends.gt6.rtext_rt04 import Gt6RtextReader
@@ -115,6 +117,20 @@ def _safe_read_lamp_controls(mdl_bytes: bytes) -> dict[str, Any]:
         return read_controls(Mdl3ModelSet(mdl_bytes))
     except (ValueError, IndexError, struct.error, OverflowError):
         return {}
+
+
+def _attach_lamp_controls(materials: list[dict[str, Any]], controls: dict[Any, Any]) -> None:
+    """Attach source lamp-control metadata and ``tail_control`` flags onto materials."""
+    for material in materials:
+        shader = material.get("shader_ref")
+        if not shader:
+            continue
+        slot_key = shader.get("slot_word", 0) >> 16
+        targets = controls.get(slot_key, controls.get(str(slot_key), []))
+        shader["lamp_controls"] = targets
+        tail = any(t.get("channel") == "basicTail" and t.get("parameter") == "emissionColor" for t in targets)
+        if tail and "diffuse_texture" in shader:
+            shader["tail_control"] = True
 
 
 def export_car_ir_from_dir(
@@ -207,6 +223,7 @@ def export_car_ir_from_dir(
         raw_info = car_info_path.read_bytes()
         try:
             car_info = parse_car5_be(raw_info)
+            car_info["sha256"] = _sha256_file(car_info_path)
         except (ValueError, IndexError, struct.error, OverflowError) as exc:
             car_info = {"error": str(exc)}
     (out_dir / "car_info.json").write_text(json.dumps(car_info, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -219,11 +236,16 @@ def export_car_ir_from_dir(
     hq_body_s = _find_asset(src_dir, "hq/body_s")
     if hq_body is not None and hq_body_s is not None:
         body_bytes = hq_body.read_bytes()
-        body_s_dec = decompress_body_s(hq_body_s.read_bytes())
-        mdl, meshes, dec_meta = decode_body_s_meshes(body_bytes, body_s_dec, exclude_proxies=True)
-        materials_doc["textures"] = extract_gt6_textures(body_bytes, body_s_dec, tex_dir)
+        hq_packs = decompress_body_s_packs(body_bytes, hq_body_s.read_bytes())
+        hq_bufs = [p[1] for p in hq_packs]
+        mdl, meshes, dec_meta = decode_body_s_meshes(
+            body_bytes, hq_bufs[0], exclude_proxies=True, extra_packs=hq_bufs[1:]
+        )
+        hq_ctrls = _safe_read_lamp_controls(body_bytes)
+        _attach_lamp_controls(mdl.materials, hq_ctrls)
+        materials_doc["textures"] = extract_gt6_textures_from_packs(body_bytes, hq_bufs, tex_dir)
         materials_doc["exterior_materials"] = mdl.materials
-        materials_doc["lamp_controls"] = _safe_read_lamp_controls(body_bytes)
+        materials_doc["lamp_controls"] = hq_ctrls
         stats = write_glb(meshes, mdl.materials, geom_dir / "exterior_hq.glb")
         stats["decode_meta"] = {k: v for k, v in dec_meta.items() if k != "pmsh_quant"}
         geom_stats["exterior_hq"] = stats
@@ -233,13 +255,18 @@ def export_car_ir_from_dir(
     race_body_s = _find_asset(src_dir, "race/body_s")
     if race_body is not None and race_body_s is not None:
         r_bytes = race_body.read_bytes()
-        r_dec = decompress_body_s(race_body_s.read_bytes())
-        rmdl, rmeshes, rdec_meta = decode_body_s_meshes(r_bytes, r_dec, exclude_proxies=True)
+        r_packs = decompress_body_s_packs(r_bytes, race_body_s.read_bytes())
+        r_bufs = [p[1] for p in r_packs]
+        rmdl, rmeshes, rdec_meta = decode_body_s_meshes(
+            r_bytes, r_bufs[0], exclude_proxies=True, extra_packs=r_bufs[1:]
+        )
+        r_ctrls = _safe_read_lamp_controls(r_bytes)
+        _attach_lamp_controls(rmdl.materials, r_ctrls)
         race_tex_dir = geom_dir / "race_textures"
         race_mats_doc = {
-            "textures": extract_gt6_textures(r_bytes, r_dec, race_tex_dir),
+            "textures": extract_gt6_textures_from_packs(r_bytes, r_bufs, race_tex_dir),
             "exterior_materials": rmdl.materials,
-            "lamp_controls": _safe_read_lamp_controls(r_bytes),
+            "lamp_controls": r_ctrls,
         }
         (geom_dir / "race_materials.json").write_text(
             json.dumps(race_mats_doc, indent=2, ensure_ascii=False),
