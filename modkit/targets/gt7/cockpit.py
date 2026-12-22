@@ -117,6 +117,14 @@ _MIRRORS = {'GTBE_ROOM_MIRROR': (0x43, 75, 34),
 def _mirror_program(code, selector):
     if code == b'\0':
         return None
+    if (len(code) >= 25 and (len(code) - 1) % 24 == 0 and code[-1] == 0
+            and code[:2] == b'\x0e\x12'
+            and code[14:19] == bytes((14, 6, selector, 0x3c, 0))
+            and code[22:24] == b'\x0f\x0f'):
+        shift = np.array(struct.unpack_from('>3f', code, 2), dtype=np.float32)
+        if not np.isfinite(shift).all():
+            raise ValueError('Invalid GT6 mirror position')
+        return code[19], shift
     if (len(code) != 23 or code[:2] != b'\x0e\x12'
             or code[14:18] != bytes((14, 6, selector, 59)) or code[20:] != b'\x0f\x0f\0'):
         raise ValueError('Unsupported GT5 mirror draw program')
@@ -126,7 +134,7 @@ def _mirror_program(code, selector):
     return code[18], shift
 
 
-def _source_mirrors(src, pose):
+def _source_mirrors(src, pose, *, pmsh_map=None, stream_packs=None):
     mirrors = {}
     for k in range(src.model_cnt):
         p, index = struct.unpack_from('>II', src.data, src.p_mnames+k*8)
@@ -143,7 +151,7 @@ def _source_mirrors(src, pose):
         if (count != 8 or slot in mirrors or not box
                 or not np.allclose(shift, pose[anchor:anchor+3], atol=.001)):
             raise ValueError(f'Inconsistent GT5 mirror placement in {group}')
-        mesh = src.decode_mesh(i)
+        mesh = (pmsh_map.get(i) if pmsh_map else None) or src.decode_mesh(i)
         if mesh is None:
             raise ValueError('Missing GT5 mirror surface')
         xyz = mesh.positions+shift
@@ -157,9 +165,19 @@ def _source_mirrors(src, pose):
         red = None
         if color:
             nv, vb = struct.unpack_from('>II', src.data, src.p_meshes+i*48+8)
+            buf = src.data
+            if not vb and stream_packs:
+                pb = stream_packs[0]
+                pn, pp = struct.unpack_from('>H2xI', pb, 0x14)
+                for ei in range(pn):
+                    mi, vb_off, *_ = struct.unpack_from('>8I', pb, pp + ei * 32)
+                    if mi == i:
+                        vb = vb_off
+                        buf = pb
+                        break
             if color.dtype != 4 or color.count != 4 or nv != len(xyz) or not vb:
                 raise ValueError('Unsupported GT5 mirror color stream')
-            red = np.ndarray((nv,), 'u1', buffer=src.data, offset=vb+color.offset, strides=(fvf.stride,))
+            red = np.ndarray((nv,), 'u1', buffer=buf, offset=vb+color.offset, strides=(fvf.stride,))
         mirrors[slot] = (i, (xyz, mesh.normals, mesh.uvs, mesh.indices.reshape(-1)), sphere, corners, red)
     return mirrors
 
@@ -471,6 +489,25 @@ def _cpu_buffers(mdl, slot):
     return vb, ib, vs, size
 
 
+def _decode_interior_tex(raw, entries, tid, packs):
+    """Decode a texture from split GT6 ``interior_s`` packs by explicit ``tid``, else inline."""
+    if packs:
+        entry = entries[tid]
+        for dec in packs:
+            if len(dec) < 0x20:
+                continue
+            n_tex_dir = struct.unpack_from('>H', dec, 0x16)[0]
+            p_tex_tbl = struct.unpack_from('>I', dec, 0x1C)[0]
+            if n_tex_dir <= 0 or p_tex_tbl <= 0 or p_tex_tbl + n_tex_dir * 16 > len(dec):
+                continue
+            for di in range(n_tex_dir):
+                entry_tid, data_off = struct.unpack_from('>II', dec, p_tex_tbl + di * 16)
+                if entry_tid == entry.index and 0 < data_off and data_off + entry.data_size <= len(dec):
+                    from dataclasses import replace as dc_replace
+                    return decode_txs3_entry(dec, dc_replace(entry, data_off=data_off))
+    return decode_txs3_entry(raw, entries[tid])
+
+
 def build(root, template, *, display=None, window_panes=None):
     screens = {}
     auxiliary = {}
@@ -489,10 +526,72 @@ def build(root, template, *, display=None, window_panes=None):
     src.source_uv = True
     is_pmsh = b'PMSH' in raw
     pmsh_map = {}
+    stream_packs = []
     if is_pmsh:
-        from modkit.frontends.gt6.mdl3_gt6 import decode_inline_pmsh_mdl3
-        _pm, _pms, _ = decode_inline_pmsh_mdl3(raw, exclude_proxies=False)
-        pmsh_map = {dm.mesh_idx: dm for dm in _pms}
+        try:
+            int_s_path, int_s_key = _find_source_asset(
+                root, inv, 'car/interior_s/' + str(inv.get('model_code', '')), '__interior_s'
+            )
+        except FileNotFoundError:
+            int_s_path = int_s_key = None
+        if int_s_path is not None:
+            raw_s = int_s_path.read_bytes()
+            if hashlib.sha256(raw_s).hexdigest() != inv['files'][int_s_key]['sha256']:
+                raise ValueError('Stale source cockpit stream')
+            from modkit.frontends.gt6.mdl3_gt6 import decode_body_s_meshes, decompress_body_s_packs
+            stream_packs = [buf for _, buf in decompress_body_s_packs(raw, raw_s)]
+            _pm, _pms, _ = decode_body_s_meshes(
+                raw, stream_packs[0], exclude_proxies=False, extra_packs=stream_packs[1:]
+            )
+            pmsh_map = {dm.mesh_idx: dm for dm in _pms}
+            for mi in range(src.mesh_cnt):
+                if mi not in pmsh_map:
+                    dm = src.decode_mesh(mi)
+                    if dm is not None:
+                        pmsh_map[mi] = dm
+            # GT6 split interior_s packs store explicit (n_sub==0) depth/shadow/mirror meshes
+            # as (mesh_idx, vb_off, ib_off, bbox_off, ..., n_sub=0) in pack[0].
+            if stream_packs and len(stream_packs[0]) >= 0x20:
+                from modkit.frontends.gt5.mdl3 import DecodedMesh, _compute_smooth_normals
+                pb = stream_packs[0]
+                pn, pp = struct.unpack_from('>H2xI', pb, 0x14)
+                if 0 < pn and 0 < pp and pp + pn * 32 <= len(pb):
+                    for ei in range(pn):
+                        mi, vb_off, ib_off, _bb, _lod, p_spu, _nxt, n_sub = struct.unpack_from('>8I', pb, pp + ei * 32)
+                        if n_sub or p_spu or mi in pmsh_map or mi >= src.mesh_cnt:
+                            continue
+                        mv = struct.unpack_from('>12I', raw, src.p_meshes + mi * 0x30)
+                        fvf_i, mat_i = mv[0] & 0xFFFF, (mv[1] >> 16) & 0xFFFF
+                        nv, ni = mv[2], mv[5]
+                        if not (nv and ni and fvf_i < len(src.fvfs)):
+                            continue
+                        fvf = src.fvfs[fvf_i]
+                        if not (0 < vb_off and vb_off + nv * fvf.stride <= len(pb) and 0 < ib_off and ib_off + ni * 2 <= len(pb)):
+                            continue
+                        pos_attr = fvf.get_attr(('position',))
+                        if pos_attr is None or pos_attr.dtype != 2:
+                            continue
+                        vbytes = np.frombuffer(pb, dtype=np.uint8, count=nv * fvf.stride, offset=vb_off).reshape(nv, fvf.stride)
+                        pos = np.ascontiguousarray(vbytes[:, pos_attr.offset : pos_attr.offset + 12]).view('>f4').reshape(nv, 3).astype(np.float32)
+                        idx = np.frombuffer(pb, dtype='>u2', count=ni, offset=ib_off).astype(np.uint32)
+                        if not np.isfinite(pos).all() or (len(idx) and idx.max() >= nv):
+                            continue
+                        pmsh_map[mi] = DecodedMesh(
+                            mesh_idx=mi,
+                            name=src.mesh_names.get(mi, f'mesh_{mi}'),
+                            mat_idx=mat_i,
+                            fvf_idx=fvf_i,
+                            positions=pos,
+                            normals=_compute_smooth_normals(pos, idx),
+                            uvs=np.zeros((nv, 2), dtype=np.float32),
+                            indices=idx,
+                            bbox_min=tuple(float(x) for x in pos.min(0)),
+                            bbox_max=tuple(float(x) for x in pos.max(0)),
+                        )
+        else:
+            from modkit.frontends.gt6.mdl3_gt6 import decode_inline_pmsh_mdl3
+            _pm, _pms, _ = decode_inline_pmsh_mdl3(raw, exclude_proxies=False)
+            pmsh_map = {dm.mesh_idx: dm for dm in _pms}
     materials = src._parse_materials_summary(all_shapes=True)
     entries = parse_txs3_entries(raw, src.p_txs3)
     draws, deferred, gauges, steering = {}, {}, [], {}
@@ -529,6 +628,9 @@ def build(root, template, *, display=None, window_panes=None):
         if compiler._window_surface(name):
             deferred[i] = 'transparent pane'
             continue
+        if any(t.startswith(('GTM_SUSPENSION_', 'GTM_DISK_', 'GT_CUSTOM_CALIPER_')) for t in parts):
+            deferred[i] = 'local suspension/brake'
+            continue
         if any(t in parts for t in ('GT_INTERIOR_WINDOW','GT_NIGHT','GT_BRAKE_ON','WET')):
             deferred[i] = 'conditional'
             continue
@@ -539,11 +641,14 @@ def build(root, template, *, display=None, window_panes=None):
         if 'GTAOROTATE' in name.upper() and np.linalg.norm(mesh.positions.mean(0)) < .1:
             deferred[i] = 'local pivot'
             continue
-        if 'METER' in name.upper() or 'LCD' in parts:
+        moving = any(t in parts for t in ('STEERING','STEER_ROTATE','ROTATE_STEER','STEER_YTANI_INNER','INNER_STEER'))
+        is_display = bool(display and (i == display.get('face') or 'LCD' in parts or 'METER_INTERIOR_FLASH' in parts
+                                       or 'FL_SPEED_DIGIT_STR_' in parts
+                                       or any(t.startswith('GT_EXT_METER') for t in parts)))
+        if 'METER' in name.upper() or 'LCD' in parts or 'FL_SPEED_DIGIT_STR_' in parts:
             gauges.append(i)
-        if display and (i == display.get('face') or 'LCD' in parts or 'METER_INTERIOR_FLASH' in parts
-                        or any(t.startswith('GT_EXT_METER') for t in parts)):
-            slot = 49 if 'STEERING' in parts else 61
+        if is_display:
+            slot = 49 if (moving or 'STEERING' in parts) else 61
             if screen_slot not in (None, slot):
                 raise ValueError('Mixed moving and fixed display')
             screen_slot = slot
@@ -562,18 +667,17 @@ def build(root, template, *, display=None, window_panes=None):
             tid = None
         channel = surfaces.base_channel(src, shader) if tid is not None else None
         rgb = surfaces.constant_color(src, shader) if tid is None else None
-        moving = any(t in parts for t in ('STEERING','STEER_ROTATE','ROTATE_STEER'))
         normal_id = surfaces.normal_texture(src, shader, entries)
         normal = None
         if not moving and normal_id is not None:
             if normal_id not in normal_maps:
-                normal_maps[normal_id] = surfaces.normal_xy(decode_txs3_entry(raw,entries[normal_id]))
+                normal_maps[normal_id] = surfaces.normal_xy(_decode_interior_tex(raw, entries, normal_id, stream_packs))
             normal = normal_maps[normal_id]
         layout = relief if normal else flat
         key = (tid,channel,tuple(rgb or ()),normal_id if normal else None)
         if key not in layout.images:
             if tid is not None:
-                im = surfaces.diffuse(decode_txs3_entry(raw,entries[tid]), channel)
+                im = surfaces.diffuse(_decode_interior_tex(raw, entries, tid, stream_packs), channel)
             else:
                 im = Image.new('RGB',(8,8),tuple(rgb or (96,96,96)))
         else:
@@ -615,7 +719,7 @@ def build(root, template, *, display=None, window_panes=None):
 
     mdl = compiler.gt7_mdl4.parse_mdl4(template)
     pose = _source_pose(root, inv)
-    mirrors = _source_mirrors(src, pose)
+    mirrors = _source_mirrors(src, pose, pmsh_map=pmsh_map, stream_packs=stream_packs)
     if 75 in mirrors:
         template = _room_program(template, mdl)
         mdl = compiler.gt7_mdl4.parse_mdl4(template)

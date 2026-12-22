@@ -77,7 +77,7 @@ def gearbox(gear):
         raise ValueError('gear range')
     if gear['auto_set']:
         low, high, preset = gear['speed_range_kmh']
-        if count != 6 or ratios or not (0 < low <= preset <= high):
+        if not (4 <= count <= 9) or ratios or not (0 < low <= preset <= high):
             raise ValueError('adjustable gears')
     elif len(ratios) != count or min(ratios) <= 0 or gear['reverse_ratio'] <= 0:
         raise ValueError('fixed gears')

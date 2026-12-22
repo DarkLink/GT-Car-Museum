@@ -75,7 +75,20 @@ def convert(raw, *, rendered=None):
     table = reserve(72*total)
     for i in range(total):
         layers,n,start,skip,mid,extra,frames,count,duration = read('9I',films+36*i)
-        if skip or extra or start != mid or mid != frames or duration != count:
+        if skip or duration != count or start != mid:
+            raise ValueError('Unexpected STRB frame layout')
+        if extra:
+            if not (mid < frames <= len(raw) and mid + 12 * extra <= frames):
+                raise ValueError('Unexpected STRB frame layout')
+            for k in range(extra):
+                frame_idx, name_ptr, name_len = read('III', mid + 12 * k)
+                if not (frame_idx < count and mid + 12 * extra <= name_ptr and name_len >= 1
+                        and name_ptr + name_len <= frames):
+                    raise ValueError('Unexpected STRB frame label record')
+                label = raw[name_ptr:name_ptr + name_len]
+                if not label.endswith(bytes(1)) or not all(32 <= b < 127 for b in label[:-1]):
+                    raise ValueError('Invalid STRB frame label string')
+        elif mid != frames:
             raise ValueError('Unexpected STRB frame layout')
         layer_table = reserve(64*n)
         for j in range(n):
@@ -86,7 +99,7 @@ def convert(raw, *, rendered=None):
             new_keys = len(out)
             for k in range(num):
                 key = keys+36*k
-                if read('II',key+28) != (0,0):
+                if read('I',key+28)[0] != 0:
                     raise ValueError('Unmapped keyframe extension')
                 out.extend(raw[key:key+36])
             # STRB v2 widens table pointers only. Pad after the entire key array.

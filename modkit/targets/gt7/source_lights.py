@@ -16,7 +16,7 @@ def classify(name, shader, pos):
     parts = {s.split(':')[-1].upper() for s in name.split('|')}
     if pos[:,2].max() >= 0:
         return None
-    if any(p.startswith('GT_BRAKE_') for p in parts):
+    if any(p.startswith(('GT_BRAKE_', 'HUD')) for p in parts):
         return None
     additive = shader.get('name','').upper().startswith('CADD')
     if additive:

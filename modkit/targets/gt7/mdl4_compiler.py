@@ -386,7 +386,7 @@ def load_glb_buckets(
                 if not hasattr(atlas,'origins'):
                     atlas.origins = wheel_origins(atlas.source_root,atlas.axles,
                                                   (front_z,rear_z,half_tread_f,half_tread_r))
-                tag, = [t[-2:] for t in mname.split('|') if t.startswith('GTM_SUSPENSION_')]
+                tag, = {t[-2:] for t in mname.split('|') if t.startswith('GTM_SUSPENSION_')}
                 shift = atlas.origins[tag]
                 pos = pos + shift
                 record['fixed_origin'] = shift.tolist()
@@ -2401,7 +2401,7 @@ def _driving_cameras(raw, buf, main):
     for index in (3,4,14,15,16,17,18,19,26,27,28,29,33):
         row = struct.unpack_from('>7f', raw, src+32*(26 if index == 33 else index))
         if not np.isfinite(row).all() or not 0 < row[6] < 10:
-            if index not in (26,27,33):
+            if index not in (26,33):
                 continue
             raise ValueError('Invalid GT5 camera')
         # The extra GT7 driving view has its own lens, sharing the eye position.

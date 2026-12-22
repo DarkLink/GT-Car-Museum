@@ -145,9 +145,9 @@ def build_normalized_physics(rec: dict[str, Any]) -> dict[str, Any]:
     mc_raw = gc.get("ModelCode")
     model_code = f"{int(mc_raw):08d}" if isinstance(mc_raw, int) else str(mc_raw or "")
 
-    # Torque curve (rpmA..rpmS are in 100 rpm steps; torqueA..torqueS in 0.01 kgf*m)
+    # Torque curve (rpmA..rpmX are in 100 rpm steps; torqueA..torqueX in 0.01 kgf*m)
     curve: list[dict[str, float]] = []
-    for ch_idx in "ABCDEFGHIJKLMNOPQRST":
+    for ch_idx in "ABCDEFGHIJKLMNOPQRSTUVWX":
         rk = en.get(f"rpm{ch_idx}")
         tk = en.get(f"torque{ch_idx}")
         if rk is None or tk is None or int(rk) <= 0:
@@ -233,40 +233,64 @@ def build_normalized_physics(rec: dict[str, Any]) -> dict[str, Any]:
             ],
             "drag_coefficient": float(ch["cd"]) / 1000.0 if ch.get("cd") is not None else None,
             "front_downforce": [
-                float(ch.get("clMINF") or 0) / 100.0,
-                float(ch.get("clMAXF") or 0) / 100.0,
-                float(ch.get("clDFF") or 0) / 100.0,
+                float(ch.get("clMINF") or 0) / 1000.0,
+                float(ch.get("clMAXF") or 0) / 1000.0,
+                float(ch.get("clDFF") or 0) / 1000.0,
             ],
             "rear_downforce": [
-                float(ch.get("clMINR") or 0) / 100.0,
-                float(ch.get("clMAXR") or 0) / 100.0,
-                float(ch.get("clDFR") or 0) / 100.0,
+                float(ch.get("clMINR") or 0) / 1000.0,
+                float(ch.get("clMAXR") or 0) / 1000.0,
+                float(ch.get("clDFR") or 0) / 1000.0,
             ],
             "secondary_downforce": [
-                float(ch.get("clDFF") or 0) / 100.0,
-                float(ch.get("clDFR") or 0) / 100.0,
+                float(ch.get("clDFF") or 0) / 1000.0,
+                float(ch.get("clDFR") or 0) / 1000.0,
             ],
             "axle_settings": [
                 int(ch.get("susarmF") or 20),
                 int(ch.get("susarmR") or 20),
             ],
         },
-        "gear": {
-            "gear_id": int(ge.get("ID") or 0),
-            "gear_count": gear_count,
-            "ratios": ratios,
-            "reverse_ratio": round(float(rev_raw) / 1000.0, 4) if rev_raw else 0.0,
-            "final_drive_min": round(final_min, 4),
-            "final_drive_max": round(final_max, 4),
-            "final_drive": round(final_df, 4),
-            "gear_type": int(ge.get("geartype") or 0),
-            "shift_pattern": [
-                int(ge.get("LowGearPos") or 0),
-                int(ge.get("ReverseGearPos") or 0),
-                int(ge.get("GearPattern") or 0),
-            ],
-            "auto_set": False,
-        },
+        "gear": (
+            {
+                "gear_id": int(ge.get("ID") or 0),
+                "gear_count": gear_count,
+                "ratios": [],
+                "reverse_ratio": round(float(rev_raw) / 1000.0, 4) if rev_raw else 0.0,
+                "final_drive_min": round(final_min, 4),
+                "final_drive_max": round(final_max, 4),
+                "final_drive": round(final_df, 4),
+                "gear_type": int(ge.get("geartype") or 0),
+                "shift_pattern": [
+                    int(ge.get("LowGearPos") or 0),
+                    int(ge.get("ReverseGearPos") or 0),
+                    int(ge.get("GearPattern") or 0),
+                ],
+                "auto_set": True,
+                "speed_range_kmh": [
+                    int(ge.get("maxspeedMIN") or 0) * 10,
+                    int(ge.get("maxspeedMAX") or 0) * 10,
+                    int(ge.get("maxspeedDF") or 0) * 10,
+                ],
+            }
+            if (not ratios and int(ge.get("gearflag") or 0) == 1)
+            else {
+                "gear_id": int(ge.get("ID") or 0),
+                "gear_count": gear_count,
+                "ratios": ratios,
+                "reverse_ratio": round(float(rev_raw) / 1000.0, 4) if rev_raw else 0.0,
+                "final_drive_min": round(final_min, 4),
+                "final_drive_max": round(final_max, 4),
+                "final_drive": round(final_df, 4),
+                "gear_type": int(ge.get("geartype") or 0),
+                "shift_pattern": [
+                    int(ge.get("LowGearPos") or 0),
+                    int(ge.get("ReverseGearPos") or 0),
+                    int(ge.get("GearPattern") or 0),
+                ],
+                "auto_set": False,
+            }
+        ),
         "lsd": {
             "lsd_id": int(lsd.get("ID") or 0),
             "category": lsd_adj,
@@ -320,14 +344,14 @@ def build_normalized_physics(rec: dict[str, Any]) -> dict[str, Any]:
                 round(float(su.get("camberDFR") or 0) / 10.0, 2),
             ],
             "front_toe_deg": [
-                round((float(su.get("toeMINF") or 50) - 50.0) / 50.0, 2),
-                round((float(su.get("toeMAXF") or 50) - 50.0) / 50.0, 2),
-                round((float(su.get("toeDFF") or 50) - 50.0) / 50.0, 2),
+                round(float(su.get("toeMINF") or 0) / 100.0, 2),
+                round(float(su.get("toeMAXF") or 0) / 100.0, 2),
+                round(float(su.get("toeDFF") or 0) / 100.0, 2),
             ],
             "rear_toe_deg": [
-                round((float(su.get("toeMINR") or 50) - 50.0) / 50.0, 2),
-                round((float(su.get("toeMAXR") or 50) - 50.0) / 50.0, 2),
-                round((float(su.get("toeDFR") or 50) - 50.0) / 50.0, 2),
+                round(float(su.get("toeMINR") or 0) / 100.0, 2),
+                round(float(su.get("toeMAXR") or 0) / 100.0, 2),
+                round(float(su.get("toeDFR") or 0) / 100.0, 2),
             ],
             "front_spring_kgf_per_mm": [
                 round(float(su.get("springrateMINF") or 0) / 100.0, 2),

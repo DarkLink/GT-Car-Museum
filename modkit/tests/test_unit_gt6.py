@@ -632,5 +632,139 @@ class TestGt6V12Fixes(unittest.TestCase):
             self.assertLess(captured["base_mean"], 100.0)
 
 
+class TestGt6FanCarSupport(unittest.TestCase):
+    def test_24_point_torque_downforce_1000_and_7spd_auto_set(self) -> None:
+        from modkit.frontends.gt6.specdb import build_normalized_physics
+        from modkit.targets.gt7 import vehicle_input
+
+        en = {
+            "ID": 10, "soundNum": 100, "displacement": "3000", "enginetype": "V6",
+            "cam": "DOHC", "aspiration": "TURBO", "RedLine": 168, "revlimit": 17000,
+            "shiftlimit": 16800, "idlerpm": 3000, "clutchmeetrpm": 3500,
+        }
+        for idx, letter in enumerate("ABCDEFGHIJKLMNOPQRSTUVWX"):
+            en[f"rpm{letter}"] = 55 + idx * 5
+            en[f"torque{letter}"] = 5000 + idx * 20
+        rec = {
+            "GENERIC_CAR": {"CarID": 1, "CarLabel": "sample_proto", "Year": 2014, "Price": 100000, "Maker": 1, "Tuner": 1},
+            "MAKER": {"MakerString": "example"},
+            "ENGINE": en,
+            "CHASSIS": {
+                "ID": 20, "length": 4998, "width": 2164, "height": 1000, "wheelbase": 2900, "mass": 545,
+                "cd": 260, "clMINF": 500, "clMAXF": 1000, "clDFF": 900, "clMINR": 800, "clMAXR": 2000, "clDFR": 1200,
+            },
+            "GEAR": {
+                "ID": 30, "geartype": 9, "Nshift": 7, "gearflag": 1,
+                "maxspeedMIN": 40, "maxspeedMAX": 50, "maxspeedDF": 49,
+                "GearReverse": 3000, "finalgearMIN": 2000, "finalgearMAX": 5000, "finalgearDF": 3180,
+            },
+            "DRIVETRAIN": {"ID": 40, "drivetype": 3},
+            "LSD": {"ID": 50},
+            "BRAKE": {"ID": 60},
+            "SUSPENSION": {"ID": 70, "toeMINF": -100, "toeMAXF": 100, "toeDFF": -50, "toeMINR": -100, "toeMAXR": 100, "toeDFR": 50},
+        }
+        phys = build_normalized_physics(rec)
+        self.assertEqual(len(phys["engine"]["torque_curve"]), 24)
+        self.assertEqual(phys["engine"]["torque_curve"][-1]["rpm"], 17000)
+        self.assertEqual(phys["chassis"]["front_downforce"], [0.5, 1.0, 0.9])
+        self.assertEqual(phys["chassis"]["rear_downforce"], [0.8, 2.0, 1.2])
+        self.assertEqual(phys["chassis"]["secondary_downforce"], [0.9, 1.2])
+        self.assertEqual(phys["suspension"]["front_toe_deg"], [-1.0, 1.0, -0.5])
+        self.assertEqual(phys["suspension"]["rear_toe_deg"], [-1.0, 1.0, 0.5])
+        self.assertTrue(phys["gear"]["auto_set"])
+        self.assertEqual(phys["gear"]["speed_range_kmh"], [400, 500, 490])
+        vehicle_input.gearbox(phys["gear"])  # must accept 7-speed auto_set
+
+    def test_meter_convert_accepts_frame_label_table(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from modkit.targets.gt7 import meter
+
+        # Build minimal STRB v0 with movie[0] having extra=1 frame label "SIDEG\0" before frames table.
+        mv_off, ly_off, key_off, mid_off, lbl_off, ft_off, fl_off = 208, 244, 284, 320, 332, 340, 348
+        sh_off, sl_off, q_off, tex_off, data_off = 352, 376, 384, 496, 512
+        end_off = data_off + 16
+        raw = bytearray(end_off)
+        struct.pack_into("<4sII", raw, 0, b"STRB", 0, end_off)
+        struct.pack_into("<II", raw, 48 + 8 * 0, mv_off, 1)
+        struct.pack_into("<II", raw, 48 + 8 * 1, sh_off, 1)
+        struct.pack_into("<II", raw, 48 + 8 * 16, tex_off, 1)
+        # Movie record: start=mid=mid_off, skip=0, extra=1, frames=ft_off, count=duration=1.
+        struct.pack_into("<9I", raw, mv_off, ly_off, 1, mid_off, 0, mid_off, 1, ft_off, 1, 1)
+        struct.pack_into("<10I", raw, ly_off, 0, 1, 1, 0, key_off, 0, key_off, 1, key_off + 36, 0)
+        # Packed RGBA tint at key+32 (0x3b2600a6) must be preserved while key+28 stays 0.
+        struct.pack_into("<II", raw, key_off + 28, 0, 0x3B2600A6)
+        struct.pack_into("<III", raw, mid_off, 0, lbl_off, 6)
+        raw[lbl_off : lbl_off + 6] = b"SIDEG\x00"
+        struct.pack_into("<II", raw, ft_off, fl_off, 1)
+        struct.pack_into("<H", raw, fl_off, 0)
+        # One shape + one quad + one 2x2 texture.
+        struct.pack_into("<16xII", raw, sh_off, sl_off, 1)
+        struct.pack_into("<II", raw, sl_off, q_off, 1)
+        struct.pack_into("<IIII8xII", raw, q_off, 0, q_off + 12, 1, 0x1FFFF, q_off + 32, 4)
+        struct.pack_into("<IIHHI", raw, tex_off, data_off - 32, 48, 2, 2, 0)
+        fake = [SimpleNamespace(width=2, height=2, fmt=0xBE, data_size=16, mip_count=1, data_off=data_off, is_linear=True)]
+        with patch("modkit.targets.gt7.meter.parse_txs3_entries", return_value=fake):
+            out, stats = meter.convert(bytes(raw))
+        self.assertEqual(stats["timelines"], 1)
+        movies_off, _ = struct.unpack_from("<QQ", out, 64)
+        layers_out, _, s_out, sk_out, m_out, ex_out, f_out, _, _, _ = struct.unpack_from("<8QIi", out, movies_off)
+        self.assertEqual((sk_out, ex_out), (0, 0))
+        self.assertEqual(s_out, f_out)
+        self.assertEqual(m_out, f_out)
+        keys_out, = struct.unpack_from("<Q", out, layers_out + 32)
+        self.assertEqual(struct.unpack_from("<II", out, keys_out + 28), (0, 0x3B2600A6))
+
+    def test_source_lights_classify_excludes_hud_overlays(self) -> None:
+        from modkit.targets.gt7 import source_lights
+
+        pts = np.array([[-0.2, 0.5, -0.92], [0.2, 0.5, -0.92], [0.0, 0.6, -0.91]], dtype=np.float32)
+        self.assertIsNone(source_lights.classify("|GTBE_BODY|HUD_new1|GT_DAYNIGHT|GT_DAYTIME|HUD3|", {}, pts))
+        self.assertIsNone(source_lights.classify("|GTBE_BODY|HUD_new1|GT_DAYNIGHT|GT_NIGHT|HUD6|", {}, pts))
+
+    def test_decode_interior_tex_uses_split_pack_by_tid(self) -> None:
+        from dataclasses import dataclass
+        from unittest.mock import patch
+        from PIL import Image
+        from modkit.targets.gt7 import cockpit
+
+        @dataclass
+        class _FakeTex:
+            index: int
+            width: int
+            height: int
+            fmt: int
+            data_size: int
+            data_off: int = 0
+
+        dec = bytearray(0x60)
+        struct.pack_into(">H", dec, 0x16, 1)
+        struct.pack_into(">I", dec, 0x1C, 0x20)
+        struct.pack_into(">IIII", dec, 0x20, 7, 0x40, 0, 0)
+        dec[0x40:0x44] = b"PACK"
+        entries = [_FakeTex(index=7, width=2, height=2, fmt=0x86, data_size=4, data_off=0)]
+
+        seen = {}
+        def _fake_decode(buf, entry):
+            seen["bytes"] = buf[entry.data_off : entry.data_off + entry.data_size]
+            return Image.new("RGBA", (2, 2), (10, 20, 30, 255))
+
+        with patch.object(cockpit, "decode_txs3_entry", side_effect=_fake_decode):
+            im = cockpit._decode_interior_tex(b"\x00" * 0x40, entries, 0, [bytes(dec)])
+        self.assertEqual(seen["bytes"], b"PACK")
+        self.assertEqual(im.size, (2, 2))
+
+    def test_mirror_program_accepts_gt6_0x3c_multilod(self) -> None:
+        from modkit.targets.gt7 import cockpit
+
+        shift = struct.pack(">3f", -0.186, 0.595, -0.873)
+        entry = lambda mi, mat: b"\x0e\x12" + shift + bytes((14, 6, 0x44, 0x3C, 0, mi, 0, mat, 0x0F, 0x0F))
+        code = entry(77, 46) + entry(78, 48) + entry(79, 50) + b"\x00"
+        self.assertEqual(len(code), 73)
+        mesh_idx, vec = cockpit._mirror_program(code, 0x44)
+        self.assertEqual(mesh_idx, 77)
+        np.testing.assert_allclose(vec, [-0.186, 0.595, -0.873], atol=1e-5)
+
+
 if __name__ == "__main__":
     unittest.main()
