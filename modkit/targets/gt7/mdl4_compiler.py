@@ -234,10 +234,14 @@ def _classify_gt5_material(shader_name: str, base_color: Sequence[float]) -> str
         return 'glass'
     if base_color and len(base_color) >= 3 and base_color[0] > 0.8 and base_color[1] < 0.2 and base_color[2] < 0.2:
         return 'red_accent'
-    if 'cadd' in sh:
+    if 'cadd' in sh or any(tok in sh for tok in ('tail_brake', 'tail_winker', 'headlight', 'taillight', 'lamp', 'illmi')):
         return 'light'
-    if 'shadow' in sh or 'carbon' in sh or 'black' in sh or 'rubber' in sh:
+    if any(tok in sh for tok in ('shadow', 'carbon', 'cabon', 'black', 'rubber', 'gum', 'sponge', 'ami_nm')):
         return 'dark_trim'
+    if 'clr_vari_' in sh or (sh.startswith('body_') and 'pin' not in sh and 'camera' not in sh):
+        return 'paint'
+    if any(tok in sh for tok in ('silver', 'metal', 'mekki', 'chrome', 'muffler', 'neji')):
+        return 'metal_chrome'
     if 'cbaseenv' in sh:
         if (base_color and base_color[0] < 0.7) or any(tok in sh for tok in ('env5', 'env7')):
             return 'metal_chrome'
@@ -740,6 +744,14 @@ _PAINT_PALETTES: Dict[str, Dict[str, Tuple[Tuple[float, float, float], float, fl
         'glass': ((0.025, 0.03, 0.04), 0.0, 0.08),
         'light': ((0.95, 0.75, 0.35), 0.20, 0.18),
     },
+    'crimson': {
+        'paint': ((0.82, 0.035, 0.025), 0.18, 0.18),
+        'metal_chrome': ((0.86, 0.88, 0.90), 1.0, 0.16),
+        'dark_trim': ((0.028, 0.028, 0.032), 0.12, 0.55),
+        'red_accent': ((0.85, 0.04, 0.03), 0.20, 0.22),
+        'glass': ((0.02, 0.025, 0.035), 0.0, 0.07),
+        'light': ((0.95, 0.22, 0.08), 0.20, 0.15),
+    },
 }
 
 
@@ -1107,7 +1119,7 @@ def _compile_body_with_slots(
                 raise ValueError('opaque_shader_dw2 must be set when hq_mode is False')
             _set_material_pbr_color(buf, rm, rgb, rough, opaque_shader_dw2=opaque_shader_dw2, metallic=metallic)
         active_rms.add(rm)
-        draws = _short_draws(pos, nrm, uv, idx) if getattr(atlas, 'short_indices', False) else [(pos,nrm,uv,idx)]
+        draws = _short_draws(pos, nrm, uv, idx) if (getattr(atlas, 'short_indices', False) or len(pos) > 65535) else [(pos,nrm,uv,idx)]
         for part, (xyz, normals, tex, indices) in enumerate(draws):
             slot = next(spare, None) if part else b_mi
             if slot is None:
