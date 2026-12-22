@@ -325,7 +325,7 @@ def load_glb_buckets(
                 continue
             modes.update(k for k in ('ON', 'OFF') if f'|GT_BRAKE_{k}|' in name)
         atlas.native_tail = atlas.source_tail = modes == {'ON', 'OFF'}
-    lighting = hasattr(atlas,'source_root')
+    lighting = hasattr(atlas, 'source_root') or getattr(atlas, 'race_lamps', False)
     if lighting:
         from modkit.targets.gt7 import source_lights
         atlas.light_groups = {}
@@ -471,6 +471,14 @@ def load_glb_buckets(
                     if branch in atlas.brake_states:
                         raise ValueError('Multiple brake surfaces need an explicit merge')
                     tid = g_mats[gi]['extras']['gt5_diffuse']
+                    samplers = (em.get('shader_ref') or {}).get('samplers', {})
+                    if (lighting and getattr(atlas, 'source_tail', False)
+                            and 'emissionMapSampler' in samplers
+                            and samplers['emissionMapSampler'] == samplers.get('diffuseMapSampler')):
+                        # Keep the original UVs before mapping the unlit body atlas.
+                        if not hasattr(atlas, 'tail_cards'):
+                            atlas.tail_cards = {}
+                        atlas.tail_cards[branch] = (tid, (pos, nrm, uv, idx))
                     if branch and getattr(atlas, 'source_tail', False):
                         atlas.tail_image = atlas._read(tid)
                         record['texture'] = tid
@@ -536,12 +544,23 @@ def load_glb_buckets(
                     if not len(idx):
                         continue
 
-            if (lighting and getattr(atlas,'native_lod',False) and not atlas.window_glass
-                    and (em.get('shader_ref') or {}).get('tail_control')
-                    and pos[:,2].min()>0 and bucket=='paint'):
-                bucket = 'tail'
             if lighting:
-                role = source_lights.classify(mname,em.get('shader_ref') or {},pos)
+                shader = em.get('shader_ref') or {}
+                targets = shader.get('lamp_controls', [])
+                if targets:
+                    record.update(lamp_slot=shader['slot_word'] >> 16, lamp_controls=targets)
+                if (getattr(atlas,'native_lod',False) and not atlas.window_glass
+                        and shader.get('tail_control') and pos[:,2].min()>0 and bucket=='paint'):
+                    bucket = 'stop' if any(t.get('brake_only') for t in targets) else 'tail'
+                role = source_lights.classify(mname, shader, pos)
+                if role == 'projector_lens':
+                    bucket, role = 'lens', None
+                if targets and not role and bucket not in ('tail', 'stop'):
+                    record['lamp_unresolved'] = 'no matching single emitter in this pass'
+                if role in source_lights.BEAMS and targets[0]['modes'][1]:
+                    record['lamp_unresolved'] = 'position-only mode has no separate native bulb pair'
+                if role == 'projector' and 'lamp_controls' in shader:
+                    record['lamp_unresolved'] = 'projector fallback without an authored beam target'
                 if role:
                     if bucket not in ('paint','factory'):
                         uv,idx = atlas.map_mesh(None,pos,uv,idx,front_z)
@@ -551,7 +570,7 @@ def load_glb_buckets(
                     atlas.light_groups.setdefault(role,{})[len(atlas.routes)] = (pos,nrm,uv,idx)
                     continue
             if (getattr(atlas, 'separate_cabin', False) and atlas.cabin_surface(mname)
-                    and bucket not in ('glass','weave','lens','factory','tail')):
+                    and bucket not in ('glass','weave','lens','factory','tail','stop')):
                 if bucket != 'paint':
                     uv, idx = atlas.map_mesh(None, pos, uv, idx, front_z)
                 bucket = 'cabin'
@@ -1019,7 +1038,7 @@ def _compile_body_with_slots(
 
     # Unconditional unskinned body draws in the shared runtime.
     pool = (145, 147, 146, 23, 135, 143, 144, 141, 138, 139, 140) if hq_mode else (16, 14, 15, 107, 115)
-    separate = {'cabin','weave','lens','factory','tail'}
+    separate = {'cabin','weave','lens','factory','tail','stop'}
     reserved = {body_slot_map[key] for key in buckets if key not in separate}
     spare = iter(i for i in pool if i not in reserved)
     for bname, geom in buckets.items():
@@ -1131,7 +1150,9 @@ def _compile_body_with_slots(
             if (mdl.materials[rm].tex_ids != [0xffffffff]*4 or
                     struct.unpack_from('<I',buf,p_mats+48*rm+8)[0] != (0x76 if hq_mode else 0x44)):
                 raise ValueError('Unexpected lens shader')
-            targets = (reference,) if hq_mode else spare
+            # Keep the native cover after the bulbs in the transparent pass.
+            # Early spare draws run before both emitters in the race program.
+            targets = (reference,) if hq_mode or getattr(atlas, 'race_lamps', False) else spare
             active_rms.add(rm)
         elif kind == 'cabin':
             # Use the native exterior-only low cockpit or static menu interior.
@@ -1202,16 +1223,25 @@ def _compile_body_with_slots(
                 or not np.array_equal(day[0],marker[0])):
             raise ValueError('Independent night brake inputs require more states')
         atlas.brake_states[0] = marker
+    paired_cards = set(getattr(atlas, 'tail_cards', {})) == {0, 1}
+    if paired_cards:
+        from modkit.targets.gt7.source_lights import paired_tail_sheet
+        cards = atlas.tail_cards
+        atlas.tail_image, atlas.brake_states = paired_tail_sheet(
+            [atlas._read(cards[k][0]) for k in (0, 1)], {k: card[1] for k, card in cards.items()})
     if hasattr(atlas, 'brake_states'):
         if 1 not in atlas.brake_states:
             raise ValueError('Missing GT5 braking surface')
         source = mdl._mesh_tbl + body_slot_map['paint'] * 128
-        for branch, geom in atlas.brake_states.items():
+        marker = paired_cards or hasattr(atlas, 'night_tail')
+        # Install the emissive layout before its released-state consumer.
+        for branch in sorted(atlas.brake_states, reverse=True):
+            geom = atlas.brake_states[branch]
             slot = ((158, 8) if hq_mode else (108, 20))[branch]
             dest = mdl._mesh_tbl + slot * 128
             buf[dest+4:dest+12] = buf[source+4:source+12]
             buf[dest+20:dest+22] = buf[source+20:source+22]
-            if branch==0 and hasattr(atlas,'night_tail'):
+            if branch == 0 and marker:
                 ref = mdl._mesh_tbl+20*128
                 buf[dest:dest+12] = buf[ref:ref+12]
                 buf[dest+20:dest+22] = buf[ref+20:ref+22]
@@ -1233,6 +1263,8 @@ def _compile_body_with_slots(
                     # A separate inline texture keeps the emissive mip chain free of body pixels.
                     digest = _append_bc7(buf, mdl, 42, atlas.tail_image, srgb=True)
                     texture_info['tail'] = dict(slot=42, material=rm, bc7_sha256=digest)
+                    if marker:
+                        texture_info['tail']['marker'] = True
                     struct.pack_into('<I', buf, sampler, 42)
                 else:
                     struct.pack_into('<I', buf, sampler, texture_info['slot'])
@@ -1243,35 +1275,22 @@ def _compile_body_with_slots(
                 if not n or not np.all(values == values[0]):
                     raise ValueError('Missing constant tail attribute')
             _patch_mesh_entry_with_buffers(buf, mdl._mesh_tbl, slot, mdl.fvfs, *geom)
-            if tail or hasattr(atlas,'night_tail'):
+            if tail or marker:
                 ptr, = struct.unpack_from('<Q', buf, dest+112)
                 vb, = struct.unpack_from('<Q', buf, ptr+24)
                 np.ndarray((len(geom[0]),), dtype='<f2', buffer=buf, offset=vb+20, strides=(28,))[:] = values[0]
             active_slots.add(slot)
-    if 'tail' in buckets:
-        # Native basicTail follows the GT7 light-mode and brake curves.
-        # Feed it only source-controlled surfaces. Do not draw opaque
-        # duplicates over the light or include the surrounding reflectors.
-        slot = 12
-        rm = mdl.resolve_mesh_material(slot)[0]
-        geom = buckets['tail']
-        if (hq_mode or slot in active_slots or len(geom[0])>65535 or
-                mdl.materials[rm].tex_ids != [41] or mdl.materials[rm].light_channel!='taillight'):
-            raise ValueError('Unexpected native tail draw')
-        base = mdl._mesh_tbl+128*slot
-        from modkit.targets.gt7.source_lights import check_inline
-        check_inline(buf,base)
-        sampler, = struct.unpack_from('<Q',buf,p_mats+48*rm+16)
-        struct.pack_into('<I',buf,sampler,texture_info['slot'])
-        ptr, = struct.unpack_from('<Q',buf,base+112)
-        old, = struct.unpack_from('<Q',buf,ptr+24)
-        value, = struct.unpack_from('<e',buf,old+20)
-        vb,_,_,_ = _patch_mesh_entry_with_buffers(buf,mdl._mesh_tbl,slot,mdl.fvfs,*geom)
-        np.ndarray((len(geom[0]),),dtype='<f2',buffer=buf,offset=vb+20,strides=(28,))[:] = value
-        active_slots.add(slot)
-        texture_info['controlled_tail'] = dict(material=rm,draw=slot)
-        total_tris += len(geom[3])//3
-        total_verts += len(geom[0])
+    if 'tail' in buckets or 'stop' in buckets:
+        from modkit.targets.gt7 import source_lights
+        if hq_mode or hasattr(atlas, 'brake_states'):
+            raise ValueError('Conflicting rear lamp layouts')
+        texture_info['controlled_tail'] = source_lights.bind_tail(
+            buf, mdl, p_mats, texture_info['slot'], body_slot_map['paint'],
+            buckets.get('tail'), buckets.get('stop'), active_slots)
+        for kind in ('tail', 'stop'):
+            if kind in buckets:
+                total_tris += len(buckets[kind][3]) // 3
+                total_verts += len(buckets[kind][0])
     light_states = None
     if getattr(atlas,'light_groups',None):
         from modkit.targets.gt7 import source_lights
@@ -2583,6 +2602,7 @@ def install_factory_rows(raw, stats, colors, hq):
         keep.add(stats['diffuse_atlas']['controlled_tail']['material'])
     if 'material' in stats.get('light_states',{}):
         keep.add(stats['light_states']['material'])
+    keep.update(stats.get('light_states', {}).get('materials', {}).values())
     # Keep the native tail controller outside the reclaimed area.
     # Reuse only consecutive cleared p150 target arrays, never pointer records.
     _unlink_p150_materials(out, set(range(len(mdl.materials))) - keep)

@@ -101,6 +101,25 @@ Notes:
   verification. Local-only companion checks, if any, are not public evidence
   and are recorded outside this repository.
 
+## Race lighting after v0.1.0
+
+**Offline readback only.** Earlier builds could select a projector cover as
+the bulb, leave the near tail draw empty, or light a night mesh only at full
+beam. Rebuild the race bodies before testing. For supported fixed lights the
+converter reads the GT5 material parameters and emission curves. It checks
+the GT7 material drivers and follows the body draw program at both distances
+in the assembled plaintext preview.
+
+GT7 supplies the brightness curves. Review `lamp_unresolved` in the race
+body's `source_routes` for projector fallbacks, position lights, flash
+effects and materials with masks or multiple controls. Offline checks cannot
+establish visible brightness or road illumination.
+
+For an in-game check, observe the front and rear from near and far. Compare
+lights off, position lights, dipped beam and full beam. Apply and release the
+brakes in daylight and at night. Record the running lights, center stop lamp,
+headlamp faces and projected light separately.
+
 ## Reporting
 
 Report reproducible public issues with synthetic inputs/commands and redacted

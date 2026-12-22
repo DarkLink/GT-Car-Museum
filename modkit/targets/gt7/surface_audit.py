@@ -64,10 +64,56 @@ def interior(model, stats):
             raise ValueError('Wrong number of instrument faces')
 
 
+def lamps(model, stats, race):
+    from modkit.targets.gt7.source_lights import verify
+    lights = stats.get('light_states', {})
+    if race and 'lit' in lights.get('draws', {}) and not lights.get('low_pair'):
+        raise ValueError('Night emitter is dark at dipped beam')
+    verify(model, stats)
+    atlas = stats.get('diffuse_atlas', {})
+    if 'tail' in atlas:
+        state = atlas['tail']
+        _texture(model, state['slot'], state['bc7_sha256'], True)
+        for role in ('braking', 'released') if state.get('marker') else ('braking',):
+            slot = stats['brake'][role]
+            if (model.decode_mesh(slot) is None or model.resolve_mesh_material(slot)[0] != state['material']
+                    or _samplers(model, slot) != [state['slot']]):
+                raise ValueError('Disconnected tail light ' + role)
+    tail = atlas.get('controlled_tail')
+    if not tail:
+        return
+    if not race or model.materials[tail['material']].light_channel != 'taillight':
+        raise ValueError('Missing native tail material')
+    if bool(tail['draws']) != bool(stats['buckets'].get('tail')):
+        raise ValueError('Missing GT5 tail geometry')
+    reference = None
+    for slot in tail['draws']:
+        mesh = model.decode_mesh(slot)
+        if (model.resolve_mesh_material(slot)[0] != tail['material'] or _samplers(model, slot) != [atlas['slot']]
+                or mesh is None or mesh.indices.size != 3 * stats['buckets']['tail']):
+            raise ValueError('Disconnected GT5 controlled tail surface')
+        # Both distance choices must still point to the same source buffers
+        # after the race body has been repacked and relocated.
+        ptr, = struct.unpack_from('<Q', model.data, model._mesh_tbl + 128 * slot + 112)
+        buffers = struct.unpack_from('<IIQQ', model.data, ptr + 16)
+        if reference is not None and reference != buffers:
+            raise ValueError('Tail buffers differ between distance choices')
+        reference = buffers
+    if tail.get('stop'):
+        switch = stats['brake']
+        off, on = switch['released'], switch['braking']
+        released, braking = model.decode_mesh(off), model.decode_mesh(on)
+        if (released is None or braking is None or braking.indices.size != 3 * stats['buckets']['stop']
+                or model.resolve_mesh_material(on)[0] != tail['material']
+                or model.resolve_mesh_material(off)[0] == tail['material']
+                or _samplers(model, on) != [atlas['slot']] or atlas['slot'] not in _samplers(model, off)
+                or not np.array_equal(released.positions, braking.positions)
+                or not np.array_equal(released.indices, braking.indices)):
+            raise ValueError('Disconnected brake-only surface')
+
+
 def body(model, stats, race):
-    if 'light_states' in stats:
-        from modkit.targets.gt7.source_lights import verify
-        verify(model,stats)
+    lamps(model, stats, race)
     if 'dealer_indices' in stats:
         table = model.t4_tables[1]
         paint = stats['factory_rows']
@@ -90,19 +136,6 @@ def body(model, stats, race):
     _texture(model,ground['slot'],ground['bc7_sha256'],False)
     if not ground.get('source') or _samplers(model,123 if race else 171)[0] != ground['slot']:
         raise ValueError('Missing GT5 contact shadow')
-    if 'controlled_tail' in atlas:
-        tail = atlas['controlled_tail']
-        slot = tail['draw']
-        rm = model.resolve_mesh_material(slot)[0]
-        if (not race or rm!=tail['material'] or model.materials[rm].light_channel!='taillight'
-                or _samplers(model,slot)!=[atlas['slot']]
-                or model.decode_mesh(slot).indices.size!=3*stats['buckets']['tail']):
-            raise ValueError('Disconnected GT5 controlled tail surface')
-    if 'tail' in atlas:
-        tail = atlas['tail']
-        _texture(model,tail['slot'],tail['bc7_sha256'],True)
-        if _samplers(model,stats['brake']['braking']) != [tail['slot']]:
-            raise ValueError('Disconnected tail light')
     routes = stats['source_routes']
     if sum(r.get('emitted_triangles',0) for r in routes) != stats['total_tris']:
         raise ValueError('Duplicated or missing body triangles')

@@ -152,6 +152,7 @@ def assemble(run, records, suffixes, runtime=None, *, baseline=None, interiors=F
         except Exception:
             pack_obj = None
     regular_payloads = {}
+    race_reports = {}
     audio_payloads = {}
     with tempfile.TemporaryDirectory(dir=run) as tmp:
         root = Path(tmp)
@@ -159,6 +160,8 @@ def assemble(run, records, suffixes, runtime=None, *, baseline=None, interiors=F
             folder = Path(item['path'])
             files = json.loads((folder / 'report.json').read_text('utf8'))['files']
             code = codes[item['label']]
+            race_stats = files['race/body']['stats']
+            race_reports[f'car/{code[:4]}/{code[4:]}/race/body'] = race_stats
             payloads = []
             manifest = Path(json.loads((folder / 'report.json').read_text('utf8'))['source_manifest'])
             maker = json.loads(manifest.read_text('utf8'))['maker']
@@ -195,9 +198,12 @@ def assemble(run, records, suffixes, runtime=None, *, baseline=None, interiors=F
                 if interiors and suffix in ('hq/body', 'race/body'):
                     data, details['body_binding'][suffix] = bind_body_pose(data, cabin_model)
                     hashes[name] = hashlib.sha256(data).hexdigest()
-                if suffix == 'info' and interiors and 'steering_bounds' in details:
-                    data = bind_steering_box(data, details['steering_bounds'])
-                    if files['race/body']['stats'].get('light_states'):
+                if suffix == 'info':
+                    if interiors and 'steering_bounds' in details:
+                        data = bind_steering_box(data, details['steering_bounds'])
+                    # Exterior lamps do not depend on a cockpit or steering wheel.
+                    if race_stats.get('native_lod') and (race_stats.get('light_states')
+                            or race_stats.get('diffuse_atlas', {}).get('controlled_tail')):
                         from modkit.targets.gt7.source_lights import bind_source_boxes
                         inv = json.loads((manifest.parent / 'source_inventory.json').read_text('utf8'))
                         src = 'car/info/' + inv['model_code']
@@ -205,7 +211,8 @@ def assemble(run, records, suffixes, runtime=None, *, baseline=None, interiors=F
                         if hashlib.sha256(source).hexdigest() != inv['files'][src]['sha256']:
                             raise ValueError('Unverified source light boxes')
                         data = bind_source_boxes(data, source)
-                        details['source_lamp_boxes'] = True
+                        if interiors:
+                            details['source_lamp_boxes'] = True
                     hashes[name] = hashlib.sha256(data).hexdigest()
                 payloads.append((name, data))
             if interiors and details['steering']:
@@ -285,8 +292,12 @@ def assemble(run, records, suffixes, runtime=None, *, baseline=None, interiors=F
             node = hit.node
             if node.volume_index < len(vfs.volumes):
                 raise IOError(f'Preview node was not relocated: {path}')
-            if hashlib.sha256(check.read_node(node)).hexdigest() != expected:
+            payload = check.read_node(node)
+            if hashlib.sha256(payload).hexdigest() != expected:
                 raise IOError(f'Preview readback failed: {path}')
+            if path in race_reports:
+                from modkit.targets.gt7.surface_audit import lamps
+                lamps(gt.mdl4_compiler.gt7_mdl4.parse_mdl4(payload), race_reports[path], race=True)
             slots[path] = slot
         result_data = dict(
             format='PVFS',

@@ -298,11 +298,15 @@ def verify(run, out, *, pack=None, cfg=None, runtime_pack_path=None,
         if set(rebuilt) != expected_rebuilt or len(expected_rebuilt) != 8:
             raise ValueError('Incomplete Standard model rebuild')
     from modkit.targets.gt7.audit_overlay import geometry
+    from modkit.targets.gt7.surface_audit import lamps
+    race_reports = {c['vfs_dir'] + '/race/body': c['race_body'] for c in meta['cars'].values()}
     for path in paths:
         hit = vfs.lookup(path)
         if hit is None:
             raise ValueError('Missing inserted path: ' + path)
         data = vfs.read_node(hit[2])
+        if path in race_reports:
+            lamps(b.compiler.gt7_mdl4.parse_mdl4(data), race_reports[path], race=True)
         if path in rebuilt:
             if hashlib.sha256(data).hexdigest() != rebuilt[path]:
                 raise ValueError('Rebuilt model mismatch: ' + path)

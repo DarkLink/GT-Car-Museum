@@ -492,8 +492,10 @@ class MDL4Model:
         return None
 
     def walk_model_vm(
-        self, model_name: str, case_map: Optional[Dict[int, int]] = None
+        self, model_name: str, case_map: Optional[Dict[int, int]] = None, *,
+        lod_map: Optional[Dict[int, int]] = None, require_end: bool = False,
     ) -> List[DrawCall]:
+        """Follow one draw path. Distance selectors and named switches have separate indices."""
         if model_name not in self.models:
             return []
         midx = self.models[model_name]
@@ -502,6 +504,8 @@ class MDL4Model:
         v0, v1 = self.model_vm_ranges[midx]
         vm_bytes = self.data[v0:v1]
         case_map = case_map or {}
+        lod_map = lod_map or {}
+        lod_count = 0
 
         pos = 0
         n = len(vm_bytes)
@@ -515,7 +519,7 @@ class MDL4Model:
             if op in (0x46, 0x00, 0x01, 0x02):
                 continue
             if op == 0x47:
-                break
+                return draws
             if op == 0x0F:
                 if stack:
                     stack.pop()
@@ -563,7 +567,7 @@ class MDL4Model:
                     else None
                 )
                 draws.append(DrawCall(m_idx, mat_idx, cur_bone, cur_trans))
-            elif op == 0x09:
+            elif op == 0x09 or (op == 0x5D and lod_count):
                 if pos + 1 > n:
                     break
                 rel = vm_bytes[pos]
@@ -573,7 +577,21 @@ class MDL4Model:
                     break
                 rel = struct.unpack_from('<H', vm_bytes, pos)[0]
                 pos += 2 + rel
-            elif op == 0x36:
+            elif op == 0x55 and pos == 2 and model_name == 'GTBE_BODY':
+                # Race body distance groups. The flags precede a float4 and
+                # a distance byte, with an extra pair of bytes for flag 0x0a.
+                if pos + 2 > n:
+                    break
+                lod_count, = struct.unpack_from('<H', vm_bytes, pos)
+                pos += 2
+                for _ in range(lod_count):
+                    if pos >= n or vm_bytes[pos] not in (8, 10):
+                        break
+                    pos += 18 + (vm_bytes[pos] & 2)
+                else:
+                    continue
+                break
+            elif op == 0x36 or (op == 0x56 and lod_count):
                 if pos + 3 > n:
                     break
                 var = struct.unpack_from('<H', vm_bytes, pos)[0]
@@ -582,8 +600,10 @@ class MDL4Model:
                 if tbl + cnt * 2 > n:
                     break
                 offs = struct.unpack_from(f'<{cnt}H', vm_bytes, tbl)
-                ci = case_map.get(var, 0)
-                if ci < cnt:
+                if op == 0x56 and var >= lod_count:
+                    break
+                ci = (lod_map if op == 0x56 else case_map).get(var, 0)
+                if 0 <= ci < cnt:
                     pos = tbl + ci * 2 + 2 + offs[ci]
                 else:
                     pos = tbl + cnt * 2
@@ -597,6 +617,8 @@ class MDL4Model:
                 pos += len(COCKPIT_SETUP_PAYLOAD)
             else:
                 break
+        if require_end:
+            raise ValueError(f'Incomplete {model_name} draw program at byte {pos}')
         return draws
 
 

@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from modkit.frontends.gt5 import factory_paint
+from modkit.frontends.gt5 import factory_paint, lamp_controls
 from modkit.targets.gt7 import surface_routes, source_surfaces as surfaces
 from modkit.targets.gt7 import compile_gt7 as gt
 from modkit.targets.gt7.stock_import import wheel_specs
@@ -25,8 +25,9 @@ class AutomaticAtlas(gt.BodyAtlas):
     canopy = dome = omit_splitter_glow = False
     finishing = mirrored_ground = True
 
-    def __init__(self, args, groups, *, source_uv=False, source_root=None, panel_slots=()):
+    def __init__(self, args, groups, *, source_uv=False, source_root=None, panel_slots=(), race_lamps=False):
         self.panel_slots = set(panel_slots)
+        self.race_lamps = race_lamps
         if source_root is not None:
             self.source_root = source_root
             self.axles = wheel_specs(source_root)
@@ -187,12 +188,14 @@ def native_geometry(root, mode, paint, folder):
     packed = {}
     channels = {}
     palettes = set()
-    from modkit.targets.gt7.source_lights import source_targets
-    tails = source_targets(raw,b'basicTail')
+    controls = lamp_controls.read_controls(model)
     for material in model.materials:
         shader = material['shader_ref']
         samplers = shader['samplers']
-        tail = shader['slot_word'] >> 16 in tails
+        targets = controls.get(shader['slot_word'] >> 16, [])
+        tail = any(t['channel'] == 'basicTail' and t['parameter'] == 'emissionColor' for t in targets)
+        if mode == 'race':
+            shader['lamp_controls'] = targets
         sid = samplers.get('colorMapSampler')
         if sid is not None and b'rear_light' in surface_routes.texture_name(model,sid):
             shader['lamp_color'] = sid
@@ -331,7 +334,7 @@ def compile_models(spec, index, vfs, runtime=None, *, suffixes=None):
                     inputs = (glb, meta, *args[2:])
                 panel_slots = paint.get('solid_slots',{}) if runtime and spec.get('dealer_colors') else {}
                 atlas = AutomaticAtlas(inputs, groups, source_uv=native, source_root=root if runtime else None,
-                                       panel_slots=panel_slots)
+                                       panel_slots=panel_slots, race_lamps=native and not hq)
                 atlas.native_lod = native
                 atlas.short_indices = True
                 atlas.window_glass = hq
@@ -364,6 +367,9 @@ def compile_models(spec, index, vfs, runtime=None, *, suffixes=None):
                 colors = solid_palette(root,suffix.split('/')[0],panel_slots)
                 data = compiler.install_factory_rows(data,stats,colors,hq)
                 stats['dealer_indices'] = list(range(1,len(colors)+1))
+            if stats['diffuse_atlas'].get('controlled_tail', {}).get('stop'):
+                from modkit.targets.gt7.stock_states import install_switch
+                data, stats['brake'] = install_switch(data, hq)
         else:
             if hq:
                 data, stats = compiler.compile_wheel_mdl4(source, wheel, source_shadows=True)
@@ -388,6 +394,8 @@ def compile_models(spec, index, vfs, runtime=None, *, suffixes=None):
             if mesh is None or not np.isfinite(mesh.positions).all() or mesh.indices.max() >= len(mesh.positions):
                 raise ValueError(f'Invalid {suffix} mesh {i}')
         if suffix == 'race/body':
+            from modkit.targets.gt7.surface_audit import lamps
+            lamps(model, stats, race=True)
             if native:
                 for key in ('diffuse_atlas', 'ground_shadow'):
                     image = stats[key]
