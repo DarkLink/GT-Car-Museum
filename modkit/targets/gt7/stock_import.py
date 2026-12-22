@@ -384,7 +384,13 @@ def transmission(editor, gear):
     if not patterns:
         raise ValueError('No compatible GT7 manual shift pattern')
     if 'raw_hex' not in gear:
-        row[208:220] = patterns.most_common(1)[0][0]
+        if gear.get('gear_type') is not None:
+            editor.set_u32(row, 28, int(gear['gear_type']))
+        sp = gear.get('shift_pattern')
+        if isinstance(sp, (list, tuple)) and len(sp) == 3:
+            row[208:220] = struct.pack('<3I', *(0xffffffff if (int(x) == 255 or int(x) < 0) else int(x) for x in sp))
+        else:
+            row[208:220] = patterns.most_common(1)[0][0]
         return row
     raw = bytes.fromhex(gear['raw_hex'])
     if len(raw) != 45 or raw[36] != gear['gear_count'] or raw[37]:
@@ -419,7 +425,8 @@ def combustion_engine(editor, engine):
         editor.set_f64(row, 160, raw[86]*10.0)
         editor.set_f64(row, 560, float(raw[114]))
     else:
-        editor.set_f64(row, 160, float(engine.get('redline_rpm') or 8000))
+        clutch = float(engine.get('clutch_meet_rpm') or 2500.0)
+        editor.set_f64(row, 160, clutch)
         editor.set_f64(row, 560, 100.0)
     editor.set_u32(row, 620, 1)
     return row

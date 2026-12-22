@@ -28,6 +28,7 @@ from modkit.frontends.gt5.mdl3 import Mdl3ModelSet
 from modkit.frontends.gt5.txs3_ps3 import decode_txs3_all
 from modkit.frontends.gt6.mdl3_gt6 import (
     decode_body_s_meshes,
+    decode_inline_pmsh_mdl3,
     decompress_body_s,
     extract_gt6_textures,
     write_glb,
@@ -226,14 +227,27 @@ def export_car_ir_from_dir(
         stats = write_glb(meshes, mdl.materials, geom_dir / "exterior_hq.glb")
         stats["decode_meta"] = {k: v for k, v in dec_meta.items() if k != "pmsh_quant"}
         geom_stats["exterior_hq"] = stats
+        shutil.copyfile(geom_dir / "exterior_hq.glb", geom_dir / "exterior_textured.glb")
 
     race_body = _find_asset(src_dir, "race/body")
     race_body_s = _find_asset(src_dir, "race/body_s")
     if race_body is not None and race_body_s is not None:
         r_bytes = race_body.read_bytes()
         r_dec = decompress_body_s(race_body_s.read_bytes())
-        rmdl, rmeshes, _ = decode_body_s_meshes(r_bytes, r_dec, exclude_proxies=True)
-        geom_stats["exterior_race"] = write_glb(rmeshes, rmdl.materials, geom_dir / "exterior_race.glb")
+        rmdl, rmeshes, rdec_meta = decode_body_s_meshes(r_bytes, r_dec, exclude_proxies=True)
+        race_tex_dir = geom_dir / "race_textures"
+        race_mats_doc = {
+            "textures": extract_gt6_textures(r_bytes, r_dec, race_tex_dir),
+            "exterior_materials": rmdl.materials,
+            "lamp_controls": _safe_read_lamp_controls(r_bytes),
+        }
+        (geom_dir / "race_materials.json").write_text(
+            json.dumps(race_mats_doc, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        rstats = write_glb(rmeshes, rmdl.materials, geom_dir / "exterior_race.glb")
+        rstats["decode_meta"] = {k: v for k, v in rdec_meta.items() if k != "pmsh_quant"}
+        geom_stats["exterior_race"] = rstats
 
     # Record interior layout (single-stream vs split interior+interior_s) and meter presence.
     interior_path = _find_asset(src_dir, "interior")
@@ -253,6 +267,13 @@ def export_car_ir_from_dir(
         if not raw_mdl.startswith(b"MDL3"):
             continue
         try:
+            if b"PMSH" in raw_mdl:
+                wmdl, wmeshes, wmeta = decode_inline_pmsh_mdl3(raw_mdl, exclude_proxies=False)
+                if wmeshes:
+                    wstats = write_glb(wmeshes, wmdl.materials, geom_dir / out_name)
+                    wstats["decode_meta"] = wmeta
+                    geom_stats[key] = wstats
+                    continue
             wmdl = Mdl3ModelSet(raw_mdl)
             geom_stats[key] = wmdl.export_glb(geom_dir / out_name, filter_primary=False)
         except (ValueError, IndexError, struct.error, OverflowError):

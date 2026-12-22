@@ -240,5 +240,131 @@ class TestGt6IrExport(unittest.TestCase):
             self.assertEqual(loc["descriptions"]["us"], "Desc")
 
 
+class TestGt6PowertrainFidelity(unittest.TestCase):
+    def test_gt6_clutch_idle_gear_type_and_pattern_preserved(self) -> None:
+        from modkit.frontends.gt6.specdb import build_normalized_physics
+        from modkit.targets.gt7 import compile_gt7 as gt
+        from modkit.targets.gt7 import stock_import
+
+        rec = {
+            "GENERIC_CAR": {"CarID": 1, "CarLabel": "sample_car", "Year": 2007, "Price": 100000, "Maker": 1, "Tuner": 1},
+            "MAKER": {"MakerString": "example"},
+            "ENGINE": {
+                "ID": 10, "Label": "en_sample", "soundNum": 1, "displacement": 4000,
+                "enginetype": "V8", "cam": "DOHC", "aspiration": "NA", "psvalue": 500,
+                "RedLine": 90, "revlimit": 9500, "shiftlimit": 9000,
+                "idlerpm": 800, "clutchmeetrpm": 2500,
+                "rpmA": 10, "torqueA": 30000, "rpmB": 90, "torqueB": 40000,
+            },
+            "CHASSIS": {"ID": 20, "length": 4500, "width": 1900, "height": 1200, "wheelbase": 2650, "mass": 1200},
+            "GEAR": {
+                "ID": 30, "Label": "ge_sample", "geartype": 6, "Nshift": 6,
+                "LowGearPos": 0, "ReverseGearPos": 0, "GearPattern": 3,
+                "Gear1st": 3154, "Gear2nd": 2176, "Gear3rd": 1565, "Gear4th": 1185, "Gear5th": 935, "Gear6th": 758,
+                "GearReverse": 2385, "finalgearMIN": 3500, "finalgearMAX": 4500, "finalgearDF": 4100,
+            },
+            "DRIVETRAIN": {"ID": 40, "drivetype": 3},
+            "LSD": {"ID": 50},
+            "BRAKE": {"ID": 60},
+            "SUSPENSION": {"ID": 70},
+        }
+        phys = build_normalized_physics(rec)
+        self.assertEqual(phys["engine"]["idle_rpm"], 800)
+        self.assertEqual(phys["engine"]["clutch_meet_rpm"], 2500)
+        self.assertEqual(phys["gear"]["gear_type"], 6)
+        self.assertEqual(phys["gear"]["shift_pattern"], [0, 0, 3])
+
+        class _StubEd:
+            def __init__(self, row_size: int, rows: list[bytearray] | None = None) -> None:
+                self.row_size = row_size
+                self.rows = rows or []
+            def set_u32(self, r: bytearray, o: int, v: int) -> None:
+                struct.pack_into("<I", r, o, v)
+            def u32(self, r: bytes | bytearray, o: int) -> int:
+                return struct.unpack_from("<I", r, o)[0]
+            def set_f64(self, r: bytearray, o: int, v: float) -> None:
+                struct.pack_into("<d", r, o, v)
+            def set_str(self, r: bytearray, o: int, s: str) -> None:
+                pass
+
+        eng_ed = _StubEd(648)
+        eng_row = stock_import.combustion_engine(eng_ed, phys["engine"])
+        self.assertEqual(struct.unpack_from("<d", eng_row, 0xA0)[0], 2500.0)
+        gt._apply_engine_from_ir(eng_ed, eng_row, 10, "en_sample", "sample_car", "4000cc", "V8", "DOHC", "NA", "V8", phys["engine"])
+        self.assertEqual(struct.unpack_from("<d", eng_row, 0x98)[0], 800.0)
+        self.assertEqual(struct.unpack_from("<d", eng_row, 0xA0)[0], 2500.0)
+
+        sample_gear = bytearray(304)
+        struct.pack_into("<III", sample_gear, 24, 8000, 0, 6)
+        struct.pack_into("<3I", sample_gear, 208, 1, 0xFFFFFFFF, 1)
+        gear_ed = _StubEd(304, [sample_gear])
+        gear_row = stock_import.transmission(gear_ed, phys["gear"])
+        self.assertEqual(struct.unpack_from("<I", gear_row, 0x1C)[0], 6)
+        self.assertEqual(struct.unpack_from("<3I", gear_row, 0xD0), (0, 0, 3))
+        gt._apply_gear_from_ir(gear_ed, gear_row, 30, "ge_sample", phys["gear"], "gt6_parity")
+        self.assertEqual(struct.unpack_from("<I", gear_row, 0x1C)[0], 6)
+        self.assertEqual(struct.unpack_from("<3I", gear_row, 0xD0), (0, 0, 3))
+
+
+class TestGt6RaceStreams(unittest.TestCase):
+    def test_decode_48xx_plain_bw_bit_list(self) -> None:
+        from modkit.frontends.gt6.mdl3_gt6 import decode_gt6_pfmt_spu
+
+        # Encode two 11-bit triangles: (0,1,2) and (0,2,3) packed MSB-first in 16 bytes (qcnt=1).
+        indices = [0, 1, 2, 0, 2, 3]
+        bits = "".join(f"{v:011b}" for v in indices).ljust(128, "0")
+        idx_blob = int(bits, 2).to_bytes(16, "big")
+        fmt_blob = b"\x48\x20\x06\x02\x80\x00\x80\x00" + b"\x00" * 8
+        buf = b"\x00" * 16 + idx_blob + fmt_blob
+        tris = decode_gt6_pfmt_spu(buf, 16, 32, nv=4, qcnt=1, flags=0x00020B00)
+        np.testing.assert_array_equal(tris, np.array([0, 1, 2, 0, 2, 3], dtype=np.uint32))
+
+    def test_decode_bw10_spu_ring_cache_final_draw(self) -> None:
+        from modkit.frontends.gt6.mdl3_gt6 import decode_gt6_pfmt_spu
+
+        # Encode two 10-bit triangles: (0,1,2) and (1,3,2) in 16 bytes (qcnt=1).
+        indices = [0, 1, 2, 1, 3, 2]
+        bits = "".join(f"{v:010b}" for v in indices).ljust(128, "0")
+        idx_blob = int(bits, 2).to_bytes(16, "big")
+        # 28 00 08 00 header followed by draw-only opcode 0110011100 at bit 52.
+        fmt_bits = (
+            f"{0x28000800:032b}"
+            + "0" * 20
+            + "0110011100"
+        )
+        fmt_bits = fmt_bits.ljust(128, "0")
+        fmt_blob = int(fmt_bits, 2).to_bytes(16, "big")
+        buf = b"\x00" * 16 + idx_blob + fmt_blob
+        tris = decode_gt6_pfmt_spu(buf, 16, 32, nv=4, qcnt=1, flags=0x00010A00)
+        np.testing.assert_array_equal(tris[:6], np.array([0, 1, 2, 1, 3, 2], dtype=np.uint32))
+
+    def test_decode_bw10_spu_ring_cache_remap(self) -> None:
+        from modkit.frontends.gt6.mdl3_gt6 import decode_gt6_pfmt_spu
+
+        # First batch draws 4 tris (only tri 0 non-degenerate) using identity cache, then reloads bank 1
+        # with vertex 10..15. Then final draw reads cache slot 256 -> vertex 10.
+        first_tris = [0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        second_tris = [256, 257, 258]
+        bits = "".join(f"{v:010b}" for v in (first_tris + second_tris)).ljust(256, "0")
+        idx_blob = int(bits, 2).to_bytes(32, "big")
+        # bank=1 (001), flag=0, nseg=1 (12b total from p+13 -> 000000000001),
+        # seg0: s_idx=10 (20b), c_m1=5 (10b), tail: 35b zero + 11b (ntri//4=1) + 1b zero.
+        op0 = (
+            "0110001010"
+            + "001"
+            + "000000000001"
+            + f"{10:020b}{5:010b}"
+            + "0" * 35
+            + f"{1:011b}"
+            + "0"
+        )
+        op1 = "0110011100"
+        fmt_bits = (f"{0x28000800:032b}" + "0" * 20 + op0 + op1).ljust(256, "0")
+        fmt_blob = int(fmt_bits, 2).to_bytes(32, "big")
+        buf = b"\x00" * 16 + idx_blob + fmt_blob
+        tris = decode_gt6_pfmt_spu(buf, 16, 48, nv=20, qcnt=2, flags=0x00020A00)
+        np.testing.assert_array_equal(tris, np.array([0, 1, 2, 10, 11, 12], dtype=np.uint32))
+
+
 if __name__ == "__main__":
     unittest.main()

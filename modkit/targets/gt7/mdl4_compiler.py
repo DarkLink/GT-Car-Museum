@@ -1447,6 +1447,7 @@ def compile_body_mdl4(
     paint_style: str = 'charcoal',
     collapse_interior: bool = False,
     atlas=None,
+    patch_lod_and_bbox: bool = False,
 ) -> Tuple[bytes, dict]:
     """
     Graft real GT5 exterior_hq.glb into car/0001/0102/hq/body MDL4 template using strictly
@@ -1477,7 +1478,7 @@ def compile_body_mdl4(
         scale_in_place_slots=(),
         shadow_plane_slots=(),
         hq_mode=True,
-        patch_lod_and_bbox=False,
+        patch_lod_and_bbox=patch_lod_and_bbox,
         collapse_mode='r2_body_only',
         hide_animated_interior=collapse_interior,
         atlas=atlas,
@@ -1736,7 +1737,7 @@ def load_wheel_front_rear(
         return default_geom
 
     mesh_geoms = _wheel_groups(mesh_geoms)
-    front_geom = _pick(('FIX1', 'FRONT_LEFT', 'H_F_WHEEL'), mesh_geoms[0][1])
+    front_geom = _pick(('FIX1', 'FRONT_LEFT', 'H_F_WHEEL', '_WHEEL_FRONT|'), mesh_geoms[0][1])
     rear_geom = _pick(('FIX3', 'REAR_LEFT', 'H_R_WHEEL', '_WHEEL_REAR|'), front_geom)
     return front_geom, rear_geom
 

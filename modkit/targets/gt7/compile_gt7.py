@@ -237,7 +237,8 @@ def _apply_engine_from_ir(
     ed.set_str(row, 0x78, str(int(round(peak_trq_pt['rpm']))))
     ed.set_f64(row, 0x80, float(phys_eng['redline_rpm']))
     ed.set_f64(row, 0x88, float(phys_eng['limiter_rpm']))
-    ed.set_f64(row, 0x98, float(curve[0]['rpm']))
+    idle_rpm = float(phys_eng['idle_rpm']) if phys_eng.get('idle_rpm') else float(curve[0]['rpm'])
+    ed.set_f64(row, 0x98, idle_rpm)
     ed.set_f64(row, 0xA8, float(len(curve)))
 
     for j in range(24):
@@ -326,7 +327,8 @@ def _apply_gear_from_ir(
             struct.pack_into('<4d', row, 0xB0, 1.0, low, high, preset)
         else:
             # Keep the GT7 manual shift pattern. Clear unused forward slots.
-            struct.pack_into('<II', row, 0x18, 8000, 0)
+            gear_type = int(phys_gear.get('gear_type') or 0)
+            struct.pack_into('<II', row, 0x18, 8000, gear_type)
             row[0xA0:0xD0] = bytes(0x30)
         ed.set_u32(row, 0x20, count)
         struct.pack_into('<11d', row, 0x28, *ratios, *([0.0] * (11 - len(ratios))))

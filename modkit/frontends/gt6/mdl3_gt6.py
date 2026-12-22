@@ -40,40 +40,131 @@ def decompress_body_s(body_s_bytes: bytes) -> bytes:
     return bytes(buf)
 
 
+def parse_pmsh_tables(mdl_bytes: bytes) -> dict[str, Any] | None:
+    """Parse all GT6 ``PMSH`` quantization, stream-1 FVF, and mesh-entry tables."""
+    pmsh = mdl_bytes.find(b"PMSH")
+    if pmsh < 0 or pmsh + 0x28 > len(mdl_bytes):
+        return None
+    hdr = struct.unpack_from(">16I", mdl_bytes, pmsh)
+    n_pm = hdr[4] >> 16
+    n_q = hdr[5] >> 16
+    n_fvf = hdr[5] & 0xFFFF
+    p_ent = hdr[6]
+    p_qlist = hdr[8]
+    p_fvf = hdr[9]
+    if n_q <= 0 or p_qlist <= 0 or p_qlist + n_q * 8 > len(mdl_bytes):
+        return None
+
+    q_list: list[dict[str, Any]] = []
+    for qi in range(n_q):
+        _cnt, pb = struct.unpack_from(">II", mdl_bytes, p_qlist + qi * 8)
+        if pb <= 0 or pb + 0x30 > len(mdl_bytes):
+            return None
+        total_bits = struct.unpack_from(">I", mdl_bytes, pb)[0]
+        bx, by, bz, bw = struct.unpack_from(">4B", mdl_bytes, pb + 4)
+        if bx <= 0 or by <= 0 or bz <= 0 or bx > 24 or by > 24 or bz > 24:
+            return None
+        f0 = np.array(struct.unpack_from(">3f", mdl_bytes, pb + 0x10), dtype=np.float32)
+        f1 = np.array(struct.unpack_from(">3f", mdl_bytes, pb + 0x20), dtype=np.float32)
+        if not (np.isfinite(f0).all() and np.isfinite(f1).all()):
+            return None
+        q_list.append(
+            {
+                "pmsh_off": pmsh,
+                "qcnt": n_q,
+                "total_bits": total_bits,
+                "bx": bx,
+                "by": by,
+                "bz": bz,
+                "bw": bw,
+                "f0": f0,
+                "f1": f1,
+                "dims": [round(float(2.0 * a), 5) for a in f0],
+                "min": [round(float(2.0 * a + b), 5) for a, b in zip(f0, f1)],
+                "max": [round(float(4.0 * a + b), 5) for a, b in zip(f0, f1)],
+            }
+        )
+
+    fvf_list: list[dict[str, Any]] = []
+    if p_fvf > 0 and p_fvf + n_fvf * 0x10 <= len(mdl_bytes):
+        for fi in range(n_fvf):
+            w0, w1, pa, pn = struct.unpack_from(">4I", mdl_bytes, p_fvf + fi * 0x10)
+            stride = w0 & 0xFF
+            attrs: list[dict[str, Any]] = []
+            if 0 < pa < pn <= len(mdl_bytes) and (pn - pa) % 4 == 0:
+                total_attrs = (pn - pa) // 4
+                for ai in range(total_attrs):
+                    attr_id, byte_off, count, dtype = struct.unpack_from(">4B", mdl_bytes, pa + ai * 4)
+                    name = ""
+                    if pn + (ai + 1) * 4 <= len(mdl_bytes):
+                        noff = struct.unpack_from(">I", mdl_bytes, pn + ai * 4)[0]
+                        if 0 < noff < len(mdl_bytes):
+                            name = mdl_bytes[noff : noff + 64].split(b"\x00", 1)[0].decode("ascii", "replace")
+                    attrs.append({"id": attr_id, "name": name, "offset": byte_off, "count": count, "dtype": dtype})
+            fvf_list.append({"stride": stride, "w0": w0, "w1": w1, "attrs": attrs})
+
+    entries: list[dict[str, Any]] = []
+    if p_ent > 0 and p_ent + n_pm * 0x30 <= len(mdl_bytes):
+        for ei in range(n_pm):
+            e = struct.unpack_from(">12I", mdl_bytes, p_ent + ei * 0x30)
+            entries.append(
+                {
+                    "pfvf_idx": e[0] >> 16,
+                    "q_idx": e[0] & 0xFFFF,
+                    "p_spu": e[4],
+                    "n_sub": (e[1] >> 8) & 0xFF,
+                }
+            )
+
+    return {"pmsh_off": pmsh, "q_list": q_list, "fvf_list": fvf_list, "entries": entries}
+
+
 def parse_pmsh_global_quant(body_bytes: bytes) -> dict[str, Any] | None:
-    """Read native GT6 ``PMSH`` quantization parameters from ``hq/body`` or ``race/body``."""
-    pmsh = body_bytes.find(b"PMSH")
-    if pmsh < 0 or pmsh + 0x24 > len(body_bytes):
+    """Read the first native GT6 ``PMSH`` quantization block (legacy wrapper)."""
+    tables = parse_pmsh_tables(body_bytes)
+    if not tables or not tables["q_list"]:
         return None
-    qcnt = struct.unpack_from(">H", body_bytes, pmsh + 0x14)[0]
-    p_qlist = struct.unpack_from(">I", body_bytes, pmsh + 0x20)[0]
-    if qcnt <= 0 or p_qlist <= 0 or p_qlist + 8 > len(body_bytes):
-        return None
-    _cnt, pb = struct.unpack_from(">II", body_bytes, p_qlist)
-    if pb <= 0 or pb + 0x30 > len(body_bytes):
-        return None
-    total_bits = struct.unpack_from(">I", body_bytes, pb)[0]
-    bx, by, bz, bw = struct.unpack_from(">4B", body_bytes, pb + 4)
-    if bx <= 0 or by <= 0 or bz <= 0 or bx > 24 or by > 24 or bz > 24:
-        return None
-    f0 = np.array(struct.unpack_from(">3f", body_bytes, pb + 0x10), dtype=np.float32)
-    f1 = np.array(struct.unpack_from(">3f", body_bytes, pb + 0x20), dtype=np.float32)
-    if not (np.isfinite(f0).all() and np.isfinite(f1).all()):
-        return None
-    return {
-        "pmsh_off": pmsh,
-        "qcnt": qcnt,
-        "total_bits": total_bits,
-        "bx": bx,
-        "by": by,
-        "bz": bz,
-        "bw": bw,
-        "f0": f0,
-        "f1": f1,
-        "dims": [round(float(2.0 * a), 5) for a in f0],
-        "min": [round(float(2.0 * a + b), 5) for a, b in zip(f0, f1)],
-        "max": [round(float(4.0 * a + b), 5) for a, b in zip(f0, f1)],
-    }
+    return tables["q_list"][0]
+
+
+def unpack_pmsh_uvs(
+    buf: bytes,
+    s1: int,
+    p_idx: int,
+    nv: int,
+    pfvf: dict[str, Any] | None,
+) -> np.ndarray:
+    """Decode stream-1 ``map*`` UVs using the native GT6 ``PMSH`` FVF descriptor."""
+    zeros = np.zeros((nv, 2), dtype=np.float32)
+    if pfvf is None or s1 <= 0 or nv <= 0:
+        return zeros
+    stride = int(pfvf.get("stride") or 0)
+    if stride <= 0:
+        return zeros
+    if p_idx > s1:
+        s1_bytes = p_idx - s1
+        if s1_bytes < nv * stride or (s1_bytes - nv * stride) >= 32:
+            return zeros
+    elif s1 + nv * stride > len(buf):
+        return zeros
+    attr = next((a for a in pfvf.get("attrs", ()) if str(a.get("name", "")).startswith("map")), None)
+    if attr is None:
+        return zeros
+    off = int(attr["offset"])
+    dtype = int(attr["dtype"])
+    arr = np.frombuffer(buf[s1 : s1 + nv * stride], dtype=np.uint8).reshape(nv, stride)
+    cand = None
+    if dtype == 1 and off + 4 <= stride:
+        cand = np.ascontiguousarray(arr[:, off : off + 4]).view(">i2").astype(np.float32) / 32768.0
+    elif dtype == 2 and off + 8 <= stride:
+        cand = np.ascontiguousarray(arr[:, off : off + 8]).view(">f4").astype(np.float32)
+    elif dtype == 3 and off + 4 <= stride:
+        cand = np.ascontiguousarray(arr[:, off : off + 4]).view(">f2").astype(np.float32)
+    elif dtype == 4 and off + 2 <= stride:
+        cand = np.ascontiguousarray(arr[:, off : off + 2]).astype(np.float32) / 255.0
+    if cand is not None and cand.shape == (nv, 2) and np.isfinite(cand).all():
+        return cand
+    return zeros
 
 
 def unpack_pmsh_positions(
@@ -201,11 +292,27 @@ def decode_gt6_pfmt_spu(
         )
         return tris_q[valid].astype(np.uint32, copy=False).ravel()
 
+    # Compact 0x48 headers without embedded ring-cache opcodes store plain bw-bit lists.
+    if hdr[:1] == b"\x48":
+        probe = "".join(f"{x:08b}" for x in buf[p_fmt : min(len(buf), p_fmt + 64)])
+        has_ring_op = "0110001010" in probe or "0110011100" in probe
+        if nv <= (1 << bw) and not has_ring_op:
+            valid = (
+                (tris_all[:, 0] < nv)
+                & (tris_all[:, 1] < nv)
+                & (tris_all[:, 2] < nv)
+                & (tris_all[:, 0] != tris_all[:, 1])
+                & (tris_all[:, 1] != tris_all[:, 2])
+                & (tris_all[:, 2] != tris_all[:, 0])
+            )
+            return tris_all[valid].astype(np.uint32, copy=False).ravel()
+        return np.empty(0, dtype=np.uint32)
+
     if hdr != b"\x28\x00\x08\x00":
         return np.empty(0, dtype=np.uint32)
 
-    if bw != 11:
-        # Non-11-bit ring-cache streams with small vertex counts can decode directly.
+    if bw not in (10, 11):
+        # Other ring-cache bit widths with small vertex counts can decode directly.
         if nv <= (1 << bw):
             valid = (
                 (tris_all[:, 0] < nv)
@@ -222,8 +329,27 @@ def decode_gt6_pfmt_spu(
     fmt_slice = buf[p_fmt : min(len(buf), p_fmt + max(512, qcnt))]
     b = "".join(f"{x:08b}" for x in fmt_slice)
 
-    cache = np.arange(2048, dtype=np.int32)
+    if bw == 11:
+        cache_size = 2048
+        bank_size = 512
+        bank_bits = 2
+        flag_off = 12
+        cont_dst_a, cont_dst_b = 11, 21
+    else:
+        cache_size = 1024
+        bank_size = 256
+        bank_bits = 3
+        flag_off = 13
+        cont_dst_a, cont_dst_b = 12, 22
+
+    cache = np.arange(cache_size, dtype=np.int32)
     p = 52
+    if b[p : p + 10] not in ("0110001010", "0110011100"):
+        nxt_a = b.find("0110001010", 40)
+        nxt_b = b.find("0110011100", 40)
+        cands = [x for x in (nxt_a, nxt_b) if x >= 0]
+        if cands:
+            p = min(cands)
     t_cur = 0
     cur_bank = 0
     out_tris: list[np.ndarray] = []
@@ -238,13 +364,13 @@ def decode_gt6_pfmt_spu(
             break
         if op != "0110001010":
             break
-        if p + 13 > len(b):
+        if p + flag_off + 1 > len(b):
             break
-        bank = int(b[p + 10 : p + 12], 2)
-        if b[p + 12] == "0":
+        bank = int(b[p + 10 : p + 10 + bank_bits], 2) & 3
+        if b[p + flag_off] == "0":
             if p + 25 > len(b):
                 break
-            nseg = int(b[p + 12 : p + 25], 2)
+            nseg = int(b[p + flag_off : p + 25], 2)
             q0 = p + 25
             segs: list[tuple[int, int]] = []
             ok = True
@@ -272,8 +398,8 @@ def decode_gt6_pfmt_spu(
                 end_t = min(nt_all, t_cur + ntri)
                 out_tris.append(cache[tris_all[t_cur:end_t]])
                 t_cur = end_t
-            dst = bank * 512
-            bank_end = dst + 512
+            dst = bank * bank_size
+            bank_end = dst + bank_size
             for s_idx, cnt in segs:
                 take = min(cnt, bank_end - dst, max(0, nv - s_idx))
                 if take > 0:
@@ -290,10 +416,10 @@ def decode_gt6_pfmt_spu(
             nxt = min(cands)
             ln = nxt - p
             n_extra = (ln - 30) // 26
-            dst_off = int(b[p + 11 : p + 21], 2)
-            # dst_off is relative to the 1024-slot half-cache (banks 0..1 or 2..3).
-            dst = (cur_bank & 2) * 512 + dst_off
-            bank_end = (cur_bank + 1) * 512
+            dst_off = int(b[p + cont_dst_a : p + cont_dst_b], 2)
+            # dst_off is relative to the half-cache (banks 0..1 or 2..3).
+            dst = (cur_bank & 2) * bank_size + dst_off
+            bank_end = (cur_bank + 1) * bank_size
             q0 = nxt - 1 - n_extra * 26
             for _ in range(n_extra):
                 s_idx = int(b[q0 : q0 + 16], 2)
@@ -453,6 +579,63 @@ def extract_gt6_textures(body_bytes: bytes, body_s_dec: bytes, tex_dir: Path) ->
     return out
 
 
+def _decode_pmsh_sub_list(
+    buf: bytes,
+    p_spu: int,
+    n_sub: int,
+    qinfo: dict[str, Any] | None,
+    pfvf: dict[str, Any] | None,
+    stats: dict[str, Any],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Decode ``n_sub`` 48-byte ``PMSH`` SPU sub-chunk records from ``buf``."""
+    all_pos: list[np.ndarray] = []
+    all_uvs: list[np.ndarray] = []
+    all_idx: list[np.ndarray] = []
+    v_base = 0
+    for si in range(n_sub):
+        sub_off = p_spu + si * 0x30
+        if sub_off + 0x30 > len(buf):
+            break
+        s0, _, _, s1, s2, p_idx, p_fmt, _, nv_raw, _nv2, qcnt, flags = struct.unpack_from(">12I", buf, sub_off)
+        nv = nv_raw & 0xFFFF
+        if nv <= 0 or s0 <= 0 or qinfo is None:
+            continue
+        # Determine strided (bw=32, +4B/vert) vs packed directly from stream-0 byte
+        # span when stream-1 or stream-2 follows stream-0, falling back to qinfo["bw"].
+        has_extra = qinfo["bw"] == 32
+        s0_end = s1 if s1 > s0 else (s2 if s2 > s0 else 0)
+        if s0_end > s0:
+            base_b = 6 if (qinfo["bx"], qinfo["by"], qinfo["bz"]) == (16, 16, 16) else 5
+            s0_bytes = s0_end - s0
+            pad_lim = 256 if s1 == 0 else 64
+            if nv * (base_b + 4) <= s0_bytes < nv * (base_b + 4) + pad_lim:
+                has_extra = True
+            elif nv * base_b <= s0_bytes < nv * base_b + pad_lim:
+                has_extra = False
+        pos = unpack_pmsh_positions(buf, s0, nv, qinfo, has_extra_u32=has_extra)
+        if pos is None:
+            continue
+        s1_end = s2 if s2 > s1 else p_idx
+        uvs = unpack_pmsh_uvs(buf, s1, s1_end, nv, pfvf)
+        tris = decode_gt6_pfmt_spu(buf, p_idx, p_fmt, nv, qcnt, flags=flags)
+        if len(tris) < 3:
+            tris = decode_gt6_compressed_indices(buf, p_idx, nv, p_end=p_fmt if p_fmt > p_idx else None)
+        if len(tris) < 3 or not np.isfinite(pos).all():
+            continue
+        all_pos.append(pos)
+        all_uvs.append(uvs)
+        all_idx.append(tris + v_base)
+        v_base += nv
+        stats["decoded_sub_chunks"] += 1
+        if has_extra:
+            stats["pmsh_strided_sub_chunks"] += 1
+        else:
+            stats["pmsh_packed_sub_chunks"] += 1
+    if not all_pos:
+        return None
+    return np.vstack(all_pos), np.vstack(all_uvs), np.concatenate(all_idx)
+
+
 def decode_body_s_meshes(
     body_bytes: bytes,
     body_s_dec: bytes,
@@ -460,11 +643,18 @@ def decode_body_s_meshes(
     exclude_proxies: bool = True,
 ) -> tuple[Mdl3ModelSet, list[DecodedMesh], dict[str, Any]]:
     """Decode all meshes in a GT6 ``body`` + decompressed ``body_s`` pair."""
-    m = Mdl3ModelSet(body_bytes)
+    m = Mdl3ModelSet(body_bytes, textured=True)
+    all_mats = m._parse_materials_summary(all_shapes=True)
+    if all_mats:
+        m.materials = all_mats
     sec1_end, _total_sz, tex_sz = struct.unpack_from(">3I", body_s_dec, 4)
     n_entries, n_unk = struct.unpack_from(">HH", body_s_dec, 0x14)
     p_entries = struct.unpack_from(">I", body_s_dec, 0x18)[0]
-    pmsh_q = parse_pmsh_global_quant(body_bytes)
+    pmsh = parse_pmsh_tables(body_bytes)
+    pmsh_q = pmsh["q_list"][0] if (pmsh and pmsh["q_list"]) else None
+    pmsh_entries = pmsh["entries"] if pmsh else []
+    pmsh_fvfs = pmsh["fvf_list"] if pmsh else []
+    pmsh_qs = pmsh["q_list"] if pmsh else []
 
     decoded: list[DecodedMesh] = []
     stats: dict[str, Any] = {
@@ -508,64 +698,20 @@ def decode_body_s_meshes(
             mat_idx = (mv[1] >> 16) & 0xFFFF
         name = m.mesh_names.get(mesh_idx, f"mesh_{mesh_idx}")
 
-        all_pos: list[np.ndarray] = []
-        all_uvs: list[np.ndarray] = []
-        all_idx: list[np.ndarray] = []
-        v_base = 0
-        for si in range(n_sub):
-            sub_off = p_spu + si * 0x30
-            if sub_off + 0x30 > len(body_s_dec):
-                break
-            s0, _, _, s1, _, p_idx, _p_fmt, _, nv_raw, _nv2, _ntri, _flags = struct.unpack_from(
-                ">12I", body_s_dec, sub_off
-            )
-            nv = nv_raw & 0xFFFF
-            nv_hi = (nv_raw >> 16) & 0xFFFF
-            has_extra = bool(nv_hi & 0x0040)
-            if nv <= 0 or s0 <= 0 or pmsh_q is None:
-                continue
+        qinfo = pmsh_q
+        pfvf = None
+        if ei < len(pmsh_entries):
+            pent = pmsh_entries[ei]
+            if 0 <= pent["q_idx"] < len(pmsh_qs):
+                qinfo = pmsh_qs[pent["q_idx"]]
+            if 0 <= pent["pfvf_idx"] < len(pmsh_fvfs):
+                pfvf = pmsh_fvfs[pent["pfvf_idx"]]
 
-            pos = unpack_pmsh_positions(body_s_dec, s0, nv, pmsh_q, has_extra_u32=has_extra)
-            if pos is None:
-                continue
-
-            uvs = np.zeros((nv, 2), dtype=np.float32)
-            if s1 > 0 and p_idx > s1:
-                s1_bytes = p_idx - s1
-                stride = s1_bytes // nv
-                if stride * nv == s1_bytes and stride >= 12:
-                    s1_arr = np.frombuffer(body_s_dec[s1 : s1 + s1_bytes], dtype=np.uint8).reshape(nv, stride)
-                    cand = None
-                    if stride >= 24:
-                        cand = np.ascontiguousarray(s1_arr[:, 16:24]).view(">f4").astype(np.float32)
-                    elif stride >= 16:
-                        cand = np.ascontiguousarray(s1_arr[:, stride - 4 : stride]).view(">i2").astype(np.float32) / 32768.0
-                    if cand is not None and np.isfinite(cand).all():
-                        uvs = cand
-
-            tris = decode_gt6_pfmt_spu(body_s_dec, p_idx, _p_fmt, nv, _ntri, flags=_flags)
-            if len(tris) < 3:
-                tris = decode_gt6_compressed_indices(body_s_dec, p_idx, nv, p_end=_p_fmt if _p_fmt > p_idx else None)
-            if len(tris) < 3 or not np.isfinite(pos).all():
-                continue
-
-            all_pos.append(pos)
-            all_uvs.append(uvs)
-            all_idx.append(tris + v_base)
-            v_base += nv
-            stats["decoded_sub_chunks"] += 1
-            if has_extra:
-                stats["pmsh_strided_sub_chunks"] += 1
-            else:
-                stats["pmsh_packed_sub_chunks"] += 1
-
-        if not all_pos:
+        res = _decode_pmsh_sub_list(body_s_dec, p_spu, n_sub, qinfo, pfvf, stats)
+        if res is None:
             stats["failed_entries"] += 1
             continue
-
-        positions = np.vstack(all_pos)
-        uvs_all = np.vstack(all_uvs)
-        indices = np.concatenate(all_idx)
+        positions, uvs_all, indices = res
         normals = _compute_smooth_normals(positions, indices)
         decoded.append(
             DecodedMesh(
@@ -582,6 +728,82 @@ def decode_body_s_meshes(
             )
         )
         stats["decoded_entries"] += 1
+
+    return m, decoded, stats
+
+
+def decode_inline_pmsh_mdl3(
+    mdl_bytes: bytes,
+    *,
+    exclude_proxies: bool = False,
+) -> tuple[Mdl3ModelSet, list[DecodedMesh], dict[str, Any]]:
+    """Decode a standalone GT6 ``MDL3`` with inline ``PMSH`` data (wheels, interior)."""
+    m = Mdl3ModelSet(mdl_bytes, textured=True)
+    all_mats = m._parse_materials_summary(all_shapes=True)
+    if all_mats:
+        m.materials = all_mats
+    pmsh = parse_pmsh_tables(mdl_bytes)
+    stats: dict[str, Any] = {
+        "decoded_entries": 0,
+        "decoded_sub_chunks": 0,
+        "pmsh_packed_sub_chunks": 0,
+        "pmsh_strided_sub_chunks": 0,
+        "explicit_entries": 0,
+        "failed_entries": 0,
+    }
+    decoded: list[DecodedMesh] = []
+    non_explicit = [
+        i for i in range(m.mesh_cnt)
+        if struct.unpack_from(">12I", mdl_bytes, m.p_meshes + i * 0x30)[2] == 0
+    ]
+    if pmsh is not None:
+        p_entries = pmsh["entries"]
+        p_qs = pmsh["q_list"]
+        p_fvfs = pmsh["fvf_list"]
+        for ei, mesh_idx in enumerate(non_explicit):
+            if exclude_proxies and not m.is_primary_mesh(mesh_idx):
+                continue
+            if ei >= len(p_entries):
+                stats["failed_entries"] += 1
+                continue
+            pent = p_entries[ei]
+            if not pent["p_spu"] or not pent["n_sub"]:
+                continue
+            qinfo = p_qs[pent["q_idx"]] if 0 <= pent["q_idx"] < len(p_qs) else (p_qs[0] if p_qs else None)
+            pfvf = p_fvfs[pent["pfvf_idx"]] if 0 <= pent["pfvf_idx"] < len(p_fvfs) else None
+            res = _decode_pmsh_sub_list(mdl_bytes, pent["p_spu"], pent["n_sub"], qinfo, pfvf, stats)
+            if res is None:
+                stats["failed_entries"] += 1
+                continue
+            positions, uvs_all, indices = res
+            mv = struct.unpack_from(">12I", mdl_bytes, m.p_meshes + mesh_idx * 0x30)
+            normals = _compute_smooth_normals(positions, indices)
+            decoded.append(
+                DecodedMesh(
+                    mesh_idx=mesh_idx,
+                    name=m.mesh_names.get(mesh_idx, f"mesh_{mesh_idx}"),
+                    mat_idx=(mv[1] >> 16) & 0xFFFF,
+                    fvf_idx=mv[0] & 0xFFFF,
+                    positions=positions,
+                    normals=normals,
+                    uvs=uvs_all,
+                    indices=indices,
+                    bbox_min=tuple(float(x) for x in positions.min(axis=0)),
+                    bbox_max=tuple(float(x) for x in positions.max(axis=0)),
+                )
+            )
+            stats["decoded_entries"] += 1
+
+    # Include explicit vertex/index meshes (wheel shadow proxies, interior mirrors, etc.).
+    for mesh_idx in range(m.mesh_cnt):
+        if mesh_idx in non_explicit:
+            continue
+        if exclude_proxies and not m.is_primary_mesh(mesh_idx):
+            continue
+        dm = m.decode_mesh(mesh_idx)
+        if dm is not None:
+            decoded.append(dm)
+            stats["explicit_entries"] += 1
 
     return m, decoded, stats
 
@@ -614,21 +836,22 @@ def write_glb(meshes: list[DecodedMesh], materials: list[dict[str, Any]], glb_pa
             mname = f"mat_{dm.mat_idx}"
             if 0 <= dm.mat_idx < len(materials):
                 base_color = materials[dm.mat_idx].get("base_color", base_color)
-                sr = materials[dm.mat_idx].get("shader_ref")
-                if sr and sr.get("name"):
-                    mname = sr["name"]
+            # Keep GT5-compatible mat_<idx> naming and extras.gt5_diffuse so mdl4_compiler resolves textures directly.
             mat_map[dm.mat_idx] = len(gltf_mats)
-            gltf_mats.append(
-                {
-                    "name": mname,
-                    "pbrMetallicRoughness": {
-                        "baseColorFactor": base_color,
-                        "metallicFactor": 0.2,
-                        "roughnessFactor": 0.4,
-                    },
-                    "doubleSided": True,
-                }
-            )
+            mat_entry: dict[str, Any] = {
+                "name": mname,
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": base_color,
+                    "metallicFactor": 0.2,
+                    "roughnessFactor": 0.4,
+                },
+                "doubleSided": True,
+            }
+            if 0 <= dm.mat_idx < len(materials):
+                diff_id = (materials[dm.mat_idx].get("shader_ref") or {}).get("diffuse_texture")
+                if diff_id is not None:
+                    mat_entry["extras"] = {"gt5_diffuse": int(diff_id)}
+            gltf_mats.append(mat_entry)
 
     all_mins: list[list[float]] = []
     all_maxs: list[list[float]] = []
@@ -674,7 +897,13 @@ def write_glb(meshes: list[DecodedMesh], materials: list[dict[str, Any]], glb_pa
                 ],
             }
         )
-        nodes.append({"name": dm.name, "mesh": m_idx})
+        nodes.append(
+            {
+                "name": dm.name,
+                "mesh": m_idx,
+                "extras": {"gt5_mesh": dm.mesh_idx, "gt5_material": dm.mat_idx, "switches": {}},
+            }
+        )
         v_total += len(pos)
         t_total += len(idx) // 3
 

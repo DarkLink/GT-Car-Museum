@@ -213,6 +213,8 @@ def build_normalized_physics(rec: dict[str, Any]) -> dict[str, Any]:
             "redline_rpm": int(en.get("RedLine") or 0) * 100,
             "limiter_rpm": int(en.get("revlimit") or 0),
             "shift_rpm": int(en.get("shiftlimit") or 0),
+            "idle_rpm": int(en.get("idlerpm") or 0),
+            "clutch_meet_rpm": int(en.get("clutchmeetrpm") or 0),
             "torque_curve": curve,
         },
         "chassis": {
@@ -257,6 +259,12 @@ def build_normalized_physics(rec: dict[str, Any]) -> dict[str, Any]:
             "final_drive_min": round(final_min, 4),
             "final_drive_max": round(final_max, 4),
             "final_drive": round(final_df, 4),
+            "gear_type": int(ge.get("geartype") or 0),
+            "shift_pattern": [
+                int(ge.get("LowGearPos") or 0),
+                int(ge.get("ReverseGearPos") or 0),
+                int(ge.get("GearPattern") or 0),
+            ],
             "auto_set": False,
         },
         "lsd": {
