@@ -145,10 +145,192 @@ def unpack_pmsh_positions(
     return pts
 
 
-def decode_gt6_compressed_indices(buf: bytes, p_idx: int, nv: int) -> np.ndarray:
-    """Decode GT6 self-terminating 2-bit-edge + N-bit-index triangle stream."""
+def decode_gt6_pfmt_spu(
+    buf: bytes,
+    p_idx: int,
+    p_fmt: int,
+    nv: int,
+    qcnt: int,
+) -> np.ndarray:
+    """Decode GT6 ``p_idx`` + ``p_fmt`` Cell SPU 2,048-slot ring-cache triangle stream.
+
+    ``p_fmt`` starts with header ``28 00 08 00`` (2,048-slot cache = 4 banks x 512)
+    followed by a 20-bit initial DMA load and a bitstream of:
+      - ``0110001010`` + ``bank(2)`` + ``0`` + ``nseg(12)`` + ``nseg`` DMA segments
+        (first segment: 20b ``src``, 10b ``cnt-1``; remaining: 16b ``src``, 10b ``cnt-1``)
+        + 47-bit tail whose bits ``[35:46] * 4`` give the triangle batch count to draw
+        before loading ``bank``.
+      - ``0110001010`` + ``bk_hi(1)`` + ``dst_off(10)`` + continuation segments
+        (ending at the next ``0110001010`` or ``0110011100`` opcode).
+      - ``0110011100`` draw-only final batch (consumes remaining triangles).
+    """
+    if p_idx <= 0 or p_fmt <= 0 or nv <= 0 or qcnt <= 0:
+        return np.empty(0, dtype=np.uint32)
+    idx_bytes = qcnt * 16
+    if p_idx + idx_bytes > len(buf) or p_fmt + 8 > len(buf):
+        return np.empty(0, dtype=np.uint32)
+    if buf[p_fmt : p_fmt + 4] != b"\x28\x00\x08\x00":
+        return np.empty(0, dtype=np.uint32)
+
+    raw_idx = buf[p_idx : p_idx + idx_bytes]
+    val_i = int.from_bytes(raw_idx, "big")
+    tb_i = len(raw_idx) * 8
+    nw = tb_i // 11
+    nt_all = nw // 3
+    if nt_all <= 0:
+        return np.empty(0, dtype=np.uint32)
+    idxs = np.array([(val_i >> (tb_i - (k + 1) * 11)) & 0x7FF for k in range(nt_all * 3)], dtype=np.int32)
+    tris_all = idxs.reshape(nt_all, 3)
+
+    # Read generous slice of p_fmt (enough for even the largest 30k-vertex mesh).
+    fmt_slice = buf[p_fmt : min(len(buf), p_fmt + max(512, qcnt))]
+    b = "".join(f"{x:08b}" for x in fmt_slice)
+
+    cache = np.arange(2048, dtype=np.int32)
+    p = 52
+    t_cur = 0
+    cur_bank = 0
+    out_tris: list[np.ndarray] = []
+
+    while p + 10 <= len(b) and t_cur < nt_all:
+        op = b[p : p + 10]
+        if op == "0110011100":
+            # Draw-only final batch (also used for entire small meshes).
+            sl = tris_all[t_cur:nt_all]
+            out_tris.append(cache[sl])
+            t_cur = nt_all
+            break
+        if op != "0110001010":
+            break
+        if p + 13 > len(b):
+            break
+        bank = int(b[p + 10 : p + 12], 2)
+        if b[p + 12] == "0":
+            if p + 25 > len(b):
+                break
+            nseg = int(b[p + 12 : p + 25], 2)
+            q0 = p + 25
+            segs: list[tuple[int, int]] = []
+            ok = True
+            for si in range(nseg):
+                if si == 0:
+                    if q0 + 30 > len(b):
+                        ok = False
+                        break
+                    s_idx = int(b[q0 : q0 + 20], 2)
+                    c_m1 = int(b[q0 + 20 : q0 + 30], 2)
+                    q0 += 30
+                else:
+                    if q0 + 26 > len(b):
+                        ok = False
+                        break
+                    s_idx = int(b[q0 : q0 + 16], 2)
+                    c_m1 = int(b[q0 + 16 : q0 + 26], 2)
+                    q0 += 26
+                segs.append((s_idx, c_m1 + 1))
+            if not ok or q0 + 47 > len(b):
+                break
+            tail = b[q0 : q0 + 47]
+            ntri = int(tail[35:46], 2) * 4
+            if ntri > 0:
+                end_t = min(nt_all, t_cur + ntri)
+                out_tris.append(cache[tris_all[t_cur:end_t]])
+                t_cur = end_t
+            dst = bank * 512
+            bank_end = dst + 512
+            for s_idx, cnt in segs:
+                take = min(cnt, bank_end - dst, max(0, nv - s_idx))
+                if take > 0:
+                    cache[dst : dst + take] = np.arange(s_idx, s_idx + take, dtype=np.int32)
+                    dst += take
+            cur_bank = bank
+            p = q0 + 47
+        else:
+            nxt_a = b.find("0110001010", p + 30)
+            nxt_b = b.find("0110011100", p + 30)
+            cands = [x for x in (nxt_a, nxt_b) if x >= 0]
+            if not cands:
+                break
+            nxt = min(cands)
+            ln = nxt - p
+            n_extra = (ln - 30) // 26
+            dst_off = int(b[p + 11 : p + 21], 2)
+            # dst_off is relative to the 1024-slot half-cache (banks 0..1 or 2..3).
+            dst = (cur_bank & 2) * 512 + dst_off
+            bank_end = (cur_bank + 1) * 512
+            q0 = nxt - 1 - n_extra * 26
+            for _ in range(n_extra):
+                s_idx = int(b[q0 : q0 + 16], 2)
+                c_m1 = int(b[q0 + 16 : q0 + 26], 2)
+                q0 += 26
+                take = min(c_m1 + 1, bank_end - dst, max(0, nv - s_idx))
+                if take > 0:
+                    cache[dst : dst + take] = np.arange(s_idx, s_idx + take, dtype=np.int32)
+                    dst += take
+            p = nxt
+
+    if not out_tris:
+        return np.empty(0, dtype=np.uint32)
+    tris = np.vstack(out_tris)
+    valid = (
+        (tris[:, 0] < nv)
+        & (tris[:, 1] < nv)
+        & (tris[:, 2] < nv)
+        & (tris[:, 0] != tris[:, 1])
+        & (tris[:, 1] != tris[:, 2])
+        & (tris[:, 2] != tris[:, 0])
+    )
+    return tris[valid].astype(np.uint32, copy=False).ravel()
+
+
+def decode_gt6_compressed_indices(buf: bytes, p_idx: int, nv: int, *, p_end: int | None = None) -> np.ndarray:
+    """Decode GT6 ``0x00000401``-prefixed 11-bit ``(op2, val9)`` triangle stream.
+
+    Each 11-bit word encodes ``v = ((w & 0x1FF) << 2) | (w >> 9)``.
+    Falls back to the legacy 2-bit-edge + N-bit-index decoder when the
+    ``0x00000401`` marker is absent.
+    """
     if p_idx <= 0 or p_idx + 8 > len(buf) or nv <= 0:
         return np.empty(0, dtype=np.uint32)
+    end = p_end if (p_end is not None and p_end > p_idx) else len(buf)
+    if buf[p_idx : p_idx + 4] == b"\x00\x00\x04\x01" and end - p_idx >= 12:
+        w1 = struct.unpack_from(">I", buf, p_idx + 4)[0]
+        raw = buf[p_idx + 4 : end]
+        # Build MSB-first bitstream from raw[p_idx+4:end].
+        # When w1 == 0x400 the stream begins immediately after w1 (bit 32);
+        # otherwise it begins at the first 0b11 marker inside raw.
+        bit_off = 32 if w1 == 0x400 else -1
+        if bit_off < 0:
+            val_all = int.from_bytes(raw[: min(64, len(raw))], "big")
+            tb_all = min(64, len(raw)) * 8
+            for bpos in range(0, tb_all - 1):
+                if ((val_all >> (tb_all - bpos - 2)) & 3) == 3:
+                    bit_off = bpos
+                    break
+        if bit_off < 0:
+            return np.empty(0, dtype=np.uint32)
+        val_b = int.from_bytes(raw, "big")
+        tb_b = len(raw) * 8
+        n_words = (tb_b - bit_off) // 11
+        vals: list[int] = []
+        for i in range(n_words):
+            shift = tb_b - bit_off - (i + 1) * 11
+            if shift < 0:
+                break
+            w = (val_b >> shift) & 0x7FF
+            v = ((w & 0x1FF) << 2) | (w >> 9)
+            if v >= nv:
+                break
+            if v == 0 and len(vals) >= 3 and vals[-1] == 0 and vals[-2] == 0:
+                break
+            vals.append(v)
+        tris: list[int] = []
+        for t in range(len(vals) // 3):
+            a, b_i, c_i = vals[t * 3], vals[t * 3 + 1], vals[t * 3 + 2]
+            if a != b_i and b_i != c_i and c_i != a:
+                tris.extend((a, b_i, c_i))
+        return np.array(tris, dtype=np.uint32)
+
     n1, _n2 = struct.unpack_from(">II", buf, p_idx)
     if n1 == 0 or n1 > 200000:
         return np.empty(0, dtype=np.uint32)
@@ -325,7 +507,9 @@ def decode_body_s_meshes(
                     if cand is not None and np.isfinite(cand).all():
                         uvs = cand
 
-            tris = decode_gt6_compressed_indices(body_s_dec, p_idx, nv)
+            tris = decode_gt6_pfmt_spu(body_s_dec, p_idx, _p_fmt, nv, _ntri)
+            if len(tris) < 3:
+                tris = decode_gt6_compressed_indices(body_s_dec, p_idx, nv, p_end=_p_fmt if _p_fmt > p_idx else None)
             if len(tris) < 3 or not np.isfinite(pos).all():
                 continue
 
