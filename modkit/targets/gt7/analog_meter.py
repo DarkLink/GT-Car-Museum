@@ -151,7 +151,13 @@ def synthesize(root, inv):
                 and mesh.positions.shape == face.positions.shape
                 and np.allclose(mesh.positions[:,:2],points,atol=.001)):
             masks.append(i)
-    texture = image(face).convert('RGB').transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+    base_img = image(face).convert('RGBA')
+    for mask_idx in masks:
+        mask_img = image(model.decode_mesh(mask_idx)).convert('RGBA')
+        if mask_img.size != base_img.size:
+            mask_img = mask_img.resize(base_img.size, Image.Resampling.BILINEAR)
+        base_img = Image.alpha_composite(base_img, mask_img)
+    texture = base_img.convert('RGB').transpose(Image.Transpose.FLIP_TOP_BOTTOM)
     h = texture.height
     w = round(h * fit[1,1]/fit[0,0])
     if not 0 < h <= w <= 2048:

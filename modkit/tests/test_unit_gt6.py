@@ -490,5 +490,147 @@ class TestGt6V11Regressions(unittest.TestCase):
             self.assertEqual(q1_out - q0_out, 136)
 
 
+class TestGt6V12Fixes(unittest.TestCase):
+    def test_surface_routes_cabin_surface_recognizes_gt6_tokens(self) -> None:
+        from modkit.targets.gt7 import surface_routes
+
+        self.assertTrue(surface_routes.cabin_surface("|GTBE_BODY|FIX|inte_h|seat|"))
+        self.assertTrue(surface_routes.cabin_surface("|GTBE_BODY|FIX|inte1|dash|"))
+        self.assertTrue(surface_routes.cabin_surface("|GTBE_BODY|FIX|interior_l|console|"))
+        self.assertTrue(surface_routes.cabin_surface("|GTBE_BODY|FIX|GT_INTERIOR|LOW|x|"))
+        # Exterior bodywork under SHARE_GROUP remains excluded.
+        self.assertFalse(surface_routes.cabin_surface("|GTBE_BODY|SHARE_GROUP|GTBE_INTERIOR_SHARE|fender|"))
+
+    def test_parse_gt6_body_vm_roles_lod_interior_and_calipers(self) -> None:
+        from modkit.frontends.gt6.mdl3_gt6 import parse_gt6_body_vm_roles
+
+        # Construct synthetic GTBE_BODY VM:
+        #   - preceding interior draw 20 (slot 0)
+        #   - switch 02 00 04 <len=7> 09 08 3b 01 00 09 03 3b 02 00  (m=1 -> interior_l, m=2 -> lower_lod)
+        #   - empty-b0 switch 02 00 04 <len=4> 09 05 09 03 3b 03 00  (m=3 MUST NOT be dropped)
+        #   - caliper slot=3 group: 3b 04 03 (unnamed), 3b 15 03 (named FL/FR caliper)
+        #   - matrix skip 0e 11 + 64 bytes containing fake 3b 09 03
+        vm = bytearray()
+        vm += bytes([0x3B, 20, 0x00])
+        vm += bytes([0x02, 0x00, 0x04, 0x00, 0x07, 0x09, 0x08, 0x3B, 1, 0x00, 0x09, 0x03, 0x3B, 2, 0x00])
+        vm += bytes([0x02, 0x00, 0x04, 0x00, 0x04, 0x09, 0x05, 0x09, 0x03, 0x3B, 3, 0x00])
+        vm += bytes([0x3B, 4, 0x03, 0x3B, 21, 0x03])
+        vm += bytes([0x0E, 0x11]) + b"\x3B\x09\x03" + b"\x00" * 61
+        vm += b"\x00"
+
+        body = bytearray(0x200)
+        name_off = 0x100
+        body[name_off : name_off + 10] = b"GTBE_BODY\x00"
+        mnames_off = 0x80
+        struct.pack_into(">II", body, mnames_off, name_off, 0)
+        models_off = 0x90
+        vm_off = 0x120
+        struct.pack_into(">4I", body, models_off + 16, 0, 0, vm_off, len(vm))
+        body[vm_off : vm_off + len(vm)] = vm
+
+        class _FakeMdl:
+            model_cnt = 1
+            p_mnames = mnames_off
+            p_models = models_off
+            mesh_names = {
+                20: "|GTBE_BODY|FIX|GT_INTERIOR|LOW|interior_l|steer|sShape",
+                21: "|GTBE_BODY|FIX|GTM_SUSPENSION_FR|GT_CUSTOM_CALIPER_FR|cShape",
+            }
+
+        roles = parse_gt6_body_vm_roles(bytes(body), _FakeMdl())  # type: ignore[arg-type]
+        self.assertEqual(roles["lower_lod_meshes"], {2})
+        self.assertIn(1, roles["synthetic_names"])
+        self.assertIn("|GT_INTERIOR|LOW|interior_l|", roles["synthetic_names"][1])
+        self.assertIn(4, roles["synthetic_names"])
+        self.assertIn("|GTM_SUSPENSION_FR|GT_CUSTOM_CALIPER_FR|", roles["synthetic_names"][4])
+        self.assertNotIn(3, roles["lower_lod_meshes"])
+        self.assertNotIn(9, roles["synthetic_names"])
+        self.assertEqual(roles["caliper_slots"], {3: "FR"})
+
+    def test_analog_meter_composites_mask_layers(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from PIL import Image
+        import hashlib
+        from modkit.targets.gt7 import analog_meter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p = root / "source/car/interior/00010001"
+            p.parent.mkdir(parents=True)
+            pts = np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], dtype=np.float32)
+            uvs = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float32)
+            idx = np.array([0, 1, 2, 0, 2, 3], dtype=np.uint32)
+            npts = np.array([[0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.2, 0.0]], dtype=np.float32)
+            nidx = np.array([0, 1, 2], dtype=np.uint32)
+            face_mesh = SimpleNamespace(mat_idx=0, positions=pts, uvs=uvs, indices=idx)
+            mask_mesh = SimpleNamespace(mat_idx=1, positions=pts, uvs=uvs, indices=idx)
+            needle_mesh = SimpleNamespace(mat_idx=0, positions=npts, uvs=uvs[:3], indices=nidx)
+
+            # Build VM stream containing two 0x0e 0x11 identity transforms with tags for outputs 1 and 2.
+            ident = np.eye(4, dtype=">f4").tobytes()
+            vm = (
+                b"\x0e\x11" + ident + b"\x2c\x0e\x33\x00\x01\x3e\xff\xff\x3b\x02\x00\x3b\x02"
+                + b"\x0e\x11" + ident + b"\x2c\x0e\x33\x00\x02\x3e\xff\xff\x3b\x03\x00\x3b\x03"
+            )
+            fake_raw = bytearray(0x200)
+            struct.pack_into(">I", fake_raw, 0x30, 0x40)
+            struct.pack_into(">II", fake_raw, 0x58, 0x80, len(vm))
+            fake_raw[0x80 : 0x80 + len(vm)] = vm
+            p.write_bytes(fake_raw)
+            inv = {
+                "model_code": "00010001",
+                "files": {"car/interior/00010001": {"sha256": hashlib.sha256(bytes(fake_raw)).hexdigest()}},
+            }
+
+            class _FakeModel:
+                p_txs3 = 0
+                p_mats_hdr = 0
+                mesh_names = {
+                    0: "|METER|face",
+                    1: "|METER|mask",
+                    2: "|METER|GTAOROTATE_rpm",
+                    3: "|METER|GTAOROTATE_spd",
+                }
+
+                def __init__(self, *_a, **_kw) -> None:
+                    pass
+
+                def _parse_materials_summary(self, all_shapes=True):
+                    return [
+                        {"shader_ref": {"diffuse_texture": 0, "samplers": {"emissionMapSampler": 0}}},
+                        {"shader_ref": {"diffuse_texture": 1, "samplers": {"alphaMapSampler": 0}}},
+                    ]
+
+                def decode_mesh(self, i):
+                    return {0: face_mesh, 1: mask_mesh, 2: needle_mesh, 3: needle_mesh}[i]
+
+            captured = {}
+
+            def _fake_decode(_raw, tid):
+                if tid == 0:
+                    return Image.new("RGBA", (8, 8), (200, 200, 200, 128))
+                return Image.new("RGBA", (4, 4), (20, 30, 40, 200))
+
+            def _fake_timeline(_size, images, _tracks):
+                captured["base_mean"] = float(np.asarray(images[0])[..., :3].mean())
+                return b"STRB", {}
+
+            motions = {1: (b"engineRPM", -0.5, 360.0), 2: (b"speed", -0.5, 360.0)}
+            with (
+                patch.object(analog_meter, "Mdl3ModelSet", _FakeModel),
+                patch.object(analog_meter, "parse_txs3_entries", return_value=[0, 1]),
+                patch.object(analog_meter, "decode_txs3_entry", side_effect=_fake_decode),
+                patch.object(analog_meter, "_motions", return_value=motions),
+                patch.object(analog_meter, "_timeline", side_effect=_fake_timeline),
+            ):
+                data, stats = analog_meter.synthesize(root, inv)
+            self.assertEqual(data, b"STRB")
+            self.assertEqual(stats["mask_meshes"], [1])
+            self.assertLess(captured["base_mean"], 100.0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -471,7 +471,7 @@ def _cpu_buffers(mdl, slot):
     return vb, ib, vs, size
 
 
-def build(root, template, *, display=None):
+def build(root, template, *, display=None, window_panes=None):
     screens = {}
     auxiliary = {}
     passes = {21: ('CAR_WINDOW_STENCILS', -1), 96: ('CAR_WINDOW_STENCILS', -1),
@@ -609,6 +609,8 @@ def build(root, template, *, display=None):
             group[i] = layout.map(keys[i],geometry)
             bindings[i].update(rect=layout.rects[keys[i]], periods=layout.periods.get(keys[i]))
     windows = [g for index in (21,96) for g in auxiliary.get(index,{}).values()]
+    if not windows and window_panes:
+        windows = list(window_panes)
     panes = cabin_light.apertures(windows) if windows else []
 
     mdl = compiler.gt7_mdl4.parse_mdl4(template)

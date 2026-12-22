@@ -721,6 +721,181 @@ def _decode_pmsh_sub_list(
     return np.vstack(all_pos), np.vstack(all_uvs), np.concatenate(all_idx)
 
 
+def _scan_gt6_vm_draws(code: bytes) -> list[tuple[int, int]]:
+    """Extract ``(mesh_idx, slot)`` pairs from 3-byte ``0x3B`` draw ops in a GT6 VM slice."""
+    draws: list[tuple[int, int]] = []
+    i = 0
+    n = len(code)
+    while i < n:
+        op = code[i]
+        if op == 0x3B and i + 2 < n:
+            draws.append((code[i + 1], code[i + 2]))
+            i += 3
+        elif op == 0x0E and i + 1 < n:
+            sub = code[i + 1]
+            if sub == 0x11:
+                i += 66
+            elif sub == 0x12:
+                i += 14
+            elif sub == 0x06:
+                i += 3
+            else:
+                i += 2
+        elif op == 0x02 and i + 4 < n and code[i + 1] == 0x00 and code[i + 2] in (0x04, 0x05):
+            i += 5
+        elif op == 0x0A and i + 2 < n:
+            i += 3
+        elif op == 0x09 and i + 1 < n:
+            i += 2
+        elif op in (0x71, 0x72) and i + 4 < n:
+            i += 5
+        else:
+            i += 1
+    return draws
+
+
+def parse_gt6_body_vm_roles(
+    body_bytes: bytes,
+    m: Mdl3ModelSet | None = None,
+) -> dict[str, Any]:
+    """Recover LOD level and semantic group roles for unnamed meshes in GT6 ``GTBE_BODY`` VM.
+
+    Parses two exact GT6 VM structures:
+      1. ``02 00 04 <u16_len> 09 <u8_skip0> <branch0> 09 <u8_skip1> <branch1>``
+         LOD switches: when both branches contain draws, unnamed meshes in
+         ``branch1`` are classified as lower LODs (never dropping ``branch1``
+         when ``branch0`` is empty). When ``branch0`` shares a switch with—or
+         immediately follows—a named ``|GT_INTERIOR|`` draw, unnamed meshes in
+         ``branch0`` receive a synthetic ``|GT_INTERIOR|LOW|interior_l|`` path.
+      2. ``0x3B <mesh_u8> <slot_u8>`` draws with ``slot > 0``: when a named
+         ``GTM_SUSPENSION_{FL,FR,RL,RR}`` sibling shares the exact same ``slot``,
+         unnamed meshes in that slot inherit the corner caliper prefix so
+         suspension offsets reposition them onto the correct wheel origin.
+    """
+    if m is None:
+        m = Mdl3ModelSet(body_bytes, textured=True)
+    result: dict[str, Any] = {
+        "lower_lod_meshes": set(),
+        "synthetic_names": {},
+        "caliper_slots": {},
+    }
+    vm_code = b""
+    for k in range(m.model_cnt):
+        p_name, idx = struct.unpack_from(">II", body_bytes, m.p_mnames + k * 8)
+        if not (0 < p_name < len(body_bytes)):
+            continue
+        end = body_bytes.find(b"\x00", p_name)
+        if end < 0:
+            continue
+        gname = body_bytes[p_name:end].decode("ascii", "replace")
+        if gname == "GTBE_BODY":
+            row = m.p_models + idx * 48
+            _cnt, _box, vm_off, vm_len = struct.unpack_from(">4I", body_bytes, row + 16)
+            if 0 < vm_off and vm_off + vm_len <= len(body_bytes):
+                vm_code = body_bytes[vm_off : vm_off + vm_len]
+            break
+    if not vm_code:
+        return result
+
+    def _is_unnamed(mi: int) -> bool:
+        nm = m.mesh_names.get(mi, "")
+        return not nm or nm == f"mesh_{mi}"
+
+    def _is_interior_name(nm: str) -> bool:
+        return "|GT_INTERIOR|" in nm.upper()
+
+    # Pass 1: group all draws by non-zero slot for suspension/caliper corner propagation.
+    slot_draws: dict[int, list[int]] = {}
+    for mi, slot in _scan_gt6_vm_draws(vm_code):
+        if slot > 0:
+            slot_draws.setdefault(slot, []).append(mi)
+    for slot, members in sorted(slot_draws.items()):
+        corner = None
+        has_caliper = False
+        for mi in members:
+            nm = m.mesh_names.get(mi, "")
+            up = nm.upper()
+            for tag in ("FL", "FR", "RL", "RR"):
+                if f"|GTM_SUSPENSION_{tag}|" in up:
+                    corner = tag
+                    break
+            if "GT_CUSTOM_CALIPER_" in up:
+                has_caliper = True
+        if corner is not None and has_caliper:
+            result["caliper_slots"][slot] = corner
+            for mi in members:
+                if _is_unnamed(mi):
+                    result["synthetic_names"][mi] = (
+                        f"|GTBE_BODY|FIX|GT_LOD|LOD_H|GT_BATCH_FIX|"
+                        f"GTM_SUSPENSION_{corner}|GT_CUSTOM_CALIPER_{corner}|"
+                        f"vm_mesh_{mi}|vm_mesh_{mi}Shape"
+                    )
+
+    # Pass 2: walk VM linearly to parse 02 00 04 LOD switches and preceding named draws.
+    i = 0
+    n = len(vm_code)
+    last_named = ""
+    while i < n:
+        op = vm_code[i]
+        if op == 0x0E and i + 1 < n:
+            sub = vm_code[i + 1]
+            if sub == 0x11:
+                i += 66
+            elif sub == 0x12:
+                i += 14
+            elif sub == 0x06:
+                i += 3
+            else:
+                i += 2
+            continue
+        if op == 0x3B and i + 2 < n:
+            mi = vm_code[i + 1]
+            if not _is_unnamed(mi):
+                last_named = m.mesh_names[mi]
+            i += 3
+            continue
+        if op == 0x02 and i + 4 < n and vm_code[i + 1] == 0x00 and vm_code[i + 2] in (0x04, 0x05):
+            if i + 6 < n and vm_code[i + 2] == 0x04 and vm_code[i + 5] == 0x09:
+                b1_rel = struct.unpack_from(">H", vm_code, i + 3)[0]
+                b0_start = i + 7
+                b1_start = i + 5 + b1_rel
+                if b0_start <= b1_start - 2 and b1_start <= n and vm_code[b1_start - 2] == 0x09:
+                    b0_draws = _scan_gt6_vm_draws(vm_code[b0_start : b1_start - 2])
+                    b1_skip = vm_code[b1_start - 1]
+                    b1_end = b1_start + b1_skip
+                    b1_draws = _scan_gt6_vm_draws(vm_code[b1_start:b1_end]) if (b1_skip > 0 and b1_end <= n) else []
+                    if b0_draws and b1_draws:
+                        for mi, _slot in b1_draws:
+                            if _is_unnamed(mi):
+                                result["lower_lod_meshes"].add(mi)
+                        b0_has_interior = any(_is_interior_name(m.mesh_names.get(mi, "")) for mi, _ in b0_draws)
+                        b0_all_unnamed = all(_is_unnamed(mi) for mi, _ in b0_draws)
+                        if b0_has_interior or (b0_all_unnamed and _is_interior_name(last_named)):
+                            for mi, slot in b0_draws:
+                                if slot == 0 and _is_unnamed(mi) and mi not in result["synthetic_names"]:
+                                    result["synthetic_names"][mi] = (
+                                        f"|GTBE_BODY|FIX|GT_LOD|LOD_L|GT_INTERIOR_SHARE|"
+                                        f"NON_SHARE_GROUP|GT_INTERIOR|LOW|interior_l|"
+                                        f"vm_mesh_{mi}|vm_mesh_{mi}Shape"
+                                    )
+                    for mi, _slot in b0_draws + b1_draws:
+                        if not _is_unnamed(mi):
+                            last_named = m.mesh_names[mi]
+                    i = b1_end if (b1_skip > 0 and b1_end <= n) else b1_start
+                    continue
+            i += 5
+            continue
+        if op == 0x0A and i + 2 < n:
+            i += 3
+        elif op == 0x09 and i + 1 < n:
+            i += 2
+        elif op in (0x71, 0x72) and i + 4 < n:
+            i += 5
+        else:
+            i += 1
+    return result
+
+
 def decode_body_s_meshes(
     body_bytes: bytes,
     body_s_dec: bytes,
@@ -754,6 +929,9 @@ def decode_body_s_meshes(
         for nm in m.mesh_names.values()
         if "|LEVEL_0|" in nm
     }
+    vm_roles = parse_gt6_body_vm_roles(body_bytes, m)
+    lower_lod_vm: set[int] = vm_roles["lower_lod_meshes"]
+    synthetic_names: dict[int, str] = vm_roles["synthetic_names"]
 
     decoded: list[DecodedMesh] = []
     seen_meshes: set[int] = set()
@@ -780,6 +958,13 @@ def decode_body_s_meshes(
             "qcnt": pmsh_q["qcnt"],
         }
 
+    if vm_roles["lower_lod_meshes"] or vm_roles["synthetic_names"]:
+        stats["vm_roles"] = {
+            "lower_lod_meshes": len(vm_roles["lower_lod_meshes"]),
+            "synthetic_names": len(vm_roles["synthetic_names"]),
+            "caliper_slots": dict(vm_roles["caliper_slots"]),
+        }
+
     all_packs = (body_s_dec, *extra_packs)
     for pack_idx, pack_buf in enumerate(all_packs):
         if len(pack_buf) < 0x20:
@@ -793,11 +978,15 @@ def decode_body_s_meshes(
             mesh_idx, _u1, _u2, p_bbox, _p_lod, p_spu, _p_next, n_sub = struct.unpack_from(">8I", pack_buf, e_off)
             if n_sub == 0 or p_spu == 0 or mesh_idx in seen_meshes:
                 continue
-            name = m.mesh_names.get(mesh_idx, f"mesh_{mesh_idx}")
+            raw_name = m.mesh_names.get(mesh_idx, "")
+            name = raw_name if raw_name else synthetic_names.get(mesh_idx, f"mesh_{mesh_idx}")
             if exclude_proxies and not m.is_primary_mesh(mesh_idx):
                 stats["excluded_proxies"] += 1
                 continue
-            if exclude_proxies and any(f"|LEVEL_{k}|" in name and name.split(f"|LEVEL_{k}|", 1)[0] in has_level0 for k in (1, 2, 3)):
+            if exclude_proxies and (
+                mesh_idx in lower_lod_vm
+                or any(f"|LEVEL_{k}|" in name and name.split(f"|LEVEL_{k}|", 1)[0] in has_level0 for k in (1, 2, 3))
+            ):
                 stats["excluded_lower_lods"] += 1
                 continue
             if p_bbox <= 0 or p_bbox + 0x60 > len(pack_buf):

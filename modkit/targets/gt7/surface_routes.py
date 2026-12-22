@@ -39,6 +39,7 @@ def cabin_surface(path):
     # Only explicit interior tags within that group warrant cockpit shading.
     if 'SHARE_GROUP' in parts:
         parts.discard('GTBE_INTERIOR_SHARE')
-    return bool(parts & {'GTBE_INTERIOR_SHARE', 'INTE', 'STEERING', 'STEER',
+    return bool(parts & {'GTBE_INTERIOR_SHARE', 'INTE', 'INTE_H', 'INTE1', 'INTERIOR_L',
+                         'GT_INTERIOR', 'STEERING', 'STEER',
                          'DRIVER_INTERIORS_FOR_MENU', 'MENU_INTERIORS', 'INTERIOR_MODEL1',
                          'LOD_INTERORS', 'LM_LOD_INTERIOR_PARTS', 'L_INTERIOR1'})
