@@ -176,7 +176,7 @@ def apply(specs, chassis, engine, drive, brake, suspension, performance):
     if [t.row_size for t in tables[2:]] != [152, 88, 1000] or performance.row_size != 200:
         raise ValueError('Unsupported performance layout')
     # The retail schema uses the same exact floating-point constant in every row.
-    constants = {bytes(r[112:120]) for r in performance.rows if not performance.get_str(r, 24).endswith('__gt5')}
+    constants = {bytes(r[112:120]) for r in performance.rows if not performance.get_str(r, 24).endswith(('__gt5', '__gt6'))}
     if len(constants) != 1:
         raise ValueError('Ambiguous performance test constant')
     constant, = constants

@@ -10,6 +10,9 @@ from modkit.frontends.gt5.variation import default_variation
 
 def swatch_words(item):
     """Preserve the four packed color slots, including gaps and high-byte flags."""
+    if 'raw_hex' not in item:
+        chip = int(item.get('color_chip_int') or item.get('bgr_int') or 0) & 0xFFFFFF
+        return (chip, 0, 0, 0)
     words = struct.unpack('>11I', bytes.fromhex(item['raw_hex']))
     if words[1] != item['var_index'] or words[5] != item['bgr_int']:
         raise ValueError('GT5 variation disagrees with source bytes')
@@ -78,7 +81,7 @@ def register(variations, listings, spec, *, dealer_slots=None):
     listing[0x29C:0x2A4] = b'\xff' * 8
     listings.rows.append(listing)
     variations.rows.sort(key=lambda r:variations.u32(r,0))
-    report = {'source_index': index, 'variation_id': ids[indices.index(index)], 'rgb': by_index[index]['rgb_hex'],
+    report = {'source_index': index, 'variation_id': ids[indices.index(index)], 'rgb': by_index[index].get('rgb_hex') or by_index[index].get('color_chip_hex', '#000000'),
               'indices': indices, 'inactive_source_indices': sorted(set(by_index) - set(indices))}
     if ids != list(range(ids[0],ids[0]+len(ids))):
         report['ids'] = ids

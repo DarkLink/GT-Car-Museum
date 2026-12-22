@@ -7,7 +7,11 @@ def default_variation(items):
     indices = [v['var_index'] for v in items]
     if not indices or sorted(indices) != list(range(1, len(items) + 1)):
         raise ValueError('Missing or ambiguous GT5 variation index')
-    marked = [v['var_index'] for v in items if int(v['raw_hex'][32:40], 16) & 1]
+    marked = [
+        v['var_index']
+        for v in items
+        if (v['is_default'] if 'is_default' in v else (int(v['raw_hex'][32:40], 16) & 1))
+    ]
     if len(items) == 1:
         return indices[0]
     if len(marked) != 1:

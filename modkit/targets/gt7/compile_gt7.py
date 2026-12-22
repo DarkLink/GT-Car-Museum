@@ -495,7 +495,7 @@ def _install_running_gear(label, phys, chassis, parts, categories, brake, drive,
     def private_part(ed, prefix, offset, base, slot_base, allowed):
         old_id = ed.u32(parts, offset)
         if native_classes is not None:
-            kind = bytes.fromhex(phys['raw_tables_hex']['generic_car'])[41]
+            kind = stock_import._vehicle_kind(phys)
             row = stock_import.running_base(ed, phys, base + (2 if base == 1000 and kind == 1 else 0), native_classes)
         else:
             row = bytearray(next(r for r in ed.rows if ed.u32(r, 0) == old_id))

@@ -140,6 +140,7 @@ def build_normalized_physics(rec: dict[str, Any]) -> dict[str, Any]:
     lsd = rec.get("LSD") or {}
     dt = rec.get("DRIVETRAIN") or {}
     br = rec.get("BRAKE") or {}
+    su = rec.get("SUSPENSION") or {}
 
     mc_raw = gc.get("ModelCode")
     model_code = f"{int(mc_raw):08d}" if isinstance(mc_raw, int) else str(mc_raw or "")
@@ -195,6 +196,12 @@ def build_normalized_physics(rec: dict[str, Any]) -> dict[str, Any]:
         "maker_id": int(gc.get("Maker") or 0),
         "maker_code": str(maker.get("MakerString") or ""),
         "tuner_id": int(gc.get("Tuner") or 0),
+        "default_part_ids": {
+            "2": int(br.get("ID") or 0),
+            "4": int(su.get("ID") or 0),
+            "11": int(dt.get("ID") or 0),
+            "23": int(lsd.get("ID") or 0),
+        },
         "engine": {
             "engine_id": int(en.get("ID") or 0),
             "sound_id": int(en["soundNum"]) if en.get("soundNum") is not None else None,
@@ -232,6 +239,14 @@ def build_normalized_physics(rec: dict[str, Any]) -> dict[str, Any]:
                 float(ch.get("clMINR") or 0) / 100.0,
                 float(ch.get("clMAXR") or 0) / 100.0,
                 float(ch.get("clDFR") or 0) / 100.0,
+            ],
+            "secondary_downforce": [
+                float(ch.get("clDFF") or 0) / 100.0,
+                float(ch.get("clDFR") or 0) / 100.0,
+            ],
+            "axle_settings": [
+                int(ch.get("susarmF") or 20),
+                int(ch.get("susarmR") or 20),
             ],
         },
         "gear": {
@@ -273,6 +288,101 @@ def build_normalized_physics(rec: dict[str, Any]) -> dict[str, Any]:
             "sidebrake_torque_nm": int(br.get("Sidebraketorque") or 0),
             "front_raw": front_raw,
             "rear_raw": rear_raw,
+        },
+        "suspension": {
+            "suspension_id": int(su.get("ID") or 0),
+            "front_height_mm": [
+                int(su.get("rideheightMINF") or 0),
+                int(su.get("rideheightMAXF") or 0),
+                int(su.get("rideheightDFF") or 0),
+            ],
+            "rear_height_mm": [
+                int(su.get("rideheightMINR") or 0),
+                int(su.get("rideheightMAXR") or 0),
+                int(su.get("rideheightDFR") or 0),
+            ],
+            "front_camber_deg": [
+                round(float(su.get("camberMINF") or 0) / 10.0, 2),
+                round(float(su.get("camberMAXF") or 0) / 10.0, 2),
+                round(float(su.get("camberDFF") or 0) / 10.0, 2),
+            ],
+            "rear_camber_deg": [
+                round(float(su.get("camberMINR") or 0) / 10.0, 2),
+                round(float(su.get("camberMAXR") or 0) / 10.0, 2),
+                round(float(su.get("camberDFR") or 0) / 10.0, 2),
+            ],
+            "front_toe_deg": [
+                round((float(su.get("toeMINF") or 50) - 50.0) / 50.0, 2),
+                round((float(su.get("toeMAXF") or 50) - 50.0) / 50.0, 2),
+                round((float(su.get("toeDFF") or 50) - 50.0) / 50.0, 2),
+            ],
+            "rear_toe_deg": [
+                round((float(su.get("toeMINR") or 50) - 50.0) / 50.0, 2),
+                round((float(su.get("toeMAXR") or 50) - 50.0) / 50.0, 2),
+                round((float(su.get("toeDFR") or 50) - 50.0) / 50.0, 2),
+            ],
+            "front_spring_kgf_per_mm": [
+                round(float(su.get("springrateMINF") or 0) / 100.0, 2),
+                round(float(su.get("springrateMAXF") or 0) / 100.0, 2),
+                round(float(su.get("springrateDFF") or 0) / 100.0, 2),
+            ],
+            "rear_spring_kgf_per_mm": [
+                round(float(su.get("springrateMINR") or 0) / 100.0, 2),
+                round(float(su.get("springrateMAXR") or 0) / 100.0, 2),
+                round(float(su.get("springrateDFR") or 0) / 100.0, 2),
+            ],
+            "front_motion_ratio": round(float(su.get("leverratioDFF") or 750) / 1000.0, 3),
+            "rear_motion_ratio": round(float(su.get("leverratioDFR") or 750) / 1000.0, 3),
+            "damper_adjusters": [
+                {
+                    "levels": int(su.get("damplevelBF") or 1),
+                    "bands": [
+                        {"min_raw": max(1, min(255, int(round(int(su.get("dampF1BMINF") or 0) / 50)))), "max_raw": max(1, min(255, int(round(int(su.get("dampF1BMAXF") or 0) / 50)))), "setting": int(su.get("dampF1BDFF") or 1)},
+                        {"min_raw": max(1, min(255, int(round(int(su.get("dampF2BMINF") or 0) / 50)))), "max_raw": max(1, min(255, int(round(int(su.get("dampF2BMAXF") or 0) / 50)))), "setting": int(su.get("dampF2BDFF") or 1)},
+                    ],
+                },
+                {
+                    "levels": int(su.get("damplevelRF") or 1),
+                    "bands": [
+                        {"min_raw": max(1, min(255, int(round(int(su.get("dampF1RMINF") or 0) / 50)))), "max_raw": max(1, min(255, int(round(int(su.get("dampF1RMAXF") or 0) / 50)))), "setting": int(su.get("dampF1RDFF") or 1)},
+                        {"min_raw": max(1, min(255, int(round(int(su.get("dampF2RMINF") or 0) / 50)))), "max_raw": max(1, min(255, int(round(int(su.get("dampF2RMAXF") or 0) / 50)))), "setting": int(su.get("dampF2RDFF") or 1)},
+                    ],
+                },
+                {
+                    "levels": int(su.get("damplevelBR") or 1),
+                    "bands": [
+                        {"min_raw": max(1, min(255, int(round(int(su.get("dampF1BMINR") or 0) / 50)))), "max_raw": max(1, min(255, int(round(int(su.get("dampF1BMAXR") or 0) / 50)))), "setting": int(su.get("dampF1BDFR") or 1)},
+                        {"min_raw": max(1, min(255, int(round(int(su.get("dampF2BMINR") or 0) / 50)))), "max_raw": max(1, min(255, int(round(int(su.get("dampF2BMAXR") or 0) / 50)))), "setting": int(su.get("dampF2BDFR") or 1)},
+                    ],
+                },
+                {
+                    "levels": int(su.get("damplevelRR") or 1),
+                    "bands": [
+                        {"min_raw": max(1, min(255, int(round(int(su.get("dampF1RMINR") or 0) / 50)))), "max_raw": max(1, min(255, int(round(int(su.get("dampF1RMAXR") or 0) / 50)))), "setting": int(su.get("dampF1RDFR") or 1)},
+                        {"min_raw": max(1, min(255, int(round(int(su.get("dampF2RMINR") or 0) / 50)))), "max_raw": max(1, min(255, int(round(int(su.get("dampF2RMAXR") or 0) / 50)))), "setting": int(su.get("dampF2RDFR") or 1)},
+                    ],
+                },
+            ],
+            "front_anti_roll_bar": {
+                "levels": int(su.get("stabilizerFlevel") or 1),
+                "bands": [
+                    {
+                        "min_raw": int(su.get("stabilizerMINF") or 0),
+                        "max_raw": int(su.get("stabilizerMAXF") or 0),
+                        "setting": int(su.get("stabilizerDFF") or 1),
+                    }
+                ],
+            },
+            "rear_anti_roll_bar": {
+                "levels": int(su.get("stabilizerRlevel") or 1),
+                "bands": [
+                    {
+                        "min_raw": int(su.get("stabilizerMINR") or 0),
+                        "max_raw": int(su.get("stabilizerMAXR") or 0),
+                        "setting": int(su.get("stabilizerDFR") or 1),
+                    }
+                ],
+            },
         },
         "gt6_raw": rec,
     }

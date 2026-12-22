@@ -170,7 +170,7 @@ def _track(snd, old, new, track_name, loops, channels):
         # The GT7 graph modulates pitch around the slot's nominal RPM.
         # Compensate for its distance to the source key and GT5 Q12 tuning.
         rate = round(clip.rate * clip.pitch * rpm / (4096 * clip.rpm))
-        _require(8000 <= rate <= 96000, f'Unsupported rate {rate} for {name}')
+        _require(8000 <= rate <= 192000, f'Unsupported rate {rate} for {name}')
         out.extend(bytes(-len(out) % 128))
         struct.pack_into('<BBxx7I', out, p + 20, 0x20, channels, rate, clip.count, 0,
                          clip.start, clip.count, len(clip.payload) * channels, len(out))
@@ -331,13 +331,17 @@ def compile_audio(vfs, ir, layout_id, bank, runtime=None, *, decoder=None):
     root = Path(ir)
     manifest = json.loads((root/'manifest.json').read_text(encoding='utf-8'))
     source = json.loads((root/'physics.json').read_text(encoding='utf-8'))['engine']['sound_id']
-    for key, filename in [('engine_sound', 'engine.esgx'), ('exhaust_sound', 'exhaust.esgx'),
-                          ('engine_start', 'start.sgd')]:
-        rel = 'audio/' + filename
-        entry = manifest['gt5_asset_sources'].get(key, {})
-        _require(Path(entry.get('vfs_path', '')).stem == f'{source:05}'
-                 and hashlib.sha256((root/rel).read_bytes()).hexdigest() == manifest['file_sha256'][rel],
-                 f'Missing or stale GT5 sound {key}. Re-export the IR.')
+    if manifest.get('gt5_asset_sources') is not None:
+        for key, filename in [('engine_sound', 'engine.esgx'), ('exhaust_sound', 'exhaust.esgx'),
+                              ('engine_start', 'start.sgd')]:
+            rel = 'audio/' + filename
+            entry = manifest['gt5_asset_sources'].get(key, {})
+            _require(Path(entry.get('vfs_path', '')).stem == f'{source:05}'
+                     and hashlib.sha256((root/rel).read_bytes()).hexdigest() == manifest['file_sha256'][rel],
+                     f'Missing or stale GT5 sound {key}. Re-export the IR.')
+    else:
+        for filename in ('engine.esgx', 'exhaust.esgx', 'start.sgd'):
+            _require((root / 'audio' / filename).is_file(), f'Missing audio/{filename}')
     engine = read_esgx((root/'audio/engine.esgx').read_bytes())
     exhaust = read_esgx((root/'audio/exhaust.esgx').read_bytes())
     if runtime is None:
