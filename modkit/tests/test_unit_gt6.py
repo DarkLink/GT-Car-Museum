@@ -182,5 +182,63 @@ class TestGt6Config(unittest.TestCase):
         self.assertTrue(str(cfg.gt6.specdb_path).replace("\\", "/").lower().endswith("/tmp/gt6/specdb.sqlite"))
 
 
+class TestGt6IrExport(unittest.TestCase):
+    def test_export_car_ir_from_dir_synthetic(self) -> None:
+        import json
+        from pathlib import Path
+        import tempfile
+        from modkit.frontends.gt6.export_ir import export_car_ir_from_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            ir_root = Path(tmp) / "ir"
+            src.mkdir()
+            # Minimal flat assets (no MDL3 needed to verify inventory/audio/specdb/rtext/manifest).
+            (src / "car__0001__0001__interior").write_bytes(b"FAKEINT")
+            (src / "car__0001__0001__interior_s").write_bytes(b"FAKEINTS")
+            (src / "car__0001__0001__meter").write_bytes(b"FAKEMTR")
+            (src / "carsound__engine__00042.esgx").write_bytes(b"ESGX")
+
+            con = sqlite3.connect(":memory:")
+            con.executescript(
+                """
+                CREATE TABLE MAKER (ID INTEGER PRIMARY KEY, Label TEXT);
+                CREATE TABLE GENERIC_CAR (CarLabel TEXT PRIMARY KEY, Maker INTEGER, Defaultparts INTEGER);
+                CREATE TABLE DEFAULT_PARTS (ID INTEGER PRIMARY KEY, CHASSIS INTEGER, ENGINE INTEGER);
+                CREATE TABLE CHASSIS (ID INTEGER PRIMARY KEY, cd INTEGER);
+                CREATE TABLE ENGINE (ID INTEGER PRIMARY KEY, soundNum INTEGER);
+                INSERT INTO MAKER VALUES (1, 'example');
+                INSERT INTO GENERIC_CAR VALUES ('sample_car_01', 1, 1);
+                INSERT INTO DEFAULT_PARTS VALUES (1, 10, 20);
+                INSERT INTO CHASSIS VALUES (10, 325);
+                INSERT INTO ENGINE VALUES (20, 42);
+                """
+            )
+            rt_dir = Path(tmp) / "rtext"
+            rt_dir.mkdir()
+            (rt_dir / "US.rt2").write_bytes(b"RT04" + b"\x00" * 12 + b"sample_car_01\x00\x00Desc\x00")
+
+            with Gt6SpecDb.from_connection(con) as db:
+                out = export_car_ir_from_dir(
+                    "sample_car_01",
+                    src,
+                    ir_root,
+                    specdb=db,
+                    rtext=Gt6RtextReader(rt_dir),
+                    copy_source=True,
+                )
+
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["museum_uid"], "gt6:sample_car_01")
+            self.assertEqual(manifest["source_gen"], "gt6")
+            self.assertEqual(manifest["normalized"]["drag_cd"], 0.325)
+            self.assertEqual(manifest["cockpit"]["interior_layout"], "split")
+            self.assertTrue(manifest["cockpit"]["has_meter"])
+            self.assertEqual(manifest["audio_files"], ["audio/carsound__engine__00042.esgx"])
+            self.assertIn("physics.json", manifest["file_sha256"])
+            loc = json.loads((out / "localization.json").read_text(encoding="utf-8"))
+            self.assertEqual(loc["descriptions"]["us"], "Desc")
+
+
 if __name__ == "__main__":
     unittest.main()

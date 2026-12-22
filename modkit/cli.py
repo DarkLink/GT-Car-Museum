@@ -160,9 +160,14 @@ def main(argv: list[str] | None = None) -> int:
             if rest[:1] == ["build"]:
                 rest = rest[1:]
         elif cmd == "ir":
-            from .frontends.gt5.export_ir import main as target_main
             if rest[:1] == ["export"]:
                 rest = rest[1:]
+            if "--gen" in rest and rest[rest.index("--gen") + 1 : rest.index("--gen") + 2] == ["gt6"]:
+                from .frontends.gt6.export_ir import main as target_main
+            elif any(arg == "--gen=gt6" for arg in rest):
+                from .frontends.gt6.export_ir import main as target_main
+            else:
+                from .frontends.gt5.export_ir import main as target_main
         elif cmd == "queue":
             from .targets.gt7.stock_queue import main as target_main
         elif cmd == "batch":
