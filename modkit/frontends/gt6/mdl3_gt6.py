@@ -151,36 +151,67 @@ def decode_gt6_pfmt_spu(
     p_fmt: int,
     nv: int,
     qcnt: int,
+    *,
+    flags: int = 0,
 ) -> np.ndarray:
-    """Decode GT6 ``p_idx`` + ``p_fmt`` Cell SPU 2,048-slot ring-cache triangle stream.
+    """Decode GT6 ``p_idx`` + ``p_fmt`` triangle streams.
 
-    ``p_fmt`` starts with header ``28 00 08 00`` (2,048-slot cache = 4 banks x 512)
-    followed by a 20-bit initial DMA load and a bitstream of:
-      - ``0110001010`` + ``bank(2)`` + ``0`` + ``nseg(12)`` + ``nseg`` DMA segments
-        (first segment: 20b ``src``, 10b ``cnt-1``; remaining: 16b ``src``, 10b ``cnt-1``)
-        + 47-bit tail whose bits ``[35:46] * 4`` give the triangle batch count to draw
-        before loading ``bank``.
-      - ``0110001010`` + ``bk_hi(1)`` + ``dst_off(10)`` + continuation segments
-        (ending at the next ``0110001010`` or ``0110011100`` opcode).
-      - ``0110011100`` draw-only final batch (consumes remaining triangles).
+    Supports:
+      - ``28 00 08 00``: Cell SPU ring-cache DMA bytecode (``2048`` slots for 11-bit
+        streams, ``1024`` slots for 10-bit streams).
+      - ``79 f8 00 00`` (and compact plain-list streams): MSB-first ``bw``-bit
+        triangle list where ``bw = (flags >> 8) & 0xFF`` (defaulting to 11).
     """
-    if p_idx <= 0 or p_fmt <= 0 or nv <= 0 or qcnt <= 0:
+    if p_idx <= 0 or nv <= 0 or qcnt <= 0:
         return np.empty(0, dtype=np.uint32)
     idx_bytes = qcnt * 16
-    if p_idx + idx_bytes > len(buf) or p_fmt + 8 > len(buf):
+    if p_idx + idx_bytes > len(buf):
         return np.empty(0, dtype=np.uint32)
-    if buf[p_fmt : p_fmt + 4] != b"\x28\x00\x08\x00":
-        return np.empty(0, dtype=np.uint32)
+
+    bw = (flags >> 8) & 0xFF
+    if bw not in (8, 9, 10, 11, 12):
+        bw = 11
+    mask = (1 << bw) - 1
 
     raw_idx = buf[p_idx : p_idx + idx_bytes]
     val_i = int.from_bytes(raw_idx, "big")
     tb_i = len(raw_idx) * 8
-    nw = tb_i // 11
+    nw = tb_i // bw
     nt_all = nw // 3
     if nt_all <= 0:
         return np.empty(0, dtype=np.uint32)
-    idxs = np.array([(val_i >> (tb_i - (k + 1) * 11)) & 0x7FF for k in range(nt_all * 3)], dtype=np.int32)
+    idxs = np.array([(val_i >> (tb_i - (k + 1) * bw)) & mask for k in range(nt_all * 3)], dtype=np.int32)
     tris_all = idxs.reshape(nt_all, 3)
+
+    hdr = buf[p_fmt : p_fmt + 4] if (p_fmt > 0 and p_fmt + 8 <= len(buf)) else b""
+    if hdr == b"\x79\xf8\x00\x00" and nv <= (1 << bw):
+        # Plain MSB-first triangle list; stop before trailing quadword zero padding.
+        valid = (
+            (tris_all[:, 0] < nv)
+            & (tris_all[:, 1] < nv)
+            & (tris_all[:, 2] < nv)
+            & (tris_all[:, 0] != tris_all[:, 1])
+            & (tris_all[:, 1] != tris_all[:, 2])
+            & (tris_all[:, 2] != tris_all[:, 0])
+        )
+        return tris_all[valid].astype(np.uint32, copy=False).ravel()
+
+    if hdr != b"\x28\x00\x08\x00":
+        return np.empty(0, dtype=np.uint32)
+
+    if bw != 11:
+        # Non-11-bit ring-cache streams with small vertex counts can decode directly.
+        if nv <= (1 << bw):
+            valid = (
+                (tris_all[:, 0] < nv)
+                & (tris_all[:, 1] < nv)
+                & (tris_all[:, 2] < nv)
+                & (tris_all[:, 0] != tris_all[:, 1])
+                & (tris_all[:, 1] != tris_all[:, 2])
+                & (tris_all[:, 2] != tris_all[:, 0])
+            )
+            return tris_all[valid].astype(np.uint32, copy=False).ravel()
+        return np.empty(0, dtype=np.uint32)
 
     # Read generous slice of p_fmt (enough for even the largest 30k-vertex mesh).
     fmt_slice = buf[p_fmt : min(len(buf), p_fmt + max(512, qcnt))]
@@ -507,7 +538,7 @@ def decode_body_s_meshes(
                     if cand is not None and np.isfinite(cand).all():
                         uvs = cand
 
-            tris = decode_gt6_pfmt_spu(body_s_dec, p_idx, _p_fmt, nv, _ntri)
+            tris = decode_gt6_pfmt_spu(body_s_dec, p_idx, _p_fmt, nv, _ntri, flags=_flags)
             if len(tris) < 3:
                 tris = decode_gt6_compressed_indices(body_s_dec, p_idx, nv, p_end=_p_fmt if _p_fmt > p_idx else None)
             if len(tris) < 3 or not np.isfinite(pos).all():
