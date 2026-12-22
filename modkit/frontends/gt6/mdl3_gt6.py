@@ -185,16 +185,21 @@ def decode_gt6_pfmt_spu(
 
     hdr = buf[p_fmt : p_fmt + 4] if (p_fmt > 0 and p_fmt + 8 <= len(buf)) else b""
     if hdr == b"\x79\xf8\x00\x00" and nv <= (1 << bw):
-        # Plain MSB-first triangle list; stop before trailing quadword zero padding.
+        # 79 f8 00 00 tessellation streams encode 4-index quads (a, b, c, d) -> (a, b, c), (a, c, d).
+        nq = nw // 4
+        if nq <= 0:
+            return np.empty(0, dtype=np.uint32)
+        quads = np.array([(val_i >> (tb_i - (k + 1) * bw)) & mask for k in range(nq * 4)], dtype=np.int32).reshape(nq, 4)
+        tris_q = np.vstack([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])
         valid = (
-            (tris_all[:, 0] < nv)
-            & (tris_all[:, 1] < nv)
-            & (tris_all[:, 2] < nv)
-            & (tris_all[:, 0] != tris_all[:, 1])
-            & (tris_all[:, 1] != tris_all[:, 2])
-            & (tris_all[:, 2] != tris_all[:, 0])
+            (tris_q[:, 0] < nv)
+            & (tris_q[:, 1] < nv)
+            & (tris_q[:, 2] < nv)
+            & (tris_q[:, 0] != tris_q[:, 1])
+            & (tris_q[:, 1] != tris_q[:, 2])
+            & (tris_q[:, 2] != tris_q[:, 0])
         )
-        return tris_all[valid].astype(np.uint32, copy=False).ravel()
+        return tris_q[valid].astype(np.uint32, copy=False).ravel()
 
     if hdr != b"\x28\x00\x08\x00":
         return np.empty(0, dtype=np.uint32)
