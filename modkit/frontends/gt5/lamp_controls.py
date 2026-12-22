@@ -63,7 +63,8 @@ def _curve(data, table, index):
     if not table:
         raise ValueError('Missing MDL3 lamp curves')
     (kind, count, ptr), = _table(data, table + 8 * index, 1, '>HHI')
-    if kind != 1 or not count or not ptr or ptr + 8 * count > len(data):
+    # GT5 curves use kind=1; GT6 curves use kind=0 with the same (x, y) float32 pairs.
+    if kind not in (0, 1) or not count or not ptr or ptr + 8 * count > len(data):
         raise ValueError('Unsupported MDL3 lamp curve')
     points = np.frombuffer(data, '>f4', 2 * count, ptr).reshape(-1, 2)
     if not np.isfinite(points).all() or (np.diff(points[:, 0]) < 0).any():

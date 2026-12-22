@@ -22,6 +22,14 @@ vol_path = "<GT5-PC installation>/GT.VOL"
 key_dir = "<directory containing the key.json you are authorized to use>"
 # cache_dir = "<workspace>/data/modkit/cache/gt5"
 
+[gt6]
+# Optional GT6 frontend inputs (experimental; user-supplied and read-only).
+# pdipfs_dir = "<extracted GT6 PDIPFS directory>"
+# specdb_path = "<decrypted GT6 SpecDB SQLite file>"
+# rtext_dir = "<extracted plaintext RT04 description directory>"
+# key_dir = "<directory containing key.json for external GTToolsSharp>"
+# cache_dir = "<workspace>/data/modkit/cache/gt6"
+
 [gt7]
 # User-prepared plaintext PVFS index (with sibling .raw volumes). The public
 # GT7/PVFS path never decrypts or opens encrypted GT7 containers. GT5 archive

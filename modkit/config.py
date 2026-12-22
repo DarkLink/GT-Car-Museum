@@ -53,6 +53,15 @@ class Gt5Config:
 
 
 @dataclass
+class Gt6Config:
+    pdipfs_dir: Path | None = None
+    specdb_path: Path | None = None
+    rtext_dir: Path | None = None
+    key_dir: Path | None = None
+    cache_dir: Path | None = None
+
+
+@dataclass
 class Gt7Config:
     plaintext_archive: Path | None = None
     game_dir: Path | None = None
@@ -125,6 +134,7 @@ class Config:
     workspace: WorkspaceConfig
     packs: PacksConfig
     gt5: Gt5Config
+    gt6: Gt6Config
     gt7: Gt7Config
     rygt: RygtConfig
     tools: ToolsConfig
@@ -177,6 +187,11 @@ _ENV_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
     "GTCM_GT5_VOL": (("gt5", "vol_path"),),
     "GTCM_GT5_KEY_DIR": (("gt5", "key_dir"),),
     "GTCM_GT5_CACHE": (("gt5", "cache_dir"),),
+    "GTCM_GT6_PDIPFS": (("gt6", "pdipfs_dir"),),
+    "GTCM_GT6_SPECDB": (("gt6", "specdb_path"),),
+    "GTCM_GT6_RTEXT_DIR": (("gt6", "rtext_dir"),),
+    "GTCM_GT6_KEY_DIR": (("gt6", "key_dir"),),
+    "GTCM_GT6_CACHE": (("gt6", "cache_dir"),),
     "GTCM_GT7_PLAINTEXT": (("gt7", "plaintext_archive"),),
     "GTCM_GT7_GAME": (("gt7", "game_dir"),),
     "GTCM_GT7_EBOOT": (("gt7", "eboot"),),
@@ -318,6 +333,9 @@ def load_config(config_path: str | Path | None = None,
     # In compat mode an unset GT5 cache must not land in the read-only data root.
     cache_default = ((root / "data/modkit/cache/gt5") if compat else (data / "modkit/cache/gt5"))
     cache_dir = ws_path(gt5_raw.get("cache_dir"), cache_default)
+    gt6_raw = section("gt6")
+    gt6_cache_default = ((root / "data/modkit/cache/gt6") if compat else (data / "modkit/cache/gt6"))
+    gt6_cache_dir = ws_path(gt6_raw.get("cache_dir"), gt6_cache_default)
     gt7_raw = section("gt7")
     rygt_raw = section("rygt")
     rygt_root = p(rygt_raw.get("root"))
@@ -367,6 +385,13 @@ def load_config(config_path: str | Path | None = None,
             vol_path=p(gt5_raw.get("vol_path")),
             key_dir=p(gt5_raw.get("key_dir")),
             cache_dir=cache_dir,
+        ),
+        gt6=Gt6Config(
+            pdipfs_dir=p(gt6_raw.get("pdipfs_dir")),
+            specdb_path=p(gt6_raw.get("specdb_path")),
+            rtext_dir=p(gt6_raw.get("rtext_dir")),
+            key_dir=p(gt6_raw.get("key_dir")),
+            cache_dir=gt6_cache_dir,
         ),
         gt7=Gt7Config(
             plaintext_archive=p(gt7_raw.get("plaintext_archive")),
