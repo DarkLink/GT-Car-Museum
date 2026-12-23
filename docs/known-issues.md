@@ -24,6 +24,11 @@ read as a claim that every feature passed on a single final build.
   research on user-owned inputs, and users are responsible for confirming
   their authorization and compliance. Public Python code implements no key
   location/extraction or decryption routines.
+- **GT6 support is experimental**: GT6 frontend, IR export, and shared target
+  branches are present, but the shared batch/compile path is still GT5-centred,
+  parity with GT5 is incomplete, and no in-game verification is claimed. See
+  the [GT6 reference](reference/gt6.md) and
+  [source-generation parity](guides/source-generation-parity.md).
 - **No bundled inputs/tools**: game assets, keys, reference packs, GTToolsSharp,
   vgmstream, fonts, and generated outputs are user-supplied and excluded. The
   public GT5 reader configures `[gt5] key_dir` and launches the external

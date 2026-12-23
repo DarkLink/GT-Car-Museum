@@ -3,7 +3,10 @@
 `gt-car-museum` is a source-only, GPL-2.0-only toolkit for working with
 Gran Turismo 5 vehicle data from user-supplied copies you are authorized to
 use, converting it into a plaintext intermediate representation (IR), and
-compiling target payloads. This repository contains the **public layer**:
+compiling target payloads. Experimental GT6 frontend, IR, and shared target
+helpers are also present (see [docs/reference/gt6.md](docs/reference/gt6.md));
+end-to-end GT6 integration and in-game verification are not claimed. This
+repository contains the **public layer**:
 format readers/writers, the content pipeline, a plaintext `PVFS` archive format,
 configuration, generic reference pack loading, tests, and documentation.
 "Plaintext" describes the public formats, outputs, and GT7/public-`PVFS` paths;

@@ -1,10 +1,20 @@
 # Vehicle IR v1.0
 
-`Status: v0.1.0 · Applies to: source_gen=gt5 IR bundles`
+`Status: v0.1.0 · Applies to: source_gen=gt5 IR bundles (GT6 experimental deviations noted)`
 
 The Vehicle IR is the source-to-target contract. v0.1.0 keeps the existing
 v1.0 layout byte-compatible while adding a documented path for future v1.1/v2
 extensions.
+
+**Experimental GT6 bundles.** `modkit ir export --gen gt6` writes
+`<ir_root>/gt6/<label>/` with the same manifest/hash pattern, SQLite-derived
+physics under `gt6_raw`, flat `car__*` source files, and split-interior
+metadata. It does not yet satisfy every registry/allocation field required by
+the shared `load_vehicle()` path, and GT5-only fields such as
+`exterior_textured.glb` or wheel state scenes may be absent. Treat GT6 IR as
+experimental until the parity work in
+[source-generation parity](../guides/source-generation-parity.md) is complete;
+see the [GT6 reference](../reference/gt6.md).
 
 ## Directory layout
 

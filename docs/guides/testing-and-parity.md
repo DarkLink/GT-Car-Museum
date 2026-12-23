@@ -20,6 +20,31 @@ six-car narrative text or reference tables are compiled into the public test
 tree. `modkit/tests/test_hygiene.py` contains allowlisted negative sample tokens
 only.
 
+## Cross-generation parity tests
+
+A new or extended source generation needs more than parser tests. Follow
+[source-generation parity](source-generation-parity.md) and add the layers that
+apply:
+
+- **Parser/unit**: synthetic fixtures for each new container, stream, table, or
+  timeline form (for example `test_unit_gt6.py`).
+- **Shared-helper contract**: positive tests for the new source form and
+  negative tests for near-miss names or incomplete fields. An unrecognized form
+  must raise or be recorded unresolved, not silently take a default path.
+- **Assembled-output readback**: parse the final MDL4/CAR5/DMSB/PVFS artifact
+  and assert draw widths/ranges, finite positions, bounds/LOD metadata, no
+  unresolved external references, material bindings, and lamp/metadata rows.
+- **Per-vehicle cross-table check**: verify every link in both directions
+  (car code, parts/categories, engine/gear/chassis/suspension/wheel/color,
+  active wing/turbo, customization, performance).
+- **Regression per defect class**: add the test at the layer that would have
+  caught the original failure, not only where the symptom appeared.
+
+Shared helpers that classify by material/mesh name or copy table rows must also
+have a test proving unrecognized input is not hidden. Local integration and
+in-game checks remain separate evidence levels; never present a synthetic test
+or offline readback as in-game verification.
+
 ## Synthetic fixture hygiene
 
 - Public tests use synthetic paths/hashes only; no local drive paths, real

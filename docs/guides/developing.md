@@ -13,6 +13,8 @@
   swizzle helpers (`bc7.py`), minimal catalog extractor (`catalog.py`).
 - `modkit/frontends/gt5/` — SpecDB, PDIPFS/GT.VOL reader (external tool calls),
   MDL3, CAR5 BE, TXS3, factory paint, variations, source inventory, IR export.
+- `modkit/frontends/gt6/` — experimental GT6 PDIPFS wrapper, read-only SQLite
+  SpecDB, RT04 text, MDL3/body_s streams, texture extraction, IR export.
 - `modkit/registry/build_registry.py` — allocation ledger and SQLite/JSON.
 - `modkit/targets/gt7/` — compile core (`compile_gt7.py`), batch/volume,
   single/six-car flows, models/materials/audio/thumbnails/logos, audits.
@@ -54,6 +56,17 @@
   baseline and parity record are made. Do not silently tune behaviour.
 - Raise explicit `ConfigError`/`ValueError`/`FileNotFoundError` messages with
   input remediation; avoid tracebacks for expected missing inputs.
+
+## Source-generation work
+
+Read [source-generation parity](source-generation-parity.md) before adding or
+extending GT6/GT4 support or changing a shared material/lamp/stock-row helper.
+Keep source parsing in `modkit/frontends/<gen>/` and reuse shared target logic;
+do not build a parallel target path or per-vehicle compile script. Extend
+shared gates rather than bypassing `preview_files`/direct flows, add positive
+and negative tests for new name/field forms, and verify assembled output plus
+cross-table links from the final artifact. Update the parity matrix and status
+docs in the same change.
 
 ## Testing
 

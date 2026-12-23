@@ -24,5 +24,7 @@ against samples you own or are authorized to use and documented with evidence.
   hypothesis.
 - Record unknown/unresolved data and missing evidence rather than guessing.
 - Do not publish game assets, extracted content, keys, or local paths.
+- When implementation starts, carry forward the GT5 invariants through
+  [source-generation parity](../guides/source-generation-parity.md).
 
 See [roadmap](../roadmap.md) and [adding a source game](../guides/adding-a-source-game.md).

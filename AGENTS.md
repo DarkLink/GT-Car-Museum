@@ -20,6 +20,32 @@
 - Keep GT5 and GT7 originals read-only. Source assets and game inputs are
   never committed or modified in place.
 
+## Cross-generation parity
+
+- GT5 is the reference source for target behaviour. When adding or extending a
+  source generation, carry forward every GT5-solved invariant: reuse the shared
+  target helper, record an explicit evidence-backed difference, or mark it
+  unresolved. Follow [source-generation parity](docs/guides/source-generation-parity.md)
+  and update its matrix.
+- Do not fork target assembly or validation into per-vehicle/per-source scripts
+  or a "direct" path. Prebuilt payloads must pass the same post-compile,
+  admission, and final-readback gates as the standard path.
+- A shared classifier or row builder must not silently send an unrecognized
+  source form to a normal default. Resolve it, raise, or record it unresolved;
+  add positive and negative synthetic tests, and cover every quality tier,
+  geometry level, and standard/special variant that exists.
+- Export source semantics (draw role, LOD, motion class, UV/alpha policy,
+  display/light channel) from the frontend; target-side name or bounds guesses
+  are fallback only. Include a standard road car, a multi-colour/variation car,
+  and a special/race car in the corpus before treating coverage as complete.
+- Verify writes from the final artifact, not a manifest flag. Copy DMSB rows by
+  explicit per-table column maps, check every cross-table link, and handle new
+  tables in both generation and merge/assembly.
+- Keep source status docs accurate: do not describe a merged source as absent
+  or complete without matching evidence. Mark `supported-source` only after the
+  public export→load→compile→verify contract passes; otherwise use
+  `experimental-source`.
+
 ## Public repository boundary
 
 - Never commit game assets, keys, saves, extracted data, screenshots, local

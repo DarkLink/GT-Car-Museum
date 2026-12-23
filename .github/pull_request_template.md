@@ -8,6 +8,9 @@
 - [ ] `python -m modkit test unit`
 - [ ] `python -m compileall -q modkit scripts`
 - [ ] Integration tests run or skipped with a stated reason:
+- [ ] For a source-generation or shared-classifier change: parity matrix row(s)
+      in `docs/guides/source-generation-parity.md` updated, positive/negative
+      synthetic tests added, and assembled-output/cross-table readback checked.
 
 ## Boundary checklist
 

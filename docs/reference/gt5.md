@@ -86,3 +86,6 @@ for v0.1 parity (see [PROVENANCE](../../PROVENANCE.md) and
   [installation](../getting-started/installation.md) and
   [supported versions](../getting-started/supported-versions.md).
 - Format documentation intentionally omits key-location and encryption details.
+- GT5 is the reference source for target behaviour. When extending another
+  source generation, follow
+  [source-generation parity](../guides/source-generation-parity.md).

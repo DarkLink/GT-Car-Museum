@@ -2,6 +2,14 @@
 
 `Status: v0.1.0 · Applies to: public source tree`
 
+## GT6 (experimental)
+
+GT6 support currently covers the frontend, IR export (`modkit ir export --gen
+gt6`), and shared target helper branches. The standard compile/batch/six-car
+commands below remain GT5-centred and do not generically consume GT6 IR yet.
+See [GT6 reference](../reference/gt6.md) and
+[source-generation parity](source-generation-parity.md).
+
 ## GT5 import prerequisites
 
 GT5 import uses local state and a user-supplied external tool; it is **not** a

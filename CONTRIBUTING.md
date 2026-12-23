@@ -40,6 +40,12 @@ change.
    verification or an unverified claim as fact. Never describe the GT5
    external-tool import as plaintext-only or claim legal approval, a
    personal-research exemption, or official compatibility.
+6. **Cross-generation parity.** GT5 is the reference source. Source-generation
+   or shared-classifier changes must follow
+   [source-generation parity](docs/guides/source-generation-parity.md): route
+   through shared target gates, fail or report unknown source forms instead of
+   defaulting them, verify final assembled output and cross-table links, and
+   update the parity matrix/status docs in the same change.
 
 ## Development setup
 
@@ -106,5 +112,7 @@ submit game-derived files or generated outputs to this repository.
 
 Keep changes focused. For behaviour changes, explain inputs, expected bytes,
 commands run, and whether a workspace pack or user-supplied plaintext input was
-required. Add or update synthetic unit tests whenever possible. Never attach
-dumps, keys, logs containing local paths, or proprietary text to issues or PRs.
+required. Add or update synthetic unit tests whenever possible; a behaviour fix
+needs a regression test at the layer where the defect was observable, not only
+a helper test. Never attach dumps, keys, logs containing local paths, or
+proprietary text to issues or PRs.

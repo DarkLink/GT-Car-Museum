@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+import pkgutil
 import sys
 import unittest
 
@@ -46,21 +47,18 @@ class TestImportsAndBoundaries(unittest.TestCase):
     def test_all_public_modules_import_from_arbitrary_cwd(self):
         import importlib
         import os
+        import modkit
         old = os.getcwd()
+        modules = [
+            info.name for info in pkgutil.walk_packages(modkit.__path__, prefix="modkit.")
+            if ".tests" not in info.name and not info.name.endswith(".tests")
+        ]
+        self.assertIn("modkit.frontends.gt6.export_ir", modules)
         try:
             os.chdir(ROOT.parent)
-            for module in (
-                "modkit.config", "modkit.packs", "modkit.paths", "modkit.parity", "modkit.overlay",
-                "modkit.generations", "modkit.doctor", "modkit.cli",
-                "modkit.formats.gt7.vfs", "modkit.formats.gt7.vfs_writer", "modkit.formats.gt7.dmsb",
-                "modkit.formats.gt7.mdl4", "modkit.formats.gt7.txs3", "modkit.formats.gt7.dmsb_writer",
-                "modkit.formats.gt7.bc7", "modkit.formats.gt7.catalog",
-                "modkit.frontends.gt5.vol_reader", "modkit.frontends.gt5.export_ir",
-                "modkit.registry.build_registry",
-                "modkit.targets.gt7.compile_gt7", "modkit.targets.gt7.batch", "modkit.targets.gt7.six_car",
-                "modkit.targets.gt7.single_vehicle", "modkit.targets.gt7.batch_volume",
-            ):
-                importlib.import_module(module)
+            for module in sorted(modules):
+                with self.subTest(module=module):
+                    importlib.import_module(module)
         finally:
             os.chdir(old)
 

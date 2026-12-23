@@ -1,20 +1,25 @@
 # Adding a source game
 
-`Status: planning guide · GT4/GT6 not implemented in v0.1.0`
+`Status: living guide · Applies to: GT5 (reference), GT6 (experimental), GT4 (placeholder)`
 
-The project direction is **source game → IR → target adapter**; multiple targets
-are not implemented in v0.1.0. This page describes the intended contract for
-adding another source generation, using GT6 as the first planned example and
-GT4 as a research placeholder.
+The project direction is **source game → IR → target adapter**. GT7 is the only
+target; GT5 is the reference source implementation; GT6 frontend, IR export,
+and shared target branches are present as an experimental second source; GT4
+remains a research placeholder. Read
+[source-generation parity](source-generation-parity.md) before changing or
+extending a source.
 
 ## Generation metadata
 
 `modkit/generations.py` records generation names, model-code prefixes, and
-status. GT5 (`95`) is the supported source in v0.1.0; GT7 (`97`) is the
-implemented target; GT4 (`94`) and GT6 (`96`) are planned sources. Do not
-reuse a prefix from another generation when allocating target model codes.
+status. GT5 (`95`) is the supported reference source, GT7 (`97`) is the target,
+GT6 (`96`) is registered as an `experimental-source` (frontend/IR work exists;
+end-to-end integration is incomplete), and GT4 (`94`) is a planned source. Do
+not reuse a prefix from another generation when allocating target model codes.
+Only promote a generation to `supported-source` once the public contract in
+[source-generation parity](source-generation-parity.md) passes end to end.
 
-## Frontend contract (planned)
+## Frontend and parity contract
 
 A source frontend should:
 
@@ -30,15 +35,28 @@ A source frontend should:
    avoid target-engine coupling in source readers.
 5. Provide synthetic fixtures for parsers and opt-in integration tests for real
    inputs; block/skip explicitly on unresolved evidence.
+6. Complete the parity matrix in
+   [source-generation parity](source-generation-parity.md): for every GT5
+   mechanism, record `Reuse`, `Explicit difference`, `Unresolved`, or
+   `Not applicable` with evidence.
+7. Enter the shared target pipeline, including its post-compile, admission,
+   readback, and cross-table checks. Do not add a source-specific target path
+   that bypasses those gates.
 
-## GT6 notes (planned, v0.3)
+## GT6 notes (experimental)
 
-The local GT6 prototype has research scripts/tools and exported car samples
-(including SpecDB tables, MDL3 variants, and patch workflows). Migration is
-planned as a separate, sanitized frontend (`frontends/gt6` + shared PS3 modules):
-first close a single-car offline loop, then extend quality tiers/variants and
-language tables. Prototype files containing keys or local paths must be
-sanitized/archived locally and never copied wholesale into the public tree.
+The public tree now contains a GT6 frontend under `modkit/frontends/gt6/`
+(extracted source directories, read-only SQLite SpecDB, RT04 text, MDL3/body_s
+decode, texture extraction, and IR v1 export) plus GT6 branches in shared GT7
+target helpers. The PDIPFS reader mirrors the GT5 boundary and delegates to a
+user-supplied external GTToolsSharp with a user key directory.
+
+GT6 is **experimental**, not a second verified end-to-end batch pipeline. The
+standard public batch/compile orchestration remains GT5-centred, and GT6 work
+has exposed parity gaps that are tracked using the new guide. Treat a GT6
+change as incomplete until it passes the shared target invariants, has final
+artifact readback and cross-table tests, and updates the matrix and status
+docs. See the [GT6 reference](../reference/gt6.md) for the current scope.
 
 ## GT4 notes (planned research)
 
@@ -60,7 +78,10 @@ tests to decouple target modules from GT5 frontend helpers.
       documented; tools and keys user-supplied)
 - [ ] Lossless source inventory and provenance
 - [ ] IR writer + schema validation/migration policy
-- [ ] Synthetic unit fixtures and explicit integration skips
+- [ ] Parity matrix filled with evidence for every GT5 mechanism
+- [ ] Shared target helpers reused or parameterized; shared final gates run
+- [ ] Synthetic unit fixtures, shared-helper positive/negative tests,
+      assembled-output readback, and cross-table tests
 - [ ] Known-issues/evidence matrix with evidence level and date
 - [ ] Public/private boundary review (no assets/text/keys in public tree)
 - [ ] Docs: supported versions, format reference, limitations, roadmap update

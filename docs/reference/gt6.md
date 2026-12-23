@@ -1,42 +1,78 @@
-# GT6 reference (planned source)
+# GT6 reference (experimental source)
 
-`Status: research/placeholder · Not implemented in v0.1.0`
+`Status: experimental frontend and IR support · Not verified in-game · End-to-end target integration is incomplete`
 
-Gran Turismo 6 is planned as a future source frontend (v0.3 direction). No GT6
-code, data, keys, or tools are included in this repository. This page records
-the public research status without local paths or extracted game content.
+Gran Turismo 6 is the first additional source generation after the GT5
+reference. The public tree contains a GT6 frontend, an IR v1 exporter, shared
+GT7 target branches for GT6 source forms, and synthetic unit tests. It is
+**experimental**: the standard batch/compile orchestration remains GT5-centred,
+parity with GT5 is not complete, and no in-game verification is claimed. Treat
+the base operation boundary from the [GT5 reference](gt5.md): archive access
+delegates to user-supplied external GTToolsSharp and a user key directory; no
+keys, tools, or assets are bundled.
 
-## Known scope from local research
-
-- A local prototype investigated GT6 archive/package extraction, MDL3
-  variants, SpecDB tables, and patch/update workflows.
-- Exported sample vehicles were used to study differences from GT5 (model
-  formats, LOD/quality tiers, texture/audio variants, updated databases).
-- GT6 tables/databases use a larger schema set than the GT5 subset; research
-  notes describe dozens of tables and a generic-car dataset with many rows.
-- Update/patch chains and encrypted package formats exist in the ecosystem;
-  handling them would require user-supplied inputs you are authorized to use and external tooling. **No keys,
-  package extraction keys, or local prototypes are part of this repository.**
-
-## Planned integration
-
-1. Sanitize/backup local prototype research; remove keys/local paths from any
-   archive.
-2. Implement `frontends/gt6` with the Frontend contract (see
-   [adding a source game](../guides/adding-a-source-game.md)) and shared PS3
-   helpers where verified.
-3. Emit IR (v1.0 compatibility first, then v1.1/v2 fields) and close an offline
-   single-vehicle loop before expanding coverage.
-4. Add synthetic parser fixtures and explicit local integration skips.
-5. Document verified format facts only; unknown/unresolved fields remain
-   marked.
-
-## Status table
+## Current scope
 
 | Area | Status |
 | --- | --- |
-| GT6 frontend module | Not present |
-| GT6 archive/DB extraction | Research only; not in public tree |
-| GT6 → IR export | Planned |
-| Tests | None in public v0.1.0 |
-| Keys/keysets/tools | Never included; user-supplied external only if/when documented |
+| Frontend modules (`modkit/frontends/gt6/`) | Present: read-only archive wrapper, SQLite SpecDB, RT04 text, MDL3/body_s decode, texture extraction, IR v1 exporter |
+| Source inputs | User-supplied extracted vehicle directories, an already-decrypted SQLite SpecDB, extracted RT04 files, and optionally a PDIPFS directory accessed through external GTToolsSharp |
+| GT6 → IR v1 | Present for extracted vehicle directories; includes physics normalization, raw GT6 tables, source inventory, geometry, textures, audio, and thumbnails |
+| Shared GT7 target branches | Present for GT6 source forms (stock rows, lamps, glass/lens/decals, split cockpit, meter, wheel/tire/steering, active wing/suspension) |
+| Shared public batch/compile orchestration | Not unified: the normal batch/compile path is still GT5-centred and does not yet load GT6 IR generically |
+| Tests | Synthetic unit tests only (`modkit/tests/test_unit_gt6.py`); no game data in CI |
+| In-game verification | None claimed; local offline diagnostics are separate evidence |
+
+## Format notes
+
+The following are implemented/verified at the public parser level; unknown or
+unresolved fields remain explicit rather than inferred.
+
+- **Archives and DB**: the PDIPFS reader launches external GTToolsSharp with
+  `[gt6] key_dir` as its working directory for `listfiles`/`unpack`. The SpecDB
+  reader opens a user-supplied, already-decrypted SQLite database read-only
+  (`GENERIC_CAR`, `DEFAULT_PARTS`, `ENGINE`, `CHASSIS`, `SUSPENSION`, `GEAR`,
+  `DRIVETRAIN`, `BRAKE`, `LSD`, `MUFFLER`, `TURBINEKIT`, `STEER`, tire, and
+  variation tables). Public Python code performs no archive decryption.
+- **MDL3 and body streams**: GT6 bodies use MDL3 headers with raw-deflate
+  `body_s` packs (one or more named packs), PMSH quantized positions, FVF
+  attribute streams, and SPU-style `p_fmt` triangle streams. Decoders cover
+  several stream variants (ring-cache index formats, variable-bitwidth and
+  `79f80000` streams), VM-derived LOD/interior/caliper roles, and texture
+  extraction by explicit texture ID with inline fallback.
+- **Wheels, interiors, meters**: inline PMSH models occur for wheels and
+  interiors; interiors may be split (`interior` + `interior_s`); meter payloads
+  use STRB timelines/frames including frame-label tables and multiple quads.
+- **SpecDB normalization**: units and schemas differ from GT5 (for example drag
+  coefficient stored in thousandths, 24-point torque curves, downforce
+  scaling, automatic gear presets, active wing/suspension fields, and stock
+  tire/steering tables). Original table rows are preserved under `gt6_raw`
+  while normalized fields are exposed for the target layer.
+- **RT04 text**: descriptions come from user-supplied extracted RT04 files.
+
+## Parity and limitations
+
+GT6 forms are not assumed to behave like GT5 forms merely because a field or
+name looks similar. The integration must follow
+[source-generation parity](../guides/source-generation-parity.md): record
+`Reuse` / `Explicit difference` / `Unresolved` / `Not applicable` for every
+affected GT5 mechanism, use the shared target gates and final readback, and
+report unknown materials, names, or fields instead of defaulting them.
+
+Known limits of the current public state:
+
+- The IR exporter writes GT6-specific metadata and does not yet satisfy every
+  registry/allocation field required by the shared `load_vehicle()` path.
+- The standard batch/six-car orchestration does not load GT6 vehicles; local
+  experimental builds used separate entry points, which is the main reason
+  GT5-solved invariants were not automatically enforced.
+- Several parity areas remain open or need regression tests (for example
+  complete material/texture accounting, duplicate interior/exterior geometry,
+  wheel/brake transform classes, stock physics defaults, cross-table links in
+  extra rows/tables, and status documentation).
+- No GT6 vehicle, tier, or regional variant is claimed to be fully verified.
+  Offline readback and read-only parsing are not in-game evidence.
+
+See [adding a source game](../guides/adding-a-source-game.md),
+[testing and parity](../guides/testing-and-parity.md), and
+[known issues](../known-issues.md).

@@ -23,6 +23,9 @@
   relative paths, schema validation/migration, audio fallback/default variants.
 - Frontend/TargetAdapter contracts, generation table enforcement, import-boundary
   tests, decoupling of target modules from GT5 frontend helpers.
+- Source-generation parity matrix and shared final-gate contract (see
+  [source-generation parity](guides/source-generation-parity.md)); no source-
+  specific target path may bypass readback and cross-table checks.
 - Pack-driven parameterization of remaining historical per-vehicle branches
   (body/template/material/logo/compile specifics) with new baselines.
 - Registry ledger-first workflow, explicit generation arguments, documented
@@ -33,14 +36,15 @@
 - Broader reference-pack schema and documentation; optional public plaintext
   deployment evaluation only if legal review approves.
 
-## v0.3 — GT6 source prototype
+## v0.3 — GT6 source prototype (in progress)
 
-- Sanitize/backup local GT6 research (remove keys/local paths).
-- Implement `frontends/gt6` + shared PS3 modules under contracts; start with a
-  single-car offline loop, then quality tiers/textures/audio/languages and
-  database coverage.
-- Add synthetic fixtures and local integration evidence; no keys/tools/assets
-  in public tree.
+- `frontends/gt6`, IR v1 export, and shared GT7 target branches for GT6 source
+  forms are present as experimental work; no keys/tools/assets in public tree.
+- Remaining: unify GT6 with the shared batch/compile orchestration and final
+  gates, close parity-matrix rows, add assembled-output and cross-table
+  regression tests, and record evidence/limits against the parity guide.
+- Start from a single-car offline loop, then extend quality tiers, textures,
+  audio/languages, database coverage, and local integration evidence.
 
 ## Research — GT4 and future targets
 

@@ -20,6 +20,7 @@ filled-in local configuration.
 | Install and configure | [installation](getting-started/installation.md), [supported versions](getting-started/supported-versions.md), [configuration](getting-started/configuration.md), [quickstart](getting-started/quickstart.md) |
 | Understand the architecture | [overview](architecture/overview.md), [Vehicle IR](architecture/vehicle-ir.md) |
 | Run the pipeline | [importing and batch](guides/importing-and-batch.md), [developing](guides/developing.md), [runbook](operations/runbook.md) |
+| Add or extend a source generation | [adding a source game](guides/adding-a-source-game.md), [source-generation parity](guides/source-generation-parity.md) |
 | Understand formats | [GT7](reference/gt7.md), [GT5](reference/gt5.md), [GT6](reference/gt6.md), [GT4](reference/gt4.md) |
 | Verify behaviour | [testing and parity](guides/testing-and-parity.md), [evidence and claims](contributing/evidence-and-claims.md), [parity verification template](release/parity-verification.md) |
 | Operate safely | [deploy and rollback](operations/deploy-and-rollback.md), [troubleshooting](operations/troubleshooting.md) |
@@ -33,7 +34,7 @@ filled-in local configuration.
 | --- | --- | --- |
 | architecture/* | v0.1.0 | Public plaintext architecture; future contracts marked planned |
 | getting-started/* | v0.1.0 | Windows/Python 3.12.10 baseline; offline-friendly |
-| guides/* | v0.1.0 | Synthetic tests vs local integration; opt-in skips |
+| guides/* | v0.1.0 + experimental GT6 | Synthetic tests vs local integration; opt-in skips; source-generation parity contract |
 | reference/* | v0.1.0 format baseline | High-level public format facts; no key/circumvention details |
 | operations/* | v0.1.0 | Public layer is read-only/temporary-copy oriented |
 | contributing/* | v0.1.0 | Asset, provenance, evidence, and licensing policy |

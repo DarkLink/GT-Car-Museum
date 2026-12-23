@@ -1,0 +1,253 @@
+# Source-generation parity
+
+`Status: development policy · Applies to: adding or extending a vehicle source generation`
+
+GT5 is the reference source implementation for the GT7 target. GT6 is the
+first additional source generation and GT4 remains a placeholder. A new
+generation has genuinely different containers, model streams, databases, and
+naming. Those differences are expected. The failure this page prevents is
+losing an invariant that GT5 already established because the equivalent GT6
+situation was never considered.
+
+The GT6 work exposed four recurring causes:
+
+1. **Parallel path bypassing shared gates.** Prebuilt or direct payloads were
+   delivered around the final model checks, admission checks, and readback used
+   by the standard GT5 path.
+2. **Target logic forked outside the shared pipeline.** Per-vehicle scripts
+   reimplemented wheel origins, materials, cockpit assembly, and row handling.
+   Fixes made there did not propagate; adding the next vehicle recreated the
+   same defects.
+3. **Silent fall-through in shared classifiers.** Helpers keyed on GT5 path
+   tokens, field names, or table defaults. When a GT6 form did not match, it
+   was routed to an ordinary body/paint/dark-trim bucket or a default tire,
+   steering row, or zero-filled row instead of failing or being reported.
+4. **Verification stopped at per-fix unit tests.** Parser and happy-path tests
+   passed without assembled-output invariants, per-vehicle cross-table checks,
+   or a parity matrix. Status documentation also still described GT6 as absent.
+
+Treat format differences as design work. Treat an unconsidered GT5 invariant
+as a defect in the integration, regardless of whether the new source parser
+itself is correct.
+
+## Parity outcomes
+
+For every GT5 mechanism that is affected by a new source, record exactly one
+outcome. There is no implicit fifth outcome called "defaulted and moved on".
+
+| Outcome | Meaning | Required evidence |
+| --- | --- | --- |
+| **Reuse** | The shared target code already implements the invariant; the new source only supplies equivalent inputs. | A test using the new source form, plus a negative test. |
+| **Explicit difference** | The source genuinely differs; the target invariant still has an equivalent rule. | Source evidence, the new rule, and a test for the invariant. |
+| **Unresolved** | The source form is not supported yet. | An explicit error or an `unresolved`/deferred record; an entry in known gaps. |
+| **Not applicable** | The mechanism provably does not exist for this source or level. | Source evidence; do not infer it from a missing field. |
+
+A missing field, unmatched name token, or unknown table value must never be
+treated as "use the normal default" unless the default itself is documented
+source behaviour and the fallback is counted or otherwise visible.
+
+## Rules
+
+1. **One target pipeline.** New sources go through the shared target
+   orchestration and the same post-compile, admission, and readback checks as
+   the reference source. A prebuilt (`preview_files`) or direct expansion path
+   must run the same gates; it is not a way to skip them. If a shared gate
+   cannot accept the new source yet, extend the gate in the same change.
+2. **Reuse before fork.** Keep source parsing in `modkit/frontends/<gen>/` and
+   target assembly/validation in shared `modkit/targets/gt7/` helpers. Do not
+   copy a per-vehicle target script and change its IDs; that forks GT5 fixes.
+   If a shared helper assumes GT5 layout, parameterize it and keep one code path.
+3. **No silent defaults.** Classifiers that route by material/shader/mesh name
+   or optional fields must either resolve the new form, raise, or record an
+   unresolved outcome with a count. Test both a recognized and an unrecognized
+   form. A `failed_entries == 0` counter over a subset is not completeness.
+4. **Cover the family, not one sample.** Check every source quality tier and
+   geometry level (for example showroom vs race, body vs wheel vs interior vs
+   meter), every variant class (standard vs special or optional part), and
+   both positive and negative cases. For a new source, include at least one
+   standard road car, one multi-colour/multi-variation car, and one
+   special/race car, with dealer/palette paths enabled where applicable.
+   Fixing one vehicle or one level is not evidence that the class is handled.
+5. **Every write has a readback.** New or copied rows, links, models, textures,
+   and metadata must be verified from the final assembled artifact, not only
+   from the source manifest or the writer's in-memory state. Anything handled
+   during generation and again during assembly/merge must be verified in both
+   phases and in the final package.
+6. **Copy tables by explicit column map.** Never infer string columns or
+   relationships from a sample of rows. Use each table's known string offsets
+   and foreign-key columns, verify every row, and re-read the final table after
+   any clone/merge. A value that happens to parse as a string is still a number.
+7. **Account for all decoded input.** Every source mesh, material, texture,
+   timeline, table entry, audio bank, and palette row that matters should be
+   converted, archived as inactive, deferred, or unresolved with a reason.
+   Report expected/decoded/unresolved counts per category and expose an
+   explicit export/admissibility status; a partial export must not look like a
+   complete IR bundle. Do not let an exception handler silently drop an entry.
+8. **Tests are layered.** A parser test alone is not parity. See the required
+   layers below. A source-generation change is not complete until the new form
+   passes the shared target invariants and the cross-table readback.
+9. **Status documentation is evidence.** Do not leave a source described as
+   unimplemented after code merges, or as complete without in-game evidence.
+   Update the reference page, roadmap, and known gaps with the evidence level
+   from [evidence and claims](../contributing/evidence-and-claims.md).
+10. **Land fixes in the shared tree.** A repair that exists only in a local
+    scratch or diagnostic script, or only as a manifest description, is
+    unresolved rather than fixed. Land the fix in shared code with a
+    same-commit regression test and the evidence/status update.
+11. **Export source semantics, then consume them.** The source frontend should
+    export per-mesh/material roles and routing inputs (for example draw-group
+    role, LOD group and selected level, motion class, UV/sampler scale,
+    alpha/blend/emission policy, display role/bone/slot, light channel and
+    curve, material bucket). Target-side name-prefix, path-token, or bounding
+    box heuristics may be a fallback, never the sole classifier; missing or
+    unknown semantic metadata raises or is recorded unresolved.
+
+## Support levels
+
+A source generation may be partially implemented, but its declared status must
+match what actually works. Use distinct capability levels in design/release
+notes:
+
+| Level | Meaning |
+| --- | --- |
+| Frontend | Source parsing/archive reading is present and synthetically tested |
+| IR export | The frontend emits an admissible IR bundle with coverage/admissibility state |
+| Target helpers | Shared target code handles the source's forms |
+| Public compile | A documented public command loads the IR and compiles all required payloads |
+| Verification | Public readback plus cross-table checks pass for a representative corpus |
+
+Only a generation at **Verification** should be marked `supported-source`.
+Until then use `experimental-source` (as GT6 currently is) and keep status
+documentation honest. A CI contract test should exercise the full path for
+every `supported-source`: export → `load_vehicle` → compile → verify → final
+readback.
+
+## Parity matrix
+
+Fill or update the relevant rows for every source-generation change. Keep the
+mechanism references in the public tree so the next agent can find the shared
+implementation instead of forking it.
+
+| Area | GT5 reference mechanism | Typical GT6 form / difference | Required invariant and check |
+| --- | --- | --- | --- |
+| Pipeline and final gates | `single_vehicle.compile_models`, `batch.compile_one`, `six_car.verify` | Prebuilt body/wheel/info and direct expansion paths | Every source runs the same draw-width/range, finite-position, range/bbox/LOD, external-resource, budget, and final PVFS readback checks |
+| IR and identity | `vehicle_input.load_vehicle`, manifest hashes, source inventory, registry allocation | SQLite-derived physics under `gt6_raw`, split-interior metadata, source-named audio files | Identity, hash, inventory, required-file, registry, and export-completeness checks hold; a partial export is non-admissible; extension fields are explicit |
+| Geometry and LOD | `mdl4_compiler.compile_body_mdl4`, `patch_lod_and_bbox`, GT5 shape-table decode | Compressed `body_s` packs, alternate LOD levels, split interior, proxy/occluder meshes, source normals | Final live draw ranges, normals, and bounds match decoded geometry; duplicate/level/decal routing is explicit and recorded |
+| Materials and textures | `Mdl3ModelSet._parse_materials_summary(all_shapes=True)`, sampler-to-TID binding, `retire_unused_car_images`, decal/alpha handling | Full shape table, indexed texture directory, inline or streamed images, canopy/lens/HUD/decal alpha, layered paint/decal/undercoat | Material IDs and diffuse bindings survive the GLB/IR round trip; every active reference resolves; alpha/blend/emission/layer order is preserved or recorded unresolved; unresolved images are reported |
+| Audio | `targets/gt7/engine_audio.py`, source audio hashes in IR | Source-named audio files, vacated sound-bank selection | Engine/exhaust/start audio has source-derived identity, hash ledger, and bank proof; no first-vacant or aliased fallback |
+| Wheels, brakes, transforms | `brake_surfaces.wheel_origins`/`fixed_origin`, `wheel_surfaces.bind`, `chassis_offsets` | Per-axle dimensions, local wheel transforms, calipers/arches stored in body geometry, different wheel maps | FL is at negative world X and its local inward axis is positive; per-axle radius is used; spinning wheel vs wheel-carrier vs body-fixed is explicit; positions and materials are read back |
+| Cockpit, driver, cameras | `cockpit.build`, `compile_car5_info`, `surface_routes.cabin_surface`, window stencils | Split interior packs, new interior/steering tokens, HUD overlays, dual fixed/rotating displays, source eye and camera data | Fixed exterior duplicates do not remain visible inside the cabin; source driver eye/cameras are imported; alpha, cutout, and stencil behaviour is preserved |
+| Meter and STRB | `meter.convert`, `analog_meter` | Frame-label tables, multiple quads, mask layers, alpha masks, fixed and rotating display slots | Every timeline, frame/label, mask, and slot is preserved and counted; source tint and alpha semantics are retained |
+| Lamps | `source_lights.classify`/`verify`, `frontends/gt5/lamp_controls` | Curve kinds, different material/name forms, showroom vs race controls, covers, brake/tail states, position/reverse/mask channels | Every authored channel and mask resolves per tier or is recorded unresolved; controls take precedence; lamps route to the correct bucket; lamp boxes come from source; showroom and race are checked separately |
+| Physics and DMSB rows | GT5 SpecDB → normalized physics → `stock_import` rows → `_apply_*`, `DmsbEditor` | SQLite schema and units, 24-point torque, automatic gear presets, special tires, steering curves, active wing/suspension, new raw fields | Every field is mapped, explicitly defaulted with evidence, or unresolved; no all-zero row when the source has values; field offsets come from target metadata |
+| Assembly and merge | `batch.valid_result`, `six_car.verify`, package readback | Extra rows and tables added during generation and again during merge | Explicit per-table column maps; row IDs/labels unique; all link directions resolved after merge; final bytes/readback checked |
+| Tests and docs | `test_source_lights`, `test_premium_surfaces`, `test_unit_gt6` | Tests added per fixed symptom | Parity layers below; matrix and status docs updated with evidence level |
+
+## Silent-default audit
+
+Before claiming a source form is supported, inspect every classifier and
+default that can route it. Public examples to review whenever this area changes:
+
+- `modkit/targets/gt7/surface_routes.py: cabin_surface` (token set)
+- `modkit/targets/gt7/mdl4_compiler.py: _window_surface`,
+  `_classify_gt5_material`, `load_glb_buckets`
+- `modkit/targets/gt7/source_lights.py: classify`
+- `modkit/targets/gt7/stock_import.py: vehicle_type`, `catalog_row`,
+  `chassis_base`, `suspension_row`, `source_controls`, `stock_lists`,
+  `engine_lists`, `active_wing_row`
+- `modkit/targets/gt7/vehicle_input.py: load_vehicle`
+- `modkit/frontends/gt6/export_ir.py` extraction and `write_glb` material naming
+
+For each, add synthetic tests for:
+
+1. a GT5 form that still takes the existing path (no regression);
+2. a GT6 form that must take the intended path;
+3. an unknown or incomplete form that must raise or be recorded unresolved.
+
+If testing an unknown form currently falls through to a normal default, either
+fix it or record it as an unresolved parity gap; do not add a test that
+enshrines the silent fallback.
+
+## Test layers
+
+| Layer | What it proves | Examples |
+| --- | --- | --- |
+| Parser/unit | The new format decodes deterministically | Synthetic `MDL3` / `body_s` / `SQLite` / `STRB` fixtures in `test_unit_gt6.py` |
+| Shared-helper contract | Existing target helpers accept the new form and reject/flag unknown forms | `cabin_surface`, `_window_surface`, `source_lights.classify`, stock row builders |
+| Assembled-output readback | Final MDL4/CAR5/DMSB/PVFS artifacts satisfy target invariants | Live draw widths/ranges/bounds, material bindings, external references, lamp rows |
+| Per-vehicle cross-table check | Every link resolves in the assembled tables | Car code ↔ parts ↔ categories ↔ engine/gear/chassis/suspension/wheel/color/aero rows |
+| End-to-end integration | The full local flow reproduces deterministic artifacts | Opt-in integration tests that skip with a reason when local inputs are absent |
+
+A defect class found during review must get a regression test at the layer that
+would have caught it, not only at the parser layer. When a shared classifier is
+changed, rerun the positive and negative tests for all source generations. Do
+not write a test that asserts a dropped or lossy fallback as success; assert
+the explicit unresolved record or failure instead.
+
+## Checklists
+
+### Adding a source generation
+
+- [ ] Generation entry, capability/status level, and target allocation rules are
+      explicit; do not claim `supported-source` before the contract passes.
+- [ ] Frontend emits the same IR contract, semantic roles, coverage state, and
+      provenance fields; required sets are explicit per generation.
+- [ ] Parity matrix rows are filled with `Reuse` / `Explicit difference` /
+      `Unresolved` / `Not applicable` and evidence.
+- [ ] Shared target helpers are extended or parameterized; no forked target
+      pipeline and no direct path without the shared gates.
+- [ ] Representative corpus covered: standard road car, multi-colour/variation
+      car, special/race car; all quality tiers and geometry levels; audio and
+      palette paths included where applicable.
+- [ ] Synthetic unit tests, shared-helper positive/negative tests, assembled
+      readback, and cross-table checks are present; a partial export is tested
+      and rejected.
+- [ ] Known gaps and status docs record the evidence level and limits.
+- [ ] Public/private boundary and hygiene checks pass.
+
+### Adding a vehicle, tier, or variant to an existing source
+
+- [ ] Run the pipeline through the shared path, not a copied per-vehicle script.
+- [ ] Check both source quality tiers and every geometry level that exists
+      (body, wheel, interior, meter, audio, thumbnail).
+- [ ] Check standard and special/optional parts, including stock tires,
+      steering, suspension, active wing, turbo, and brake/lamp states.
+- [ ] Read back the final model/table artifacts and assert cross-table links.
+- [ ] Add or extend tests for any form the new vehicle introduces.
+
+### Changing a shared classifier or stock-row helper
+
+- [ ] List every source token/field form it currently matches.
+- [ ] Add a positive test for the new form and a negative test for a near miss.
+- [ ] Confirm unknown forms raise or are recorded unresolved.
+- [ ] Update the parity matrix row and any affected status doc.
+
+### Before handoff or pull request
+
+- [ ] `python scripts/check_repo_hygiene.py --all`
+- [ ] `python -m modkit test unit`
+- [ ] `python -m compileall -q modkit scripts`
+- [ ] Local integration/readback run, or an explicit skip reason.
+- [ ] Parity matrix and evidence level updated for the change.
+- [ ] No claim of in-game verification without level-1 evidence.
+
+## Anti-patterns
+
+- Adding another name token until the current vehicle's symptom disappears.
+- Copying the previous vehicle's build script and editing labels/model codes.
+- Testing only the new happy path, or only the unparsed source layer.
+- Checking a manifest flag instead of reading back the final artifact.
+- Treating an exception-safe loop or `failed_entries == 0` over a subset as
+  proof that every entry was handled.
+- Fixing a symptom in a local merge script while the normal generation path
+  still omits the table or link.
+- Leaving status documentation claiming a source is absent after it merges.
+
+## Related
+
+- [Adding a source game](adding-a-source-game.md)
+- [Testing and parity](testing-and-parity.md)
+- [Developing](developing.md)
+- [Evidence and claims](../contributing/evidence-and-claims.md)
+- [GT6 reference](../reference/gt6.md)
+- [Known issues](../known-issues.md)

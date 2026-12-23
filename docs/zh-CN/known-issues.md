@@ -15,6 +15,9 @@ v0.1.0 验收包括合成测试、对既有本地明文输出的离线回读、�
   `GTToolsSharp`（.NET 10），对用户自有的 PDIPFS/GT.VOL 归档执行 `listfiles`/`unpack`。
   仓库不附带密钥或工具；该路径用于个人研究，用户需自行确认授权与合规。公开 Python 代码不
   实现密钥定位/提取或解密例程。
+- **GT6 支持仍为实验性**：仓库已包含 GT6 前端、IR 导出和共享目标分支，但公共 batch/compile
+  路径仍以 GT5 为中心，与 GT5 的 parity 尚未完成，也不声称游戏内验证。见
+  [GT6 参考](../reference/gt6.md) 与 [跨代 parity](../guides/source-generation-parity.md)。
 - **不带输入/工具**：游戏资产、密钥、参考包、GTToolsSharp、vgmstream、字体与生成物均由
   用户自备，公开树不包含。公开 GT5 读取器配置 `[gt5] key_dir`，并以该目录作为工作目录启动外部
   GTToolsSharp；公开 Python 代码不解析、不附带密钥。

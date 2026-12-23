@@ -20,10 +20,24 @@
 | Runtime layout baseline | `runtime-v1.zip` (13 entries including `layout.json`) | Regenerated indirectly from plaintext templates; original zip reused when available |
 | Pack baseline | `packs/six_signals` schema 0.1 | Local-only; public tests use synthetic example only |
 
+## Experimental GT6 inputs
+
+GT6 frontend support is experimental and is not part of the verified v0.1.0
+baseline. It consumes user-supplied extracted vehicle directories, an
+already-decrypted SQLite SpecDB, extracted RT04 files, and optionally a GT6
+PDIPFS directory accessed through external GTToolsSharp (with `[gt6] key_dir`).
+No keys, tools, assets, or version-specific format guarantees are bundled.
+Synthetic unit tests cover the parsers; end-to-end batch integration, parity
+closure, and in-game verification are not claimed. See the
+[GT6 reference](../reference/gt6.md) and
+[source-generation parity](../guides/source-generation-parity.md).
+
 ## Untested environments
 
 - Other GT5 editions/regions/disc dumps; other GT7 versions/regions; updates
   that change encrypted inputs, templates, or engine layouts.
+- GT6 editions/regions/patch levels, quality tiers, and in-game behaviour;
+  GT6 end-to-end batch integration and parity closure.
 - Linux/macOS pipeline runs. CI may run synthetic Linux checks, but integration
   paths (Windows NTFS sparse files, `msvcrt`, `ctypes.windll`, NTFS junctions)
   are Windows-only.
