@@ -270,11 +270,26 @@ def verify_preview(out: Path | str, *, manifest: Path | str | None = None,
             if path.endswith(("/body", "/wheel", "/interior")):
                 geometry_audit(vfs.read_node(vfs.lookup(path)[2]))
         from modkit.targets.gt7.surface_audit import lamps
+        from modkit.targets.gt7.cockpit import pose_mismatch
         for label, car in (meta.get("cars") or {}).items():
             stats = car.get("race_body") or {}
             if stats.get("light_states") is not None:
                 raw = vfs.read_node(vfs.lookup(car["vfs_dir"] + "/race/body")[2])
                 lamps(gt7_mdl4.parse_mdl4(raw, None), stats, race=True)
+            vfs_dir = car.get("vfs_dir")
+            if not vfs_dir:
+                continue
+            cabin_hit = vfs.lookup(vfs_dir + "/interior")
+            if cabin_hit is None:
+                continue
+            cabin = gt7_mdl4.parse_mdl4(vfs.read_node(cabin_hit[2]), None)
+            for suffix in ("hq/body", "race/body"):
+                body_hit = vfs.lookup(vfs_dir + "/" + suffix)
+                if body_hit is None:
+                    continue
+                body = gt7_mdl4.parse_mdl4(vfs.read_node(body_hit[2]), None)
+                bad = pose_mismatch(body, cabin)
+                _require(not bad, f"{label}: {suffix} bind pose disagrees with interior: {bad}")
     from modkit.targets.gt7.compile_gt7 import GPB_VFS_PATH
     gpb = vfs.read_node(vfs.lookup(GPB_VFS_PATH)[2])
     _, entries = writer.parse_gpb4_full(gpb)

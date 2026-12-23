@@ -58,6 +58,23 @@ def validate_body_pose(body, cabin):
             raise ValueError(f'Body and cockpit disagree on {name} bind pose')
 
 
+def pose_mismatch(body, cabin, *, tolerance=1e-5):
+    """Return shared steering/pelvis bones whose bind poses differ."""
+    body_bones = getattr(body, 'bones_by_name', {})
+    cabin_bones = getattr(cabin, 'bones_by_name', {})
+    result = {}
+    for name in ('steering', 'PELVIS'):
+        src, dst = cabin_bones.get(name), body_bones.get(name)
+        if src is None or dst is None:
+            continue
+        dp = float(np.linalg.norm(np.subtract(src.pivot, dst.pivot)))
+        dq = float(np.max(np.abs(np.subtract(src.quat, dst.quat))))
+        if dp > tolerance or dq > tolerance:
+            result[name] = dict(pivot_delta_mm=round(dp * 1000, 3),
+                                quat_delta=round(dq, 6))
+    return result
+
+
 def bind_body_pose(data, cabin):
     """Keep race/body, hq/body and interior in the same bind space."""
     body = compiler.gt7_mdl4.parse_mdl4(data)

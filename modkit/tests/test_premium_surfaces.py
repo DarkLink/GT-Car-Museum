@@ -90,6 +90,23 @@ class PremiumSurfaces(unittest.TestCase):
         with self.assertRaises(ValueError):
             cockpit.validate_body_pose(model(result), cabin)
 
+    def test_pose_mismatch_reports_shared_bones(self):
+        from modkit.targets.gt7.cockpit import pose_mismatch
+        bone = lambda pivot, quat: SimpleNamespace(pivot=pivot, quat=quat)
+        cabin = SimpleNamespace(bones_by_name={
+            'steering': bone((.25, .5, -.125), (0., -1., 0., 0.)),
+            'PELVIS': bone((.2, .17, .07), (0., 0., 0., 1.)),
+        })
+        body = SimpleNamespace(bones_by_name={
+            'steering': bone((.25, .5, -.125), (0., -1., 0., 0.)),
+            'PELVIS': bone((.2, .17, .07), (0., 0., 0., 1.)),
+        })
+        self.assertEqual(pose_mismatch(body, cabin), {})
+        body.bones_by_name['steering'] = bone((.15, .46, -.83), (-.08, -.67, .1, .73))
+        bad = pose_mismatch(body, cabin)
+        self.assertEqual(set(bad), {'steering'})
+        self.assertGreater(bad['steering']['pivot_delta_mm'], 500)
+
     def test_sightline_rejects_hits_behind_either_endpoint(self):
         from modkit.targets.gt7.cockpit_sight import blocked
         eye = np.zeros(3)
