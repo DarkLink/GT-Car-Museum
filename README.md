@@ -13,9 +13,10 @@ configuration, generic reference pack loading, tests, and documentation.
 GT5 archive import is a separate external-tool boundary described below.
 
 The experimental [GT4 frontend](docs/reference/gt4.md) exports source
-archives, static assemblies and an experimental four-wheel target-import pilot
-(wheels, CAR5 info, ENGN audio and translated rows). Public GT4 vehicle
-admission and in-game verification are not yet part of the baseline.
+archives, static assemblies and an experimental four-wheel/single-front
+target-import pilot (wheels, CAR5 info, ENGN audio and translated rows),
+including the 1886 Daimler and Benz carriages. Public GT4 vehicle admission
+and in-game verification are not yet part of the baseline.
 
 > Status: v0.1.0 public-layer migration. License: GPL-2.0-only. Copyright
 > (C) 2026 DarkLink (https://github.com/DarkLink/).

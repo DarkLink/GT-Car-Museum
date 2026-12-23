@@ -273,9 +273,23 @@ def _apply_engine_references(ed, row, spec, vfs, audio_payloads, runtime=None):
         raise ValueError(f"Missing reference sound bank for {spec['ir_key']}; supply it from the local reference pack")
     if spec.get("independent_audio"):
         layout = engine_audio.compatible_layout(bank)
-    if any(ed.u32(r, 0x244) == bank for r in ed.rows) or any(
-        vfs_writer.mph_slot_index(vfs, p)[1] for p in engine_audio.bank_paths(bank)
-    ):
+    existing = [r for r in ed.rows if ed.u32(r, 0x244) == bank]
+    if existing:
+        owner = spec.get("shared_bank_owner")
+        owner_ok = bool(owner) and any(ed.get_str(r, 0x10) == owner for r in existing)
+        if not (spec.get("share_private_bank") and owner_ok
+                and not any(vfs_writer.mph_slot_index(vfs, p)[1]
+                            for p in engine_audio.bank_paths(bank))):
+            raise ValueError(f'GT5 audio bank {bank} is not vacant')
+        # Several source cars can share one sound number (for example the two
+        # 1886 GT4 carriages). Compile the bank once from the first car and
+        # reuse its payloads and layout for the named owner.
+        ed.set_u32(row, 0x244, bank)
+        return {'shift_rpm': rpm,
+                'sound_source': (spec.get('man') or {}).get('source_gen', 'gt5'),
+                'sound_bank_id': bank, 'layout_id': layout,
+                'shared_bank_owner': owner}
+    if any(vfs_writer.mph_slot_index(vfs, p)[1] for p in engine_audio.bank_paths(bank)):
         raise ValueError(f'GT5 audio bank {bank} is not vacant')
     payloads, report = engine_audio.compile_audio(vfs, spec['ir_dir'], layout, bank, runtime)
     ed.set_u32(row, 0x244, bank)

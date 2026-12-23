@@ -188,22 +188,31 @@ def wheel_specs(root):
     if 'gt4_raw' in phys:
         raw = phys['gt4_raw']
         car = raw.get('car') or {}
-        flags = int(car.get('GeneralFlags') or 0)
         result = []
         for name in ('FRONTTIRE', 'REARTIRE'):
             tire = (raw.get('tires', {}).get(name) or {}).get('tiresize') or {}
             code = int(tire.get('diameter') or 0)
+            fixed_wheel = False
             if 90 <= code <= 255:
                 rim = code / 10.0
-            elif 0 < code < 50 and flags & 12 == 12 and int(car.get('NoChangeWheel') or 0):
+            elif 0 < code < 50 and int(car.get('NoChangeWheel') or 0):
+                # Fixed-wheel GT4 cars encode the rim diameter directly in
+                # whole inches. The 1886 Daimler/Benz carriages use 34-45 inch
+                # spoked wheels whose overall diameter exceeds the native GT7
+                # road-car range; keep the source diameter in the float fields.
+                # GeneralFlags differs on these bodies (5 while CAR4 flags are
+                # 12), so gate the interpretation on NoChangeWheel here.
                 rim = float(code)
+                fixed_wheel = True
             else:
                 raise ValueError(f'Unresolved GT4 rim diameter code {code}')
             aspect = float(tire.get('flatness') or 0) * 5.0
             width = float(tire.get('width') or 0) * 5.0
             diameter = round(25.4 * rim + 0.02 * aspect * width, 2)
-            if not (rim.is_integer() and aspect > 0 and width > 0 and 400 <= diameter <= 1000):
-                raise ValueError('Unsupported GT4 TIRESIZE dimensions')
+            max_diameter = 1300.0 if fixed_wheel else 1000.0
+            if not (rim.is_integer() and aspect > 0 and width > 0
+                    and 400 <= diameter <= max_diameter):
+                raise ValueError(f'Unsupported GT4 TIRESIZE dimensions: {diameter} mm')
             result.append((rim, aspect, width, diameter))
         return result
     manifest = json.loads((root / 'source_inventory.json').read_text(encoding='utf-8'))
@@ -262,9 +271,17 @@ def make_wheel(editor, spec, widths):
         k = i * 4
         for off in (0x44, 0x4C):
             editor.set_u32(row, off + k, int(rim))
+        rim_width = widths.get(width)
+        if rim_width is None:
+            # Narrow veteran-car tires (50 mm section) have no native GT7
+            # candidate. Keep a deterministic source-derived rim width in
+            # inches and record the fallback instead of borrowing a wide tire.
+            rim_width = round(width / 25.4, 1)
+            spec.setdefault('wheel_width_fallbacks', []).append({
+                'axle': i, 'section_width_mm': width, 'rim_width_in': rim_width})
         # Keep optional fitments at stock dimensions. No alternative upgrades.
         for off in (0x60, 0x1C0, 0x210, 0x248):
-            struct.pack_into('<f', row, off + k, widths[width])
+            struct.pack_into('<f', row, off + k, rim_width)
         for off in (0x1E0, 0x218):
             editor.set_u32(row, off + k, 1)
             struct.pack_into('<f', row, off + 8 + k, rim)
@@ -366,19 +383,18 @@ def chassis_base(editor, spec, native_classes):
         if 'gt6_raw' in phys:
             raw = phys['gt6_raw']
             gt6_ch = raw.get('CHASSIS') or {}
-            kind = int((raw.get('GENERIC_CAR') or {}).get('Category') or 0)
             tire_width_rate = gt6_ch.get('TireWidthRate')
             gas_capacity = gt6_ch.get('GasCapacity')
             gen = 'GT6'
         else:
             raw = phys['gt4_raw']
             gt6_ch = (raw.get('parts') or {}).get('CHASSIS') or {}
-            kind = int((raw.get('car') or {}).get('Category') or 0)
             tire_width_rate = gt6_ch.get('TireWidthR')
             if tire_width_rate is None:
                 tire_width_rate = gt6_ch.get('TireWidthRate')
             gas_capacity = gt6_ch.get('GasCapacity')
             gen = 'GT4'
+        kind = _vehicle_kind(phys)
         if kind not in (0, 1, 2):
             raise ValueError(f'Unsupported {gen} vehicle category {kind}')
         row = bytearray(464)
@@ -429,9 +445,22 @@ def _vehicle_kind(phys) -> int:
         return cat
     if 'gt4_raw' in phys:
         cat = int((phys['gt4_raw'].get('car') or {}).get('Category') or 0)
-        if cat not in (0, 1, 2):
-            raise ValueError(f'Unsupported GT4 vehicle category {cat}')
-        return cat
+        resolved = phys.get('vehicle_category') or {}
+        if resolved.get('source_raw') == cat and resolved.get('target_kind') in (0, 1, 2):
+            if resolved.get('status') == 'special_to_road_fallback':
+                phys.setdefault('enum_audit', {})['vehicle_category'] = {
+                    'source': cat, 'target_kind': resolved['target_kind'],
+                    'status': resolved['status']}
+            return int(resolved['target_kind'])
+        if cat in (0, 1, 2):
+            return cat
+        if cat == 100:
+            # GT4 special/classic/novelty class; map to GT7 road class with
+            # an explicit audit entry for legacy IR without a resolution block.
+            phys.setdefault('enum_audit', {})['vehicle_category'] = {
+                'source': cat, 'target_kind': 0, 'status': 'special_to_road_fallback'}
+            return 0
+        raise ValueError(f'Unsupported GT4 vehicle category {cat}')
     return bytes.fromhex(phys['raw_tables_hex']['generic_car'])[41]
 
 
@@ -499,6 +528,14 @@ def vehicle_type(editor, phys):
     return row
 
 
+def _native_gear_rows(editor, count, gear_type=None):
+    rows = [r for r in editor.rows if editor.u32(r, 24) == 8000
+            and editor.u32(r, 32) == count]
+    if gear_type is not None:
+        rows = [r for r in rows if editor.u32(r, 28) == gear_type]
+    return rows
+
+
 def transmission(editor, gear):
     """Build a fresh GEAR row. Ratios, speeds and labels are written by the compiler."""
     if editor.row_size != 304:
@@ -506,22 +543,44 @@ def transmission(editor, gear):
     row = bytearray(304)
     if gear['auto_set']:
         return row
-    patterns = Counter(bytes(r[208:220]) for r in editor.rows
-                       if editor.u32(r, 24) == 8000 and editor.u32(r, 28) == 0
-                       and editor.u32(r, 32) == gear['gear_count'])
+    count = gear['gear_count']
+    source_type = gear.get('gear_type')
+    patterns = Counter(bytes(r[208:220]) for r in _native_gear_rows(editor, count, 0))
+    fallback = False
     if not patterns:
-        raise ValueError('No compatible GT7 manual shift pattern')
+        # GT4's 1- and 2-speed veteran cars (and some automatics) have no
+        # native type-0 manual gate row in GT7. Use the complete native row
+        # family with the same gear count, including its type, and record the
+        # substitution rather than inventing a gate tuple.
+        family = _native_gear_rows(editor, count)
+        patterns = Counter(bytes(r[208:220]) for r in family)
+        fallback = True
+    if not patterns:
+        raise ValueError('No compatible GT7 shift pattern')
     if 'raw_hex' not in gear:
-        if gear.get('gear_type') is not None:
-            editor.set_u32(row, 28, int(gear['gear_type']))
         sp = gear.get('shift_pattern')
         if isinstance(sp, (list, tuple)) and len(sp) == 3:
             row[208:220] = struct.pack('<3I', *(0xffffffff if (int(x) == 255 or int(x) < 0) else int(x) for x in sp))
         else:
             row[208:220] = patterns.most_common(1)[0][0]
+        if fallback:
+            chosen = bytes(row[208:220])
+            matching = [r for r in _native_gear_rows(editor, count)
+                        if bytes(r[208:220]) == chosen]
+            types = Counter(editor.u32(r, 28) for r in matching)
+            template_type = types.most_common(1)[0][0] if types else int(source_type or 0)
+            gear['gear_type'] = template_type
+            gear['shift_pattern_fallback'] = {
+                'source_type': source_type,
+                'target_type': template_type,
+                'pattern_u32': list(struct.unpack('<3I', chosen)),
+                'native_rows': len(matching),
+            }
+        if gear.get('gear_type') is not None:
+            editor.set_u32(row, 28, int(gear['gear_type']))
         return row
     raw = bytes.fromhex(gear['raw_hex'])
-    if len(raw) != 45 or raw[36] != gear['gear_count'] or raw[37]:
+    if len(raw) != 45 or raw[36] != count or raw[37]:
         raise ValueError('Unsupported source gear selector')
     # Preserve an explicit selector. If absent use the common GT7 shift pattern
     # among fixed manuals with this number of forward gears.

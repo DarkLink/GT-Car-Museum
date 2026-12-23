@@ -153,6 +153,17 @@ def target_physics(record: dict) -> dict:
     raw = dict(record)
     raw["tires"] = record.get("tire_links") or {}
     raw["default_parts"] = record.get("defaults") or {}
+    # GT4 categories 0/1/2 correspond to GT7 road/race/tuned classes.
+    # Category 100 is GT4's special/classic/novelty class (Tank Car, Model T,
+    # Midget, Daimler Motor Carriage, Benz Patent Motor Wagen); GT7 has no
+    # equivalent class, so map it to road with an explicit audit record.
+    category_raw = _int(car.get("Category"))
+    if category_raw in (0, 1, 2):
+        category_kind, category_status = category_raw, "mapped"
+    elif category_raw == 100:
+        category_kind, category_status = 0, "special_to_road_fallback"
+    else:
+        category_kind, category_status = None, "unresolved"
     return {
         "car_id": _int(car.get("RowId")),
         "orig_label": str(car.get("Label") or ""),
@@ -161,6 +172,11 @@ def target_physics(record: dict) -> dict:
         "price_cr": _int(car.get("Price")),
         "maker_id": _int(car.get("Maker")),
         "maker_code": None,
+        "vehicle_category": {
+            "source_raw": category_raw,
+            "target_kind": category_kind,
+            "status": category_status,
+        },
         "default_part_ids": {
             "2": _int(br.get("RowId")),
             "4": _int(su.get("RowId")),

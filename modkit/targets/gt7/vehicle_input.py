@@ -67,7 +67,11 @@ def load_vehicle(root, registry, *, gen: str = 'gt5'):
 def chassis_offsets(phys):
     ch = phys['chassis']
     wb, front, rear = [float(ch[k]) / 2000 for k in ('wheelbase_mm', 'tread_front_mm', 'tread_rear_mm')]
-    if not all(0 < x < float('inf') for x in (wb, front, rear)):
+    single_front = (ch.get('topology') == 'single_front'
+                    and int(ch.get('wheel_layout_raw', -1)) == 2)
+    if not (0 < wb < float('inf') and 0 < rear < float('inf')):
+        raise ValueError('Invalid GT5 wheelbase or track')
+    if not (front > 0 or (single_front and front == 0)):
         raise ValueError('Invalid GT5 wheelbase or track')
     return -wb, wb, front, rear
 

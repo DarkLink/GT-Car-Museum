@@ -10,6 +10,7 @@ import unittest
 import numpy as np
 from modkit.frontends.gt4.engn import PITCH_BASE, SOURCE_RATE, decode_layer, playback_rate, read_engn
 from modkit.frontends.gt4.target_physics import target_physics
+from modkit.targets.gt7.stock_import import _vehicle_kind, transmission
 
 
 def _frame(predictor_shift=0x12, flags=2, payload=b""):
@@ -201,6 +202,66 @@ class TestGt4TargetPhysics(unittest.TestCase):
         record["parts"]["SUSPENSION"]["stabilizerMAXF"] = 4
         with self.assertRaises(ValueError):
             target_physics(record)
+
+    def test_category_100_maps_to_road_with_audit(self):
+        record = _record()
+        record["car"]["Category"] = 100
+        phys = target_physics(record)
+        self.assertEqual(phys["vehicle_category"], {
+            "source_raw": 100, "target_kind": 0,
+            "status": "special_to_road_fallback"})
+        self.assertEqual(_vehicle_kind(phys), 0)
+        self.assertEqual(phys["enum_audit"]["vehicle_category"]["status"],
+                         "special_to_road_fallback")
+        record["car"]["Category"] = 101
+        self.assertEqual(target_physics(record)["vehicle_category"]["status"], "unresolved")
+        with self.assertRaisesRegex(ValueError, "category 101"):
+            _vehicle_kind(target_physics(record))
+
+
+class _GearEditor:
+    row_size = 304
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    @staticmethod
+    def u32(row, off):
+        return struct.unpack_from("<I", row, off)[0]
+
+    @staticmethod
+    def set_u32(row, off, value):
+        struct.pack_into("<I", row, off, value)
+
+
+class TestGt4GearTransmission(unittest.TestCase):
+    def _row(self, gear_type, count, pattern):
+        row = bytearray(304)
+        struct.pack_into("<III", row, 24, 8000, gear_type, count)
+        struct.pack_into("<3I", row, 208, *pattern)
+        return bytes(row)
+
+    def _gear(self, count):
+        return dict(gear_count=count, ratios=[1.31] * count, reverse_ratio=3.0,
+                    final_drive_min=5.92, final_drive_max=5.92, final_drive=5.92,
+                    auto_set=False, gear_type=0, shift_pattern=None)
+
+    def test_low_speed_car_falls_back_to_native_family(self):
+        editor = _GearEditor([self._row(4, 1, (0, 0, 4)),
+                              self._row(4, 2, (0, 0, 4)),
+                              self._row(0, 4, (1, 0xFFFFFFFF, 1))])
+        for count in (1, 2):
+            gear = self._gear(count)
+            row = transmission(editor, gear)
+            self.assertEqual(editor.u32(row, 28), 4)
+            self.assertEqual(struct.unpack_from("<3I", row, 208), (0, 0, 4))
+            self.assertEqual(gear["gear_type"], 4)
+            self.assertEqual(gear["shift_pattern_fallback"]["target_type"], 4)
+            self.assertEqual(gear["shift_pattern_fallback"]["source_type"], 0)
+        gear = self._gear(4)
+        row = transmission(editor, gear)
+        self.assertEqual(editor.u32(row, 28), 0)
+        self.assertNotIn("shift_pattern_fallback", gear)
 
 
 if __name__ == "__main__":

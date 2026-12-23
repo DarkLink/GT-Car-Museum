@@ -137,7 +137,23 @@ def _calibrate(label, phys, rows, stock, features):
     for i, axle in enumerate(('front', 'rear')):
         # Quarter-car approximation. Use the estimated unsprung mass per wheel.
         share = phys['chassis']['front_weight_pct'] / 100
-        mass = _d(ch, 56) * (share if not i else 1 - share) / 2 - _d(su, 0x2C8 + 8*i)
+        corner_mass = _d(ch, 56) * (share if not i else 1 - share) / 2
+        unsprung_off = 0x2C8 + 8 * i
+        unsprung = _d(su, unsprung_off)
+        # The regression was fitted on road cars down to roughly 700 kg. For
+        # lightweight veteran cars such as the 265-290 kg GT4 carriages its
+        # extrapolated unsprung mass can exceed the whole axle corner, leaving
+        # a non-physical negative sprung mass. Keep the estimated value when
+        # it is physical; otherwise cap it at 35% of the corner mass and record
+        # the clamp explicitly instead of hiding it.
+        if unsprung > corner_mass * 0.35:
+            clamped = round(corner_mass * 0.35, 3)
+            result.setdefault('unsprung_mass_clamps', []).append({
+                'axle': axle, 'estimated_kg': round(unsprung, 3),
+                'written_kg': clamped, 'corner_mass_kg': round(corner_mass, 3)})
+            unsprung = clamped
+            struct.pack_into('<d', su, unsprung_off, unsprung)
+        mass = corner_mass - unsprung
         if mass <= 0:
             raise ValueError(f'Invalid sprung mass for {label}')
         ratio = src[f'{axle}_motion_ratio']
@@ -216,8 +232,14 @@ def apply(specs, chassis, engine, drive, brake, suspension, performance):
         controls = _calibrate(k, spec['phys'], rows, stock, features)
         scores = {}
         for tire, values in zip(TIRES, results):
-            if not (0 < values[0] < 1.5 and values[4] > values[3] > 0 and values[9] > 40):
-                raise ValueError(f'Invalid performance estimate for {k} tire {tire}')
+            # The 40-unit lower sanity bound for response 9 was above the
+            # valid expectation for the 1 PS 1886 carriages (and training has
+            # slower outliers down to ~17). Keep positive ordering checks and
+            # a lower floor instead of rejecting very slow source cars.
+            if not (0 < values[0] < 1.5 and values[4] > values[3] > 0 and values[9] > 10):
+                raise ValueError(
+                    f'Invalid performance estimate for {k} tire {tire}: '
+                    f'values={[round(float(v), 5) for v in values]}')
             row = tires[k][tire]
             struct.pack_into('<21d', row, 32, *np.round(values, 7))
             row[0x70:0x78] = constant

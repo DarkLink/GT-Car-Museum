@@ -10,7 +10,9 @@ import tempfile
 import unittest
 
 from modkit.frontends.gt4.vehicle import _rgb_from_word, _variants
+from modkit.targets.gt7.gt4_vehicle import wheel_slot_map
 from modkit.targets.gt7.stock_import import wheel_specs
+from modkit.targets.gt7.vehicle_input import chassis_offsets
 
 
 class TestGt4TargetVehicle(unittest.TestCase):
@@ -55,3 +57,32 @@ class TestGt4TargetVehicle(unittest.TestCase):
             (root / "physics.json").write_text(json.dumps(bad), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "dimensions"):
                 wheel_specs(root)
+
+    def test_fixed_wheel_short_diameters_and_single_front_offsets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            front = dict(Label="sz306", flatness=16, diameter=26, width=10)
+            rear = dict(Label="sz307", flatness=16, diameter=41, width=10)
+            phys = dict(gt4_raw=dict(
+                car=dict(GeneralFlags=5, NoChangeWheel=1),
+                tires={"FRONTTIRE": {"tiresize": front},
+                       "REARTIRE": {"tiresize": rear}}),
+                chassis=dict(wheelbase_mm=1450, tread_front_mm=0, tread_rear_mm=1190,
+                             wheel_layout_raw=2, topology="single_front"))
+            (root / "physics.json").write_text(json.dumps(phys), encoding="utf-8")
+            self.assertEqual(wheel_specs(root),
+                             [(26.0, 80.0, 50.0, 740.4), (41.0, 80.0, 50.0, 1121.4)])
+            self.assertEqual(chassis_offsets(phys), (-0.725, 0.725, 0.0, 0.595))
+            bad = json.loads(json.dumps(phys))
+            bad["chassis"].update(topology="four_wheels", wheel_layout_raw=0)
+            with self.assertRaisesRegex(ValueError, "track"):
+                chassis_offsets(bad)
+
+    def test_wheel_slot_map_for_single_front(self):
+        hq_single = wheel_slot_map({0, 2, 3}, race=False)
+        race_single = wheel_slot_map({0, 2, 3}, race=True)
+        self.assertEqual(sorted(hq_single), [0, 1, 12, 13, 17, 18, 27, 29, 30])
+        self.assertEqual(sorted(race_single), [3, 8, 9, 20, 24, 25, 28, 32, 33])
+        self.assertEqual(len(wheel_slot_map({0, 1, 2, 3}, race=False)), 12)
+        with self.assertRaises(ValueError):
+            wheel_slot_map({0, 1}, race=False)

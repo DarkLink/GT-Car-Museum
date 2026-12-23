@@ -3,8 +3,9 @@
 **Experimental source · US retail v1.01 · GT4_US2560 · offline evidence**
 
 The GT4 frontend archives vehicle resources, exports source geometry for
-inspection, and has an experimental target-import exporter for four-wheel
-cars. It leaves GT7 allocations untouched. The reserved model prefix is `94`.
+inspection, and has an experimental target-import exporter for four-wheel and
+single-front cars. It leaves GT7 allocations untouched. The reserved model
+prefix is `94`.
 GT7 admission rejects the `gt4-inspection-1` partial bundles even when the
 caller omits the source generation. See [source-generation parity](../guides/source-generation-parity.md).
 
@@ -129,15 +130,26 @@ No generated probe can be admitted or deployed.
 directory from an inspection bundle, the extracted GT4 tree, and an SQLite
 export. Supply `--bundle`, `--source-root`, `--specdb`, `--cars`, `--ir-root`,
 a runtime pack, `GTPS2ModelTool` for the source brand logo, and a local
-`--brand-json` for display metadata. The exporter requires a four-wheel
-`WheelLayout=0` car.
+`--brand-json` for display metadata. The exporter accepts four-wheel
+`WheelLayout=0` cars (including paired-front geometry such as the Daimler
+Motor Carriage) and single-front `WheelLayout=2` cars with zero front tread
+(such as the Benz Patent Motor Wagen). Other topologies remain rejected.
 
 The target pilot currently translates:
 
 - `menu` body/tire/rim source geometry to `hq/body` and `hq/wheel`, and `lod`
   geometry to `race/body` and `race/wheel`, using the shared GT7 loose-model
   compiler and a 12-slot articulated wheel rig. The wheel atlas merges the
-  source rim and tire textures per corner.
+  source rim and tire textures per corner. A single-front source car supplies
+  corners 0/2/3 and populates nine live draws: the full front wheel uses the
+  front-left slot group at zero front track, the front-right group is
+  collapsed, and the two rear groups are normal. This is a target-layout
+  adaptation, not a native GT7 three-wheeler contract.
+- Fixed-wheel GT4 cars store whole-inch rim codes below 50. The two 1886
+  carriages use 34/45 inch (883.6/1173.0 mm overall) and 26/41 inch
+  (740.4/1121.4 mm). Their float dimensions are preserved even when the rear
+  diameter exceeds the 1000 mm native GT7 range; `manifest.json` records the
+  axles and an unresolved warning instead of clamping the source wheel.
 - CAR5 `info` bounds, axle Z, tire diameter, steering pose and the 25 GT4
   camera mounts. Mounts 0–24 map to the same indices; slot 2 reuses the chase
   mount, and slots 26–29/33 are derived for cockpit/rear/mirror views because
@@ -146,18 +158,41 @@ The target pilot currently translates:
 - GT4 ENGN `sound/engine/<id>` and `sound/normal0/<id>` layers as engine and
   exhaust loops. GT4 has no independent startup file; the startup one-shot is
   derived from the source idle layer and recorded as `gt4_engine_idle_excerpt`.
+  When multiple source cars share one sound number (the Daimler and Benz
+  carriages both use 57404), one private bank is compiled once and reused via
+  explicit `share_private_bank` / `shared_bank_owner` fields.
 - Source variation color words as little-endian RGB swatches, source names,
-  `car_pict` thumbnail, and a decoded `piece/tuner_logo/<maker>.img` brand
-  logo. The source has no long-form GT4 description, so the pilot uses a
-  derived one-line description and explicitly labels the car `[GT4]`.
+  thumbnail and a decoded `piece/tuner_logo/<maker>.img` brand logo. The
+  thumbnail prefers a visible `car_pict/0.png` and falls back to
+  `car_mini/0.png` when the large source image has blank alpha (as on the two
+  1886 carriages); `thumbnail_source` records the chosen file. For a
+  manufacturer already present in GT7 (Mercedes-Benz), the workspace stage
+  reuses the native `TUNER` / `EuropeBrand` rows and logos instead of creating
+  a duplicate brand. The source has no long-form GT4 description, so the pilot
+  uses a derived one-line description and explicitly labels the car `[GT4]`.
 
 Shared target branches accept `gt4_raw`: source FR/FF/4WD/MR/RR layouts,
 GT4 open differential types 102/110 as GT7 category 10000 type 0, existing
 fixed/adjustable 104/109 mappings, source suspension/brake/steering curves,
-native tire mapping (`gt4_cm` → `COMFORT_02_MEDIUM`, and equivalent family
-mappings), and source-driven wheels/engine/chassis/gearbox rows. A GT4 gear
-gate code is not a GT7 shift-pattern triplet; the pilot uses the most common
-native pattern for the gear count and records the unmapped source code.
+native tire mapping (`gt4_cm` → `COMFORT_02_MEDIUM`, `gt4_st` →
+`COMFORT_01_HARD`, and equivalent family mappings), and source-driven
+wheels/engine/chassis/gearbox rows. GT4 categories 0/1/2 map to GT7
+road/race/tuned classes; category 100 (special/classic/novelty, including the
+1886 carriages) maps to road class with an explicit `vehicle_category`
+fallback audit. A GT4 gear gate code is not a GT7 shift-pattern triplet; the
+pilot uses the most common native pattern for the gear count and records the
+unmapped source code. If no native type-0 pattern exists for a 1- or 2-speed
+car, it uses the complete native row family with the same count, including
+its type and pattern (Daimler 2-speed and Benz 1-speed use the type-4
+`(0,0,4)` family), and records `shift_pattern_fallback`. Narrow veteran-car
+tires with no native width candidate use `section_mm / 25.4` inches and record
+`wheel_width_fallbacks`.
+
+Target performance calibration is still an offline estimate. For vehicles
+below the ~700 kg road-car training range, the estimated unsprung mass is
+capped at 35% of corner mass and recorded in `unsprung_mass_clamps`; very slow
+cars use a relaxed response sanity floor. The resulting PP values for the
+1886 carriages are estimates only and must not be treated as verified.
 
 A pilot preview can be gated with `python -m modkit verify-preview <out-dir>`.
 Unlike GT5, GT4 is not yet wired into `load_vehicle`, the public batch or
@@ -168,9 +203,11 @@ tree.
 
 Unresolved for the pilot: body lamp channels and brake-light switching remain
 static, there is no source cockpit interior or meter, PP/driving values are
-offline estimates, source gear codes and 4WD `type4WD` values are not fully
-mapped, and Daimler/Benz wheel diameters or single-front topology exceed the
-current target wheel contract.
+offline estimates (especially for the 1886 carriages), single-front target
+slot/front-track mapping and fixed-wheel diameters above 1000 mm are
+experimental, category-100 and low-gear fallbacks are unproven in-game,
+source gear codes and 4WD `type4WD` values are not fully mapped, and public
+batch/registry integration is still pending.
 
 ## Evidence and tests
 

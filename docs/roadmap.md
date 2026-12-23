@@ -49,11 +49,13 @@
 ## Research — GT4 and future targets
 
 - [GT4 import](reference/gt4.md) covers source inventory, static poses,
-  loose MDL4 readback and an experimental four-wheel target pilot (wheel rigs,
-  CAR5 info, ENGN audio and translated rows). Next work includes source body
-  lamps/brake states, cockpit/meter and palette texture selection, remaining
-  tire/gear/4WD mappings, non-four-wheel layouts, then unified public
-  admission and in-game verification.
+  loose MDL4 readback and an experimental four-wheel/single-front target pilot
+  (wheel rigs, CAR5 info, ENGN audio and translated rows), including the 1886
+  Daimler and Benz carriages as experimental fixed-wheel/single-front imports.
+  Next work includes source body lamps/brake states, cockpit/meter and palette
+  texture selection, remaining tire/gear/4WD mappings, in-game validation of
+  single-front/oversized-wheel behavior, then unified public admission and
+  in-game verification.
 - Other games as **sources** → IR → GT7 target: source scope currently limited
   to GT generations; target scope currently limited to GT7. Additional targets
   require a TargetAdapter design and evidence.

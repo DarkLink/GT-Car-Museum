@@ -103,7 +103,10 @@ class WheelAtlas:
     def __init__(self, rim_path: Path, tire_path: Path, mounts) -> None:
         self.charts = InteriorAtlas(side=1024)
         self.images = {}
-        self.pieces = {corner: [] for corner in range(len(mounts))}
+        self.mounts = {m["corner"]: m for m in mounts}
+        if len(self.mounts) != len(mounts):
+            raise ValueError("Duplicate GT4 wheel corner mounts")
+        self.pieces = {corner: [] for corner in self.mounts}
         for kind, path in (("rim", rim_path), ("tire", tire_path)):
             for prim in _glb_primitives(path):
                 key = f"{kind}:{prim['source']}"
@@ -122,7 +125,9 @@ class WheelAtlas:
                     if not name.startswith("tire") or not name[4:].isdigit():
                         raise ValueError(f"Unexpected GT4 tire node {name!r}")
                     corner = int(name[4:])
-                    mount = next(m for m in mounts if m["corner"] == corner)
+                    if corner not in self.mounts:
+                        raise ValueError(f"GT4 tire node {name!r} has no matching mount")
+                    mount = self.mounts[corner]
                     sign = -1 if corner % 2 else 1
                     pos = prim["pos"].astype(float)
                     nrm = prim["nrm"].astype(float)
@@ -131,7 +136,7 @@ class WheelAtlas:
                     nrm[:, 0] *= sign
                     self.pieces[corner].append(
                         (key, (rel.astype("<f4"), nrm.astype("<f4"), prim["uv"], prim["idx"])))
-        if not all(self.pieces[c] for c in range(len(mounts))):
+        if not all(self.pieces[c] for c in self.pieces):
             raise ValueError("Incomplete GT4 wheel corners")
         self.image = self.charts.finish()
         self.rects = self.charts.rects
@@ -147,6 +152,21 @@ class WheelAtlas:
             )
 
 
+def wheel_slot_map(corners, race: bool) -> dict[int, int]:
+    """Map present physical corners to native wheel draw slots.
+
+    Four-wheel cars populate all four corner groups. A GT4 single-front car
+    supplies corners 0 (front centre), 2 and 3 (rear left/right); corner 1 is
+    left empty and its three front-right draws are collapsed.
+    """
+    corners = set(corners)
+    if corners not in ({0, 1, 2, 3}, {0, 2, 3}):
+        raise ValueError(f"Unsupported GT4 wheel corner set: {sorted(corners)}")
+    slots = WHEEL_SLOTS[bool(race)]
+    return {slot: corner for corner, group in enumerate(slots)
+            for slot in group if corner in corners}
+
+
 def compile_wheel_model(template: bytes, rim_path: Path, tire_path: Path, mounts,
                         suffix: str, resource: str) -> tuple[bytes, dict]:
     """Compile a full source rim+tire wheel into the native 12-slot wheel rig."""
@@ -155,8 +175,7 @@ def compile_wheel_model(template: bytes, rim_path: Path, tire_path: Path, mounts
     race = suffix == "race/wheel"
     atlas = WheelAtlas(rim_path, tire_path, mounts)
     model = gt7_mdl4.parse_mdl4(template, None)
-    slots = WHEEL_SLOTS[race]
-    live = {slot: corner for corner, group in enumerate(slots) for slot in group}
+    live = wheel_slot_map(atlas.corners, race)
     out = bytearray(template)
     for slot in range(model._mesh_cnt):
         if slot in live:
@@ -167,10 +186,18 @@ def compile_wheel_model(template: bytes, rim_path: Path, tire_path: Path, mounts
     out.extend(bytes(-len(out) % 256))
     struct.pack_into("<I", out, 12, len(out) - struct.unpack_from("<I", out, 8)[0])
     start = mdl4_builder.extract_shader_runtime(template)["old_gpu_code_start"]
-    raw, cleanup = compiler.retire_wheel_geometry(template, bytes(out), start)
+    if len(atlas.corners) == 4:
+        raw, cleanup = compiler.retire_wheel_geometry(template, bytes(out), start)
+    else:
+        # Single-front cars have nine live draws; the front-right group stays
+        # collapsed. The runtime still loads the same 12-slot model layout.
+        raw, cleanup = compiler._retire_wheel_buffers(template, bytes(out), start)
+        if sorted(cleanup["live"]) != sorted(live):
+            raise ValueError("Wrong single-front wheel slots")
     stats = dict(geometry_cleanup=cleanup,
                  triangles=sum(len(g[3]) // 3 for g in atlas.corners.values()),
-                 corners={str(c): len(g[3]) // 3 for c, g in atlas.corners.items()})
+                 corners={str(c): len(g[3]) // 3 for c, g in atlas.corners.items()},
+                 wheel_layout="single_front" if len(atlas.corners) == 3 else "four_wheels")
     data = wheel_surfaces.install_maps(bytearray(raw), model, atlas.image, race, stats)
     checked = single_vehicle.check_loose_model(data, stats, suffix, native=False)
     color = 6 if race else 4

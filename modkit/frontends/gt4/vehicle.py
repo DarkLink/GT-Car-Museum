@@ -103,13 +103,30 @@ def _audio(bundle: Path, record: dict, out: Path) -> tuple[list[str], dict]:
 
 
 def _thumbnail(bundle: Path, out: Path) -> str:
-    source = bundle / "media/car_pict/0.png"
-    if not source.is_file():
-        raise ValueError("Missing GT4 source car_pict image for thumbnail")
-    with Image.open(source) as im:
-        if im.format != "PNG":
-            raise ValueError("GT4 car_pict is not PNG")
-        vehicle = im.convert("RGBA")
+    # GT4's large car_pict is blank (alpha == 1) for some older/novelty cars.
+    # Prefer a visible car_pict, otherwise fall back to the smaller car_mini.
+    chosen = None
+    fallback = None
+    for rel in ("media/car_pict/0.png", "media/car_mini/0.png"):
+        source = bundle / rel
+        if not source.is_file():
+            continue
+        with Image.open(source) as im:
+            if im.format != "PNG":
+                raise ValueError(f"GT4 {rel} is not PNG")
+            vehicle = im.convert("RGBA")
+        alpha = np.asarray(vehicle)[:, :, 3]
+        visible = int((alpha > 16).sum())
+        if visible >= max(16, alpha.size // 200):
+            chosen = (rel, vehicle)
+            break
+        if fallback is None:
+            fallback = (rel, vehicle)
+    if chosen is None:
+        chosen = fallback
+    if chosen is None:
+        raise ValueError("Missing GT4 source car_pict/car_mini image for thumbnail")
+    source_rel, vehicle = chosen
     width, height = 1200, 776
     y = np.linspace(0.0, 1.0, height)[:, None]
     top, bottom = np.array([236, 239, 243], dtype=float), np.array([209, 216, 223], dtype=float)
@@ -124,7 +141,7 @@ def _thumbnail(bundle: Path, out: Path) -> str:
     target = out / "media/thumbnail_gt7_1200x776.png"
     target.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(target, format="PNG")
-    return "media/car_pict/0.png"
+    return source_rel
 
 
 def _brand(bundle: Path, source_root: Path, physics: dict, out: Path, tool: Path | None,
@@ -180,14 +197,15 @@ def export_target(bundle: Path, source_root: Path, db: Path, label: str, out: Pa
     source_root = Path(source_root).resolve(strict=True)
     label = identifier(label)
     manifest, physics, tiers = verified_input(bundle)
-    if physics.get("chassis", {}).get("topology") != "four_wheels":
-        raise ValueError("GT4 target import currently requires a four-wheel source chassis")
+    allowed_topologies = ("four_wheels", "single_front")
+    if physics.get("chassis", {}).get("topology") not in allowed_topologies:
+        raise ValueError("GT4 target import requires a four-wheel or single-front source chassis")
     record = read_record(db, label)
     if record["model_code"] != manifest["orig_model_code"]:
         raise ValueError("GT4 source database and inspection bundle disagree")
     physics = target_physics(record)
-    if physics["chassis"]["topology"] != "four_wheels":
-        raise ValueError("GT4 target import currently requires a four-wheel source chassis")
+    if physics["chassis"]["topology"] not in allowed_topologies:
+        raise ValueError("GT4 target import requires a four-wheel or single-front source chassis")
     out = Path(out)
     if out.exists():
         raise ValueError(f"Refusing to overwrite {out}")
@@ -206,11 +224,14 @@ def export_target(bundle: Path, source_root: Path, db: Path, label: str, out: Pa
         inventory = json.loads((bundle / "source_inventory.json").read_text(encoding="utf-8"))
         _write_json(out / "source_inventory.json", inventory)
         audio_files, audio_sources = _audio(bundle, record, out)
-        _thumbnail(bundle, out)
+        thumbnail_source = _thumbnail(bundle, out)
         brand = _brand(bundle, source_root, physics, out, model_tool, brand_json)
         models = {}
+        model_axles = None
         for tier in ("menu", "lod"):
             result = gt4_vehicle.compile_tier(bundle, physics, tier, runtime, out / "models" / tier)
+            if tier == "menu":
+                model_axles = result["assembly"]["axles"]
             result.pop("assembly", None)
             models[tier] = result
             for name in ("body.mdl4", "wheel.mdl4", "info"):
@@ -219,20 +240,38 @@ def export_target(bundle: Path, source_root: Path, db: Path, label: str, out: Pa
                     result[name] = _sha256(path)
         files = {p.relative_to(out).as_posix(): _sha256(p)
                  for p in sorted(out.rglob("*")) if p.is_file()}
+        topology = physics["chassis"]["topology"]
+        unresolved = [
+            "GT4 body lamp channels and brake-light switching remain static",
+            "No source cockpit interior; CAR5 cockpit cameras use the source in-car mount",
+            "GT7 driving physics/PP values remain offline estimates",
+        ]
+        if physics.get("vehicle_category", {}).get("status") == "special_to_road_fallback":
+            unresolved.append(
+                "GT4 category 100 (special/classic/novelty) mapped to GT7 road class; "
+                "no native GT7 equivalent class is proven")
+        if topology == "single_front":
+            unresolved.append(
+                "Single front wheel is represented by the GT7 front-left wheel slot at "
+                "zero front track; the front-right wheel slot is intentionally empty "
+                "and front physics uses two co-located contact points (experimental)")
+        if model_axles and any(a["radius"] * 2000 > 1000 for a in model_axles):
+            unresolved.append(
+                "GT4 fixed-wheel tire diameter exceeds the 1000 mm native GT7 range "
+                f"({[round(a['radius'] * 2000, 1) for a in model_axles]} mm); "
+                "source float dimensions are stored as experimental")
         target_manifest = dict(
             ir_version="gt4-target-1", source_gen="gt4", source_build=record["build"],
             museum_uid="gt4:" + label, orig_car_id=physics["car_id"], orig_label=label,
             orig_model_code=record["model_code"], export_status="target-import",
             admissible=True, source_manifest_sha256=_sha256(bundle / "manifest.json"),
             geometry_summary=manifest.get("geometry_summary"),
+            topology=topology, thumbnail_source=thumbnail_source,
+            axles=model_axles,
             audio_files=audio_files, audio_sources=audio_sources, brand=brand,
             models={tier: {k: v for k, v in r.items() if k != "assembly"} for tier, r in models.items()},
             variations=dict(count=variations["count"], default_status=variations["default_status"]),
-            unresolved=[
-                "GT4 body lamp channels and brake-light switching remain static",
-                "No source cockpit interior; CAR5 cockpit cameras use the source in-car mount",
-                "GT7 driving physics/PP values remain offline estimates",
-            ],
+            unresolved=unresolved,
             file_sha256=files,
         )
         _write_json(out / "manifest.json", target_manifest)
