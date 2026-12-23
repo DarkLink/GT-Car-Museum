@@ -38,7 +38,7 @@ def engine_lists(spec, mu, el, epl, tk=None):
     if 'gt6_raw' in spec['phys']:
         mu_raw = (spec['phys']['gt6_raw'].get('MUFFLER') or {})
         raw_kind = int(mu_raw.get('category') or 0)
-        kind = raw_kind if raw_kind in (0, 3) else 0
+        kind = raw_kind if 0 <= raw_kind <= 3 else 0
     else:
         shared = root.parents[1] / 'shared' / 'gt5' / manifest['patch_sha256']
         rows, labels = source_table(shared, 'MUFFLER')

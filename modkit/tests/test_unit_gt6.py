@@ -911,6 +911,14 @@ class TestGt6V2Regressions(unittest.TestCase):
             self.assertEqual(struct.unpack_from("<I", eng_na, 0x28)[0], 0xFFFFFFFF)
             self.assertEqual(struct.unpack_from("<I", parts_na, 0x64)[0], 0xFFFFFFFF)
 
+            spec_cat2 = {
+                "ir_dir": str(ir),
+                "label": "sample_cat2",
+                "phys": {"gt6_raw": {"MUFFLER": {"category": 2}, "TURBINEKIT": {}}},
+            }
+            stock_import.engine_lists(spec_cat2, mu, el, epl, tk=tk)
+            self.assertEqual(struct.unpack_from("<I", mu.rows[-1], 24)[0], 21002)
+
     def test_cabin_surface_matches_x2014_inner_tokens_without_exterior_false_positives(self) -> None:
         from modkit.targets.gt7 import surface_routes
 
