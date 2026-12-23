@@ -18,7 +18,7 @@ class Generation:
 GENERATIONS: dict[str, Generation] = {
     "gt5": Generation("Gran Turismo 5", "95", "gt5", "supported-source"),
     "gt7": Generation("Gran Turismo 7", "97", "gt7", "supported-target"),
-    "gt4": Generation("Gran Turismo 4", "94", "gt4", "planned-source"),
+    "gt4": Generation("Gran Turismo 4", "94", "gt4", "experimental-source"),
     "gt6": Generation("Gran Turismo 6", "96", "gt6", "experimental-source"),
 }
 

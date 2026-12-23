@@ -11,6 +11,15 @@ read as a claim that every feature passed on a single final build.
 
 ## Public layer limitations
 
+- **GT4 target pilot (experimental).** The [frontend](reference/gt4.md)
+  exports inspection bundles, static MDL4 snapshots, and an experimental
+  four-wheel target IR (`gt4-target-1`) with wheel rigs, CAR5 info, ENGN
+  audio loops and translated target rows. Source body lamps/brake lighting,
+  cockpit interior/meter, full palette texture selection, non-four-wheel
+  layouts, some tire/gear/4WD field mappings, and public batch/registry
+  integration remain unresolved. Inspection bundles still set
+  `admissible=false`; the pilot is not part of the verified v0.1.0 baseline
+  and has not been verified in-game by the public test suite.
 - **Plaintext outputs and public PVFS**: public `PVFS` is a new plaintext
   container; it is not the retail encrypted VFS and cannot be mounted in-game.
   The public tree cannot produce a game-loadable encrypted overlay or edit

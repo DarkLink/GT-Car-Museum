@@ -16,6 +16,8 @@ def read_json(path):
 def load_vehicle(root, registry, *, gen: str = 'gt5'):
     root = Path(root).resolve()
     manifest = read_json(root / 'manifest.json')
+    if gen == 'gt4' or manifest.get('source_gen') == 'gt4':
+        raise ValueError('Experimental GT4 source bundle is not admissible for GT7 vehicle compilation')
     uid = f'{gen}:{root.name}'
     allocation = registry[uid]
     if manifest['museum_uid'] != uid or manifest['ir_version'] != '1.0' or manifest['source_gen'] != gen:
@@ -91,7 +93,10 @@ def rear_differential(diff):
     kind = (diff['category'], rear['type_code'])
     # Category describes adjustability independently of the axle mechanism.
     # 34/35 same-label fixed 109 samples correspond to GT7 type 3.
-    mapping = {(1, 109): (10003, 3), (0, 109): (10000, 3), (0, 104): (10000, 4)}
+    mapping = {(1, 109): (10003, 3), (0, 109): (10000, 3), (0, 104): (10000, 4),
+               # GT4 open/non-LSD types carry zero triplets; GT7 open rows are
+               # category 10000 type 0 with the same zeroed parameters.
+               (0, 102): (10000, 0), (0, 110): (10000, 0)}
     if kind not in mapping:
         raise ValueError('rear differential')
     category, axle_type = mapping[kind]
@@ -112,7 +117,10 @@ def physics_gaps(phys):
         except ValueError as exc:
             gaps.append(str(exc))
     dt, br = phys.get('drivetrain', {}), phys.get('brake', {})
-    if dt.get('layout') != 3 or not 0 < dt.get('inertia', 0) <= 1:
+    layout = dt.get('layout')
+    names = {0: 'FR', 1: 'FF', 2: '4WD', 3: 'MR', 4: 'RR'}
+    if (layout not in names or not 0 < dt.get('inertia', 0) <= 1
+            or dt.get('layout_name', names.get(layout)) != names[layout]):
         gaps.append('drivetrain')
     if not 0 < br.get('rear_raw', 0) <= br.get('front_raw', 0) <= 255:
         gaps.append('brake')

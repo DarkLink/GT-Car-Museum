@@ -202,6 +202,12 @@ def bind(raw, root, level, stats, *, include_discs=False):
                 stats['discs'][tag]['draws'].append(slot)
         if live:
             raise ValueError('Missing wheel draw')
+    stats.update(source_tiles=tiles, reflection_ramps=ramps)
+    return install_maps(out, model, atlas, race, stats)
+
+
+def install_maps(out, model, atlas, race, stats):
+    raw = out
     color, normal = (6, 4) if race else (4, 2)
     report = {}
     for tid, image, srgb in ((color, atlas, True),
@@ -214,5 +220,5 @@ def bind(raw, root, level, stats, *, include_discs=False):
         report[str(tid)] = _append_bc7(out, model, tid, image, srgb=srgb)
     out.extend(bytes(-len(out)%256))
     struct.pack_into('<I', out, 12, len(out)-struct.unpack_from('<I', raw, 8)[0])
-    stats.update(wheel_maps=report, source_tiles=tiles, reflection_ramps=ramps, output_size=len(out))
+    stats.update(wheel_maps=report, output_size=len(out))
     return bytes(out)

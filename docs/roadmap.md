@@ -10,7 +10,7 @@
 - Verified offline against frozen predecessor baselines: deterministic payloads,
   IR, registry, shop JSON, localization patch, PVFS structure/readback; private
   companion container/RT05 re-golden checks recorded locally only.
-- Explicitly out of scope in public tree: encrypted container/RT05 I/O, live
+- The v0.1.0 release excluded encrypted container/RT05 I/O, live
   deployment, game assets, six-car narrative text, dedicated reference-data
   tables, reference packs, GT4/GT6 frontends, and non-GT7 targets. Documented
   exceptions: six-car labels/evidence matrix in `docs/known-issues.md` and
@@ -48,8 +48,12 @@
 
 ## Research — GT4 and future targets
 
-- GT4: placeholder only until ISO/volume sample evidence is verified; no format
-  claims before validation.
+- [GT4 import](reference/gt4.md) covers source inventory, static poses,
+  loose MDL4 readback and an experimental four-wheel target pilot (wheel rigs,
+  CAR5 info, ENGN audio and translated rows). Next work includes source body
+  lamps/brake states, cockpit/meter and palette texture selection, remaining
+  tire/gear/4WD mappings, non-four-wheel layouts, then unified public
+  admission and in-game verification.
 - Other games as **sources** → IR → GT7 target: source scope currently limited
   to GT generations; target scope currently limited to GT7. Additional targets
   require a TargetAdapter design and evidence.

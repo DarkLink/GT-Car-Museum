@@ -67,7 +67,72 @@ class TestGenerationTargetContracts(unittest.TestCase):
 
         self.assertTrue(_is_imported_label("sample_car__gt5"))
         self.assertTrue(_is_imported_label("sample_car__gt6"))
+        self.assertTrue(_is_imported_label("sample_car__gt4"))
         self.assertFalse(_is_imported_label("native_car"))
+
+    def test_gt4_audio_aliases_are_hash_checked(self) -> None:
+        import hashlib
+        from modkit.targets.gt7.engine_audio import _verify_gt4_audio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "audio").mkdir()
+            hashes = {}
+            for role, source in (("engine", "sound/engine/55201"),
+                                 ("exhaust", "sound/normal0/55201")):
+                data = role.encode("ascii")
+                path = root / "audio" / f"{role}.engn"
+                path.write_bytes(data)
+                hashes[f"audio/{role}.engn"] = hashlib.sha256(data).hexdigest()
+            manifest = {
+                "source_gen": "gt4",
+                "audio_files": ["sound/engine/55201", "sound/normal0/55201"],
+                "audio_sources": {
+                    role: {"source": source, "format": "ENGN",
+                           "sha256": hashes[f"audio/{role}.engn"]}
+                    for role, source in (("engine", "sound/engine/55201"),
+                                         ("exhaust", "sound/normal0/55201"))
+                },
+                "file_sha256": hashes,
+            }
+            self.assertEqual(set(_verify_gt4_audio(root, manifest, 55201)), {"audio/engine.engn",
+                                                                             "audio/exhaust.engn"})
+            manifest["audio_sources"]["engine"]["source"] = "sound/engine/12345"
+            with self.assertRaises(ValueError):
+                _verify_gt4_audio(root, manifest, 55201)
+
+    def test_gt4_fr_and_open_lsd_target_mapping(self) -> None:
+        import struct
+        from modkit.targets.gt7.stock_import import vehicle_type
+        from modkit.targets.gt7.vehicle_input import physics_gaps, rear_differential
+
+        keys = ("initial_torque", "acceleration", "braking")
+        zero = {k: [0, 0, 0] for k in keys}
+        for code in (102, 110):
+            diff = dict(category=0, front=dict(type_code=102, **zero),
+                        rear=dict(type_code=code, **zero))
+            self.assertEqual(rear_differential(diff), (10000, 0))
+
+        class Editor:
+            row_size = 48
+            def set_u32(self, row, off, value):
+                struct.pack_into("<I", row, off, value)
+
+        for layout, mid_engine in ((0, 0), (1, 0), (2, 0), (3, 1), (4, 0)):
+            phys = dict(drivetrain={"layout": layout},
+                        gt4_raw={"car": {"Category": 0}})
+            row = vehicle_type(Editor(), phys)
+            self.assertEqual(row[20], 1)
+            self.assertEqual(row[40], mid_engine)
+        phys = dict(chassis={"wheelbase_mm": 2500, "tread_front_mm": 1325, "tread_rear_mm": 1310},
+                    gear={"gear_count": 4, "ratios": [3.0, 2.0, 1.4, 1.0], "reverse_ratio": 3.5,
+                          "final_drive_min": 4.1, "final_drive": 4.1, "final_drive_max": 4.1,
+                          "auto_set": False},
+                    lsd=dict(category=0, front=dict(type_code=102, **zero),
+                             rear=dict(type_code=110, **zero)),
+                    drivetrain=dict(layout=0, layout_name="FR", inertia=0.1),
+                    brake=dict(front_raw=28, rear_raw=18))
+        self.assertEqual(physics_gaps(phys), [])
 
     def test_gt6_glb_preserves_material_identity_and_drops_extra_lods(self) -> None:
         materials = [{} for _ in range(38)]

@@ -1,0 +1,325 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 DarkLink (https://github.com/DarkLink/)
+"""Compile source-derived GT4 pilot models (body, wheel, CAR5 info).
+
+The GT4 frontend supplies source geometry and metadata; this module adapts
+those artifacts to the GT7 runtime layouts without borrowing GT7 geometry or
+vehicle data. Experimental until the complete public GT4 pipeline lands.
+"""
+
+from __future__ import annotations
+
+from io import BytesIO
+import json
+import math
+import struct
+from pathlib import Path
+import tempfile
+
+import numpy as np
+from PIL import Image
+
+from modkit.formats.gt7 import mdl4 as gt7_mdl4
+from modkit.frontends.gt4.assembly import Assembly, local_rims
+from modkit.targets.gt7 import mdl4_builder, mdl4_compiler as compiler, single_vehicle, wheel_surfaces
+from modkit.targets.gt7.source_surfaces import InteriorAtlas
+from modkit.targets.gt7.static_models import StaticAtlas, compile_snapshot, readback
+
+WHEEL_SLOTS = {
+    False: ((1, 0, 27), (7, 6, 28), (13, 12, 29), (18, 17, 30)),
+    True: ((8, 3, 9), (16, 11, 17), (24, 20, 25), (32, 28, 33)),
+}
+
+
+def _read_glb(path: Path):
+    raw = Path(path).read_bytes()
+    if raw[:4] != b"glTF" or struct.unpack_from("<I", raw, 8)[0] != len(raw):
+        raise ValueError(f"Invalid GLB container: {path}")
+    length, kind = struct.unpack_from("<I4s", raw, 12)
+    if kind != b"JSON":
+        raise ValueError(f"Missing GLB JSON chunk: {path}")
+    doc = json.loads(raw[20:20 + length])
+    pos = 20 + length
+    blen, bkind = struct.unpack_from("<I4s", raw, pos)
+    if bkind != b"BIN\x00":
+        raise ValueError(f"Missing GLB binary chunk: {path}")
+    return doc, raw[pos + 8:pos + 8 + blen]
+
+
+def glb_bounds(paths):
+    """Compute finite world-space bounds over all source GLB primitives."""
+    lows, highs = [], []
+    for path in paths:
+        doc, blob = _read_glb(path)
+        for mesh in doc.get("meshes", []):
+            for prim in mesh["primitives"]:
+                attrs = prim["attributes"]
+                acc = doc["accessors"][attrs["POSITION"]]
+                arr = np.asarray(compiler._read_accessor(doc, blob, attrs["POSITION"]), dtype="<f8")
+                if not np.isfinite(arr).all():
+                    raise ValueError(f"Non-finite source position in {path}")
+                lows.append(arr.min(0))
+                highs.append(arr.max(0))
+    if not lows:
+        raise ValueError("Empty GT4 source geometry")
+    return np.min(lows, axis=0).tolist(), np.max(highs, axis=0).tolist()
+
+
+def _glb_primitives(path: Path):
+    doc, blob = _read_glb(path)
+    for node in doc.get("nodes", []):
+        mesh = doc["meshes"][node["mesh"]]
+        for prim in mesh.get("primitives", []):
+            attrs = prim["attributes"]
+            pos = np.asarray(compiler._read_accessor(doc, blob, attrs["POSITION"]), dtype="<f4")
+            idx = np.asarray(compiler._read_accessor(doc, blob, prim["indices"]), dtype="<u4").reshape(-1)
+            if len(idx) < 3:
+                continue
+            if "NORMAL" in attrs:
+                nrm = np.asarray(compiler._read_accessor(doc, blob, attrs["NORMAL"]), dtype="<f4")
+            else:
+                nrm = compiler._compute_smooth_normals(pos, idx)
+            if "TEXCOORD_0" in attrs:
+                uv = np.asarray(compiler._read_accessor(doc, blob, attrs["TEXCOORD_0"]), dtype="<f4")
+            else:
+                uv = np.zeros((len(pos), 2), dtype="<f4")
+            mat = doc["materials"][prim["material"]]
+            tex = mat["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+            source = doc["textures"][tex]["source"]
+            image = doc["images"][source]["bufferView"]
+            view = doc["bufferViews"][image]
+            start = view.get("byteOffset", 0)
+            with Image.open(BytesIO(blob[start:start + view["byteLength"]])) as im:
+                if im.format != "PNG":
+                    raise ValueError("GT4 wheel texture is not a PNG")
+                rgba = im.convert("RGBA")
+            yield dict(node=node.get("name", ""), pos=pos, nrm=nrm, uv=uv, idx=idx,
+                       source=source, image=rgba, extras=prim.get("extras", {}))
+
+
+class WheelAtlas:
+    """Atlas the source rim and tire maps and localize each corner."""
+
+    def __init__(self, rim_path: Path, tire_path: Path, mounts) -> None:
+        self.charts = InteriorAtlas(side=1024)
+        self.images = {}
+        self.pieces = {corner: [] for corner in range(len(mounts))}
+        for kind, path in (("rim", rim_path), ("tire", tire_path)):
+            for prim in _glb_primitives(path):
+                key = f"{kind}:{prim['source']}"
+                geometry = (prim["pos"], prim["nrm"], prim["uv"], prim["idx"])
+                if key not in self.images:
+                    self.images[key] = prim["image"]
+                    self.charts.add(key, prim["image"], geometry)
+                if kind == "rim":
+                    callback = prim["extras"].get("wheel_callback")
+                    if callback is None:
+                        raise ValueError("GT4 rim primitive lacks wheel callback")
+                    for corner, local in local_rims(mounts, callback, geometry):
+                        self.pieces[corner].append((key, local))
+                else:
+                    name = prim["node"]
+                    if not name.startswith("tire") or not name[4:].isdigit():
+                        raise ValueError(f"Unexpected GT4 tire node {name!r}")
+                    corner = int(name[4:])
+                    mount = next(m for m in mounts if m["corner"] == corner)
+                    sign = -1 if corner % 2 else 1
+                    pos = prim["pos"].astype(float)
+                    nrm = prim["nrm"].astype(float)
+                    rel = pos - np.asarray(mount["position"], dtype=float)
+                    rel[:, 0] = rel[:, 0] * sign + mount["tire_width"] / 2
+                    nrm[:, 0] *= sign
+                    self.pieces[corner].append(
+                        (key, (rel.astype("<f4"), nrm.astype("<f4"), prim["uv"], prim["idx"])))
+        if not all(self.pieces[c] for c in range(len(mounts))):
+            raise ValueError("Incomplete GT4 wheel corners")
+        self.image = self.charts.finish()
+        self.rects = self.charts.rects
+        self.corners = {}
+        for corner, pieces in self.pieces.items():
+            mapped = [self.charts.map(key, geom) for key, geom in pieces]
+            offsets = np.cumsum([0] + [len(g[0]) for g in mapped[:-1]])
+            self.corners[corner] = (
+                np.concatenate([g[0] for g in mapped]).astype("<f4"),
+                np.concatenate([g[1] for g in mapped]).astype("<f4"),
+                np.concatenate([g[2] for g in mapped]).astype("<f4"),
+                np.concatenate([g[3] + np.uint32(off) for g, off in zip(mapped, offsets)]).astype("<u4"),
+            )
+
+
+def compile_wheel_model(template: bytes, rim_path: Path, tire_path: Path, mounts,
+                        suffix: str, resource: str) -> tuple[bytes, dict]:
+    """Compile a full source rim+tire wheel into the native 12-slot wheel rig."""
+    if suffix not in ("hq/wheel", "race/wheel"):
+        raise ValueError("Expected a wheel layout")
+    race = suffix == "race/wheel"
+    atlas = WheelAtlas(rim_path, tire_path, mounts)
+    model = gt7_mdl4.parse_mdl4(template, None)
+    slots = WHEEL_SLOTS[race]
+    live = {slot: corner for corner, group in enumerate(slots) for slot in group}
+    out = bytearray(template)
+    for slot in range(model._mesh_cnt):
+        if slot in live:
+            compiler._patch_mesh_entry_with_buffers(
+                out, model._mesh_tbl, slot, model.fvfs, *atlas.corners[live[slot]])
+        else:
+            compiler._collapse_mesh_ranges(out, model._mesh_tbl, slot)
+    out.extend(bytes(-len(out) % 256))
+    struct.pack_into("<I", out, 12, len(out) - struct.unpack_from("<I", out, 8)[0])
+    start = mdl4_builder.extract_shader_runtime(template)["old_gpu_code_start"]
+    raw, cleanup = compiler.retire_wheel_geometry(template, bytes(out), start)
+    stats = dict(geometry_cleanup=cleanup,
+                 triangles=sum(len(g[3]) // 3 for g in atlas.corners.values()),
+                 corners={str(c): len(g[3]) // 3 for c, g in atlas.corners.items()})
+    data = wheel_surfaces.install_maps(bytearray(raw), model, atlas.image, race, stats)
+    checked = single_vehicle.check_loose_model(data, stats, suffix, native=False)
+    color = 6 if race else 4
+    for tid, digest in stats["wheel_maps"].items():
+        from modkit.targets.gt7.surface_audit import _texture
+        _texture(checked, int(tid), digest, int(tid) == color)
+    for slot, corner in live.items():
+        mesh = checked.decode_mesh(slot)
+        pos, _, uv, idx = atlas.corners[corner]
+        if mesh is None or not np.array_equal(mesh.indices.ravel(), idx):
+            raise ValueError(f"GT4 wheel draw mismatch at {slot}")
+        if not np.allclose(mesh.positions, pos, atol=5e-4, rtol=0):
+            raise ValueError(f"GT4 wheel positions changed at {slot}")
+    stats["output_size"] = len(data)
+    return data, stats
+
+
+def compile_body_model(template: bytes, glb: Path, suffix: str, resource: str, axles) -> tuple[bytes, dict]:
+    data, stats = compile_snapshot(template, glb, suffix, resource, axles)
+    single_vehicle.check_loose_model(data, stats, suffix, native=True)
+    return data, stats
+
+
+def build_car5_info(template: bytes, car: dict, bounds, axles) -> bytes:
+    """Create CAR5 info from GT4 camera mounts, cockpit detail and axle data."""
+    if car.get("detail") is None or len(car["controls"]["cameras"]["mounts"]) != 25:
+        raise ValueError("GT4 CAR5 translation requires 25 camera mounts and cockpit detail")
+    buf = bytearray(template)
+    if buf[:4] != b"CAR5":
+        raise ValueError("Expected GT7 CAR5 template")
+    main = struct.unpack_from("<Q", buf, 0x10)[0]
+    bbox_n = struct.unpack_from("<Q", buf, 0x28)[0]
+    struct.pack_into("<6f", buf, bbox_n, *bounds)
+    count, axle_off = struct.unpack_from("<I4xQ", buf, main + 0x58)
+    for i in range(count):
+        az = struct.unpack_from("<f", buf, axle_off + i * 16 + 8)[0]
+        z = axles[0]["z"] if az < 0 else axles[1]["z"]
+        struct.pack_into("<f", buf, axle_off + i * 16 + 8, float(z))
+    struct.pack_into("<2f", buf, main + 0xA8, 2 * axles[0]["radius"], 2 * axles[1]["radius"])
+    cam_count, cam_off = struct.unpack_from("<I4xQ", buf, main + 0x78)
+    if cam_count < 34:
+        raise ValueError("Unexpected GT7 camera table")
+    rows = {}
+    for i, mount in enumerate(car["controls"]["cameras"]["mounts"]):
+        zoom = struct.unpack("<f", struct.pack("<I", mount["parameter_bits"]))[0]
+        rows[i] = (*mount["position"], *mount["rotation"], zoom)
+    # GT4 unused mounts 2/12/13: GT7 uses index 2 as an extra chase slot.
+    rows[2] = rows[1]
+    rows[12] = (0.0,) * 7
+    rows[13] = (0.0,) * 7
+    for i in range(25):
+        values = rows[i]
+        if i not in (12, 13) and not all(math.isfinite(v) for v in values[:6]):
+            raise ValueError(f"GT4 camera {i} is not finite")
+    rows[26] = rows[0]
+    rows[27] = (rows[0][0], rows[0][1], rows[0][2], rows[0][3], rows[0][4] + 180.0, rows[0][5], rows[0][6])
+    rows[28] = rows[3]
+    rows[29] = rows[4]
+    rows[33] = rows[0]
+    for i in range(25, 34):
+        rows.setdefault(i, (0.0,) * 7)
+    for i in range(25, 34):
+        if i not in (26, 27, 28, 29, 33):
+            rows[i] = (0.0,) * 7
+    for i, row in rows.items():
+        if i < cam_count:
+            struct.pack_into("<7f", buf, cam_off + i * 32, *(float(v) for v in row))
+    mirror_count, mirror_off = struct.unpack_from("<I4xQ", buf, main + 0x1A8)
+    if mirror_count:
+        if mirror_count != cam_count:
+            raise ValueError("Unexpected GT7 mirror camera table")
+        for i, row in rows.items():
+            struct.pack_into("<7f", buf, mirror_off + i * 40, *(float(v) for v in row))
+    dst = struct.unpack_from("<Q", buf, main + 0x98)[0]
+    if not (0 < dst <= len(buf) - 312):
+        raise ValueError("Missing GT7 driver block")
+    detail = car["detail"]
+    pose, controls, second = detail["pose"], detail["controls"], detail["second_seat"]
+    if len(pose) != 26 or len(controls) != 23 or len(second) != 3:
+        raise ValueError("Incomplete GT4 cockpit detail")
+    old_hip = np.array(struct.unpack_from("<3f", buf, dst + 0x34))
+    new_hip = np.array(pose[13:16])
+    delta = new_hip - old_hip
+    struct.pack_into("<26f", buf, dst, *pose)
+    struct.pack_into("<23f", buf, dst + 104, *controls)
+    struct.pack_into("<3f", buf, dst + 196, *second)
+    def translate(off):
+        xyz = np.array(struct.unpack_from("<3f", buf, off))
+        struct.pack_into("<3f", buf, off, *(xyz + delta))
+    for off in (dst + 0x120, dst + 0x12C):
+        translate(off)
+    def record(name):
+        at = buf.index(name + b"\0")
+        return buf.index(struct.pack("<Q", at))
+    translate(record(b"interior_driver") + 16)
+    seat = record(b"SEAT_BB")
+    if struct.unpack_from("<I", buf, seat + 8)[0] != 8:
+        raise ValueError("Unexpected GT7 seat box")
+    for i in range(8):
+        translate(seat + 12 + 12 * i)
+    def write_box(name, low, high):
+        ref = record(name)
+        if struct.unpack_from("<I", buf, ref + 8)[0] != 8:
+            raise ValueError(f"Unexpected GT7 box {name!r}")
+        for i in range(8):
+            corner = (high[0] if i & 1 else low[0],
+                      high[1] if i in (2, 3, 4, 5) else low[1],
+                      high[2] if i < 4 else low[2])
+            struct.pack_into("<3f", buf, ref + 12 + 12 * i, *corner)
+    write_box(b"BODY_BB", bounds[:3], bounds[3:])
+    center = np.array(pose[:3], dtype=float)
+    axis = np.array(pose[3:6], dtype=float)
+    length = np.linalg.norm(axis)
+    if not 0.5 < length < 1.5 or not 0.02 < pose[6] < 0.5:
+        raise ValueError("Unsupported GT4 steering pose")
+    axis = axis / length
+    extent = pose[6] * np.sqrt(np.maximum(0.0, 1.0 - axis ** 2))
+    write_box(b"STEERING_BB", center - extent, center + extent)
+    return bytes(buf)
+
+
+def compile_tier(root: Path, physics: dict, tier: str, runtime: dict, output: Path) -> dict:
+    """Assemble and compile one GT4 tier into loose GT7 resources."""
+    from modkit.frontends.gt4.assembly import verified_input
+    manifest, _, _ = verified_input(root)
+    if tier not in ("menu", "lod"):
+        raise ValueError("Only menu/lod GT4 tiers are compiled")
+    output.mkdir(parents=True, exist_ok=True)
+    body_glb, rim_glb, tire_glb = output / "body.glb", output / "rims.glb", output / "tires.glb"
+    assembly = Assembly(root, physics, tier).build(body_glb, rim_path=rim_glb)
+    body_suffix = "hq/body" if tier == "menu" else "race/body"
+    wheel_suffix = "hq/wheel" if tier == "menu" else "race/wheel"
+    body, bstats = compile_body_model(runtime[body_suffix], body_glb, body_suffix,
+                                      f"{root.name}/{tier}/{body_suffix}", assembly["axles"])
+    wheel, wstats = compile_wheel_model(runtime[wheel_suffix], rim_glb, tire_glb,
+                                        assembly["mounts"], wheel_suffix,
+                                        f"{root.name}/{tier}/{wheel_suffix}")
+    (output / "body.mdl4").write_bytes(body)
+    (output / "wheel.mdl4").write_bytes(wheel)
+    result = dict(tier=tier, layout=assembly["layout"], assembly=assembly,
+                  body=dict(stats=bstats, sha256=__import__("hashlib").sha256(body).hexdigest()),
+                  wheel=dict(stats=wstats, sha256=__import__("hashlib").sha256(wheel).hexdigest()))
+    if tier == "menu":
+        low, high = glb_bounds((body_glb, rim_glb, tire_glb))
+        bounds = [*low, *high]
+        source = (root / "source/car/menu" / physics["model_code"]).read_bytes()
+        from modkit.frontends.gt4.car4 import read_car4
+        car = read_car4(source)
+        info = build_car5_info(runtime["info"], car, bounds, assembly["axles"])
+        (output / "info").write_bytes(info)
+        result.update(bounds=bounds, info_sha256=__import__("hashlib").sha256(info).hexdigest())
+    return result

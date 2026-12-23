@@ -401,6 +401,15 @@ def load_glb_buckets(
             if len(idx) < 3:
                 continue
 
+            if materials_json_path is None and hasattr(atlas, 'prepared_draw'):
+                # Static assemblies carry final transforms and explicit local
+                # diffuse bindings. They require no name-based part routing.
+                if len(idx) != g['accessors'][prim['indices']]['count']:
+                    raise ValueError('Incomplete static triangle list')
+                geometry = atlas.prepared_draw(g, bin_data, prim, pos, idx)
+                buckets.setdefault('paint', []).append(geometry)
+                continue
+
             # Reposition origin-local GTM_SUSPENSION_{FL,FR,RL,RR} calipers/discs into the 4 wheel wells
             shift = _suspension_corner_offset(mname, pos, front_z, rear_z, half_tread_f, half_tread_r, hub_y)
             mirror_x = False
@@ -2203,6 +2212,13 @@ def compile_race_wheel_mdl4(template_race_wheel_bytes: bytes, wheel_glb_path: st
 
 
 def retire_wheel_geometry(template, compiled, shader_start):
+    cleaned, stats = _retire_wheel_buffers(template, compiled, shader_start)
+    if len(stats['live']) != 12:
+        raise ValueError('Expected twelve independent wheel draws')
+    return cleaned, stats
+
+
+def _retire_wheel_buffers(template, compiled, shader_start):
     """Blank only original wheel VB/IB spans after every live draw has moved."""
     original = gt7_mdl4.parse_mdl4(template, None)
     model = gt7_mdl4.parse_mdl4(compiled, None)
@@ -2235,8 +2251,6 @@ def retire_wheel_geometry(template, compiled, shader_start):
             live.append(i)
         else:
             raise ValueError('Live wheel draw still uses template storage')
-    if len(live) != 12:
-        raise ValueError('Expected twelve independent wheel draws')
     return bytes(out), {'live': live, 'retired_bytes': sum(retired), 'runtime_size': len(template)}
 
 

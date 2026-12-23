@@ -24,7 +24,8 @@ User-controlled local outputs (never committed)
 ```
 
 The target engine layer is intentionally limited to the GT7 public plaintext
-path in v0.1.0. GT4 remains a placeholder; GT6 frontend modules, IR export, and
+path in v0.1.0. GT4 supports [static model inspection](../reference/gt4.md).
+GT6 frontend modules, IR export, and
 shared target branches are present as experimental work, but the shared batch/
 compile orchestration is still GT5-centred. Non-GT7 targets are planned only.
 See [GT6 reference](../reference/gt6.md) and
@@ -37,6 +38,7 @@ See [GT6 reference](../reference/gt6.md) and
 | Configuration | `modkit/config.py`, `workspace.py`, `paths.py` | Layered config, workspace layout, safe output resolution, plaintext input helpers |
 | Formats | `modkit/formats/gt7/{vfs,vfs_writer,dmsb,mdl4,txs3,dmsb_writer,bc7,catalog}.py` | Plaintext PVFS container, DMSB/GPB, MDL4, TXS3, BC7/swizzle helpers, minimal catalog extraction |
 | GT5 frontend | `modkit/frontends/gt5/*` | PDIPFS/GT.VOL read helpers (external GTToolsSharp), SpecDB, MDL3, CAR5 BE, TXS3, paint, variations, IR export |
+| GT4 frontend (experimental) | `modkit/frontends/gt4/*` | ISO volume copies, extracted tree inventory, SQLite links, CAR4/MDLS/VIF and static assemblies |
 | GT6 frontend (experimental) | `modkit/frontends/gt6/*` | PDIPFS wrapper (external GTToolsSharp), read-only SQLite SpecDB, RT04 text, MDL3/body_s streams, texture extraction, IR export |
 | Registry | `modkit/registry/build_registry.py` | Cross-generation allocation ledger and SQLite/JSON summaries |
 | GT7 target | `modkit/targets/gt7/*` | Model/texture/audio compilation, thumbnails, DMSB edits, batch/volume assembly, single/six-car flows, audits |
@@ -78,6 +80,7 @@ mounting.
 
 **Experimental post-v0.1.0 work**
 
+- GT4 inspection export and loose static GT7 body compilation and readback.
 - GT6 frontend/IR export and GT6 branches in shared target helpers
   (`modkit/frontends/gt6/`, stock rows, lamps, glass/decal routing, split
   cockpit, meter, active wing/suspension, steering/tires). Synthetic tests
@@ -89,7 +92,7 @@ mounting.
   ledger-first workflows, pack-driven parameterization of remaining per-vehicle
   branches, deterministic improvements (relative IR paths, fixed zip
   timestamps, deterministic run IDs), GT6 pipeline unification and GT4
-  placeholder, non-GT7 targets.
+  target integration, non-GT7 targets.
 - Real game overlay deployment, encrypted container I/O, RT05 writing: never
   public features.
 

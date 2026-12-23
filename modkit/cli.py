@@ -43,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     for name, help_text in (
         ("registry", "build the cross-generation registry"),
-        ("ir", "export GT5 vehicles into IR bundles"),
+        ("ir", "export vehicle IR or experimental source bundles"),
         ("queue", "scan stock vehicles and write stock queue CSV"),
         ("batch", "prepare selected vehicles and optional plaintext PVFS preview"),
         ("single", "compile one vehicle's loose models"),
@@ -163,9 +163,12 @@ def main(argv: list[str] | None = None) -> int:
         elif cmd == "ir":
             if rest[:1] == ["export"]:
                 rest = rest[1:]
-            if "--gen" in rest and rest[rest.index("--gen") + 1 : rest.index("--gen") + 2] == ["gt6"]:
-                from .frontends.gt6.export_ir import main as target_main
-            elif any(arg == "--gen=gt6" for arg in rest):
+            selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+            selector.add_argument("--gen", choices=("gt4", "gt5", "gt6"), default="gt5")
+            generation = selector.parse_known_args(rest)[0].gen
+            if generation == "gt4":
+                from .frontends.gt4.export_ir import main as target_main
+            elif generation == "gt6":
                 from .frontends.gt6.export_ir import main as target_main
             else:
                 from .frontends.gt5.export_ir import main as target_main

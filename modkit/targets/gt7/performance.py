@@ -19,7 +19,7 @@ POSITIVE = (0, 1, 2, 3, 4, 9, 11, 13, 14, 15, 16, 17)
 
 def _is_imported_label(label: str) -> bool:
     """True for target labels belonging to an imported source generation."""
-    return '__gt5' in label or '__gt6' in label
+    return '__gt5' in label or '__gt6' in label or '__gt4' in label
 
 
 def _base(table):

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (C) 2026 DarkLink (https://github.com/DarkLink/)
-"""Compile one verified GT5 IR package to loose GT7 models. Never writes a game overlay."""
+"""Compile verified inputs to loose GT7 models. Never writes a game overlay."""
 import argparse
 import hashlib
 import json
@@ -314,6 +314,59 @@ def solid_palette(root, level, slots):
     return result
 
 
+def compile_loose_body(source, inputs, atlas, hq):
+    """Use the same HQ/race writers for loose models of every source."""
+    if hq:
+        data, stats = compiler.compile_body_mdl4(source, *inputs, collapse_interior=True, atlas=atlas)
+    else:
+        data, stats = compiler.compile_race_body_mdl4(source, *inputs, suppress_race_patches=True, atlas=atlas, offline_preview=True)
+    return data, stats
+
+
+def finish_loose_body(source, data, stats, start, resource, *, hq, runtime, native, panel_slots, root):
+    """Retire template ranges and streaming resources before surface checks."""
+    if runtime:
+        if native and root is not None:
+            stats['proxy_ceiling'] = min(row[3] for row in wheel_specs(root)) / 2000.
+        data = compiler.build_body_proxies(data, stats, hq, root=root)
+    data, stats['geometry_cleanup'] = compiler.retire_body_geometry(
+        source, data, start, hq=hq, repack=native and not hq)
+    # install_factory_rows reclaims the original p150 target spans.
+    if runtime and not panel_slots:
+        data, stats['live_materials'] = compiler.retain_live_bindings(data, stats)
+    data, stream = compiler.retire_body_streams(data, resource, hq=hq)
+    stats.update(stream)
+    return data
+
+
+def check_loose_model(data, stats, suffix, *, native):
+    """Read back final relocated meshes and bindings, including the race lamps."""
+    model = compiler.gt7_mdl4.parse_mdl4(data, None)
+    if model.img_sep or model.mesh_sep:
+        raise ValueError('Unexpected external resource')
+    for i in stats['geometry_cleanup']['live']:
+        if suffix.endswith('/body'):
+            ptr, = struct.unpack_from('<Q', data, model._mesh_tbl + i*128 + 112)
+            nv, _, ni, _, _, size = struct.unpack_from('<6I', data, ptr)
+            if nv > 65535 or size != ni*2:
+                raise ValueError(f'Expected 16-bit body draw {suffix}/{i}')
+        mesh = model.decode_mesh(i)
+        if mesh is None or not np.isfinite(mesh.positions).all() or mesh.indices.max() >= len(mesh.positions):
+            raise ValueError(f'Invalid {suffix} mesh {i}')
+    if suffix == 'race/body':
+        from modkit.targets.gt7.surface_audit import lamps
+        lamps(model, stats, race=True)
+        if native:
+            for key in ('diffuse_atlas', 'ground_shadow'):
+                image = stats[key]
+                off, size, *_ = model.txs3.img_entries[image['slot']]
+                if hashlib.sha256(data[off:off+size]).hexdigest() != image['bc7_sha256']:
+                    raise ValueError(f'Changed race image after relocation: {key}')
+        stats['output_size'] = len(data)
+        stats['over_project_budget'] = len(data) >= compiler.PROJECT_RACE_BODY_BUDGET
+    return model
+
+
 def compile_models(spec, index, vfs, runtime=None, *, suffixes=None):
     root = Path(spec['ir_dir'])
     geom = root / 'geometry'
@@ -338,10 +391,7 @@ def compile_models(spec, index, vfs, runtime=None, *, suffixes=None):
                 atlas.native_lod = native
                 atlas.short_indices = True
                 atlas.window_glass = hq
-                if hq:
-                    data, stats = compiler.compile_body_mdl4(source, *inputs, collapse_interior=True, atlas=atlas)
-                else:
-                    data, stats = compiler.compile_race_body_mdl4(source, *inputs, suppress_race_patches=True, atlas=atlas, offline_preview=True)
+                data, stats = compile_loose_body(source, inputs, atlas, hq)
                 if native:
                     stats['native_lod'] = dict(source=paint['source_sha256'], triangles=details['triangles_total'],
                                                base_channels=details['base_channels'], periods=atlas.periods,
@@ -352,17 +402,8 @@ def compile_models(spec, index, vfs, runtime=None, *, suffixes=None):
             stats['paint_groups'] = paint.get('groups', [])
             stats['deferred_windows'] = sorted(atlas.deferred_windows)
             stats['deferred_ramps_as_diffuse'] = atlas.deferred
-            if runtime:
-                if native:
-                    stats['proxy_ceiling'] = min(row[3] for row in wheel_specs(root)) / 2000.
-                data = compiler.build_body_proxies(data, stats, hq, root=root)
-            data, stats['geometry_cleanup'] = compiler.retire_body_geometry(
-                source, data, start, hq=hq, repack=native and not hq)
-            # install_factory_rows reclaims the original p150 target spans.
-            if runtime and not panel_slots:
-                data, stats['live_materials'] = compiler.retain_live_bindings(data, stats)
-            data, stream = compiler.retire_body_streams(data, spec['label'] + '/' + suffix, hq=hq)
-            stats.update(stream)
+            data = finish_loose_body(source, data, stats, start, spec['label'] + '/' + suffix,
+                                     hq=hq, runtime=runtime, native=native, panel_slots=panel_slots, root=root)
             if panel_slots:
                 colors = solid_palette(root,suffix.split('/')[0],panel_slots)
                 data = compiler.install_factory_rows(data,stats,colors,hq)
@@ -381,29 +422,7 @@ def compile_models(spec, index, vfs, runtime=None, *, suffixes=None):
         if runtime and suffix.endswith('/wheel'):
             from modkit.targets.gt7.wheel_surfaces import bind
             data = bind(data, root, suffix.split('/')[0], stats, include_discs=True)
-        model = compiler.gt7_mdl4.parse_mdl4(data, None)
-        if model.img_sep or model.mesh_sep:
-            raise ValueError('Unexpected external resource')
-        for i in stats['geometry_cleanup']['live']:
-            if suffix.endswith('/body'):
-                ptr, = struct.unpack_from('<Q', data, model._mesh_tbl + i*128 + 112)
-                nv, _, ni, _, _, size = struct.unpack_from('<6I', data, ptr)
-                if nv > 65535 or size != ni*2:
-                    raise ValueError(f'Expected 16-bit body draw {suffix}/{i}')
-            mesh = model.decode_mesh(i)
-            if mesh is None or not np.isfinite(mesh.positions).all() or mesh.indices.max() >= len(mesh.positions):
-                raise ValueError(f'Invalid {suffix} mesh {i}')
-        if suffix == 'race/body':
-            from modkit.targets.gt7.surface_audit import lamps
-            lamps(model, stats, race=True)
-            if native:
-                for key in ('diffuse_atlas', 'ground_shadow'):
-                    image = stats[key]
-                    off, size, *_ = model.txs3.img_entries[image['slot']]
-                    if hashlib.sha256(data[off:off+size]).hexdigest() != image['bc7_sha256']:
-                        raise ValueError(f'Changed race image after relocation: {key}')
-            stats['output_size'] = len(data)
-            stats['over_project_budget'] = len(data) >= compiler.PROJECT_RACE_BODY_BUDGET
+        check_loose_model(data, stats, suffix, native=native if suffix.endswith('/body') else False)
         yield suffix, data, stats
 
 
@@ -416,11 +435,25 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('ir', type=Path)
     parser.add_argument('--color', type=int)
+    parser.add_argument('--static-source', choices=['gt4'],
+                        help='compile experimental static assemblies only, without vehicle allocation')
+    parser.add_argument('--split-parts', action='store_true', help='probe separate body, wheel and CAR5 resources')
     parser.add_argument('--runtime-pack', type=Path)
     parser.add_argument('--plaintext-archive', type=Path,
                         help='plaintext PVFS input when --runtime-pack is not used')
     parser.add_argument('--out', type=Path, help='output directory')
     args = parser.parse_args(argv)
+    if args.split_parts and not args.static_source:
+        parser.error('--split-parts requires --static-source')
+    if args.static_source:
+        from modkit.targets.gt7.static_models import build_static
+        runtime = args.runtime_pack or cfg.runtime.pack
+        if not args.out or not runtime or args.color is not None or (args.plaintext_archive and not args.split_parts):
+            parser.error('Use --out and a runtime pack without --color. Table probes require --split-parts.')
+        tables = open_plaintext_vfs(cfg, args.plaintext_archive) if args.plaintext_archive else None
+        build_static(args.ir, args.out, runtime, cfg, parts=args.split_parts, table_vfs=tables)
+        print('Static inspection only, no vehicle allocation:', args.out)
+        return
     registry = json.loads((cfg.registry.dir / 'id_allocations.json').read_text(encoding='utf-8'))
     spec = load_vehicle(args.ir, registry)
     index = spec['default_color'] if args.color is None else args.color

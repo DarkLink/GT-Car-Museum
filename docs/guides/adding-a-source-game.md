@@ -1,11 +1,11 @@
 # Adding a source game
 
-`Status: living guide · Applies to: GT5 (reference), GT6 (experimental), GT4 (placeholder)`
+`Status: living guide · Applies to: GT5 (reference), GT6 and GT4 (experimental)`
 
 The project direction is **source game → IR → target adapter**. GT7 is the only
 target; GT5 is the reference source implementation; GT6 frontend, IR export,
-and shared target branches are present as an experimental second source; GT4
-remains a research placeholder. Read
+and shared target branches are present as an experimental second source.
+GT4 has an experimental source inspection frontend. Read
 [source-generation parity](source-generation-parity.md) before changing or
 extending a source.
 
@@ -14,7 +14,7 @@ extending a source.
 `modkit/generations.py` records generation names, model-code prefixes, and
 status. GT5 (`95`) is the supported reference source, GT7 (`97`) is the target,
 GT6 (`96`) is registered as an `experimental-source` (frontend/IR work exists;
-end-to-end integration is incomplete), and GT4 (`94`) is a planned source. Do
+end-to-end integration is incomplete), and GT4 (`94`) is an experimental source. Do
 not reuse a prefix from another generation when allocating target model codes.
 Only promote a generation to `supported-source` once the public contract in
 [source-generation parity](source-generation-parity.md) passes end to end.
@@ -58,11 +58,12 @@ change as incomplete until it passes the shared target invariants, has final
 artifact readback and cross-table tests, and updates the matrix and status
 docs. See the [GT6 reference](../reference/gt6.md) for the current scope.
 
-## GT4 notes (planned research)
+## GT4 notes (experimental)
 
-Only an ISO is available; no verified export pipeline exists. v0.1.0 provides
-only a status/placeholder reference page. Do not document unverified format
-details as facts.
+The [GT4 frontend](../reference/gt4.md) consumes extracted volume files and a
+matching read-only SQLite export. Inspection bundles can yield standalone
+static MDL4 snapshots. Target allocation, active-state conversion, vehicle
+admission and final vehicle readback remain open.
 
 ## Target adapter contract (planned)
 

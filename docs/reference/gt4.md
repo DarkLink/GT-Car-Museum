@@ -1,30 +1,212 @@
-# GT4 reference (placeholder)
+# GT4 source inspection
 
-`Status: placeholder · No verified implementation`
+**Experimental source · US retail v1.01 · GT4_US2560 · offline evidence**
 
-Gran Turismo 4 is a possible future source generation. Only a local ISO was
-available for research; no verified extraction/conversion pipeline exists.
-This page intentionally makes **no format claims** for GT4 data structures,
-compression, models, textures, audio, or databases until they are verified
-against samples you own or are authorized to use and documented with evidence.
+The GT4 frontend archives vehicle resources, exports source geometry for
+inspection, and has an experimental target-import exporter for four-wheel
+cars. It leaves GT7 allocations untouched. The reserved model prefix is `94`.
+GT7 admission rejects the `gt4-inspection-1` partial bundles even when the
+caller omits the source generation. See [source-generation parity](../guides/source-generation-parity.md).
 
-## Current state
+## Reproduce an export
 
-| Area | Status |
+Use your own authorized copy, an external workspace and trusted user-supplied
+tools. The commands below use PowerShell. Replace the placeholders with local
+values. The volume directory and each output vehicle directory must be new.
+An existing extracted tree and matching SQLite export can be used directly.
+
+```powershell
+python -m modkit.frontends.gt4.disc --iso "<disc.iso>" --out "<volumes>"
+GT4FS extract -r "<volumes>/GT4.VOL" -o "<extracted>"
+GT4FS extract -r "<volumes>/GT4L1.VOL" -o "<layer1>"
+GTSpecDB.Sqlite export -i "<extracted>/specdb/GT4_US2560" -o "<database.sqlite>"
+
+python -m modkit ir export --gen gt4 --source-root "<extracted>" `
+  --specdb "<database.sqlite>" --model-tool "<GTPS2ModelTool.exe>" `
+  --ir-root "<inspection-root>" --cars "<GENERIC_CAR label>"
+```
+
+The disc reader checks the two ISO9660 directories independently and copies
+only their named volume extents. On the tested disc the vehicle tree lives
+on the first layer. The second contains movies. Keep the layers separate.
+**Never point the inspection root at a production IR root.**
+
+Use `SELECT RowId, Label, Year FROM GENERIC_CAR ORDER BY Year, RowId` on the
+SQLite export to find source labels. Supply multiple labels after `--cars`
+to process a group. Omit `--model-tool` for geometry and metadata only.
+The model tool runs on temporary copies. It supplies decoded PNGs and a
+separate command report. Its OBJ mesh selection does not drive geometry.
+
+## What to inspect
+
+| Output | Evidence and limits |
 | --- | --- |
-| Generation table entry | `gt4` prefix `94` reserved in `modkit/generations.py` |
-| Source frontend | Not implemented; no placeholder module in v0.1.0 |
-| IR export | Not implemented |
-| Tests/fixtures | None |
+| `manifest.json` | `gt4-inspection-1`, source identity, file hashes, measured coverage, conversion issues and `admissible=false` |
+| `source/`, `source_inventory.json` | Copied SQLite snapshot, source tables, CARS links, CAR4, patches, external wheel and tire candidates, audio candidates, images and absent paths. Files are hashed before and after copying. |
+| `physics.json` | Selected measurements and gear ratios plus the original stock rows. Track and width use RACINGMODIFY. Wheel layout and a zero front track are retained. Torque points keep their raw values. |
+| `variations.json`, `localization.json` | Same-ID variant rows keep source order and VarOrder. Missing name rows stay null. Default palette selection is unresolved. |
+| `geometry/<tier>/<role>.glb` | Source shape table with indexed primitives for each VIF packet, native model and LOD views, and an all-shapes scene. Coordinates are local to the source draw. |
+| `geometry/materials.json` | Material and texture tables, per-model render programs, branch targets, shape hints, unresolved counts and offsets into the archived CAR4 |
+| `textures/`, `media/` | Optional per-color and per-slot Tex1 PNGs and separate source UI images |
 
-## Research principles
+Start with `geometry/menu/body.glb`. The `menu`, `lod` and optional `open`
+directories keep separate model sets. The wheel, tire and driver sets remain
+separate from the body. A scene can contain mutually exclusive parts, local
+transforms and multiple passes. Its shape count includes inactive shapes.
+Treat GLB materials as inspection aids. Only unambiguous local slots can bind
+color-bank zero images. A texture present in the archive does not establish
+its active palette, sampler, alpha or light state.
 
-- Archive locatable source resources losslessly before any conversion.
-- Distinguish read-only parsing, offline readback, in-game verification, and
-  hypothesis.
-- Record unknown/unresolved data and missing evidence rather than guessing.
-- Do not publish game assets, extracted content, keys, or local paths.
-- When implementation starts, carry forward the GT5 invariants through
-  [source-generation parity](../guides/source-generation-parity.md).
+## Compile a static model
 
-See [roadmap](../roadmap.md) and [adding a source game](../guides/adding-a-source-game.md).
+Supply a fresh output directory, a textured inspection bundle and a local
+runtime pack bound to the configured GT7 version. Use a separate output
+directory for each vehicle. The runtime pack can also come from the local
+configuration.
+
+```powershell
+python -m modkit single "<inspection-root>/<label>" --static-source gt4 `
+  --runtime-pack "<runtime.zip>" --out "<static-root>/<label>"
+```
+
+Each available tier produces `assembled.glb` and `static.mdl4`. The GLB
+keeps named parts in a common coordinate system. The MDL4 contains one
+textured, fixed-pose body including the wheels, plus auxiliary geometry.
+`menu` uses the shared HQ layout. `lod` and `open` are independent
+snapshots using the race layout. The `open` tier can share visible geometry
+with `lod`. The GLB and MDL4 names are for inspection. They do not provide
+an admissible vehicle, an articulated wheel file or a VFS manifest.
+
+The pose uses model zero, first branches, first vertex bank and color bank
+zero. Matrix operations follow the [PS2 command reference](https://github.com/Nenkai/GT-File-Specifications-Documentation/blob/master/Formats/Shared/ModelSetupCommands.bt).
+Wheel callbacks place axle-local draws including paired front rims and
+single-front layouts. Per-axle measurements, unresolved VM instructions,
+selected branches and omitted passes are recorded in `report.json`.
+The static interpretation of short rim diameter codes as whole inches on
+fixed-wheel models is provisional. The shared tire section maps between
+the rim and tread radii. Vehicle physics and the archived rows stay unchanged.
+
+Only locally textured triangles enter the diffuse pass. The original shape
+table is retained separately. Static quad cutouts omit fully transparent
+texels where the recorded state permits it, including an explicit count for
+unknown initial state. This approximation can increase triangle counts.
+Source modulation, exact blending, external reflections and wheel face
+textures, light states and runtime motion are unresolved. Missing or zero
+normals use the existing smooth-normal rule in the target mesh.
+
+The loose-model checks cover geometry retirement, indices, finite attributes,
+texture bindings, the ground mask and race budget reporting. Disk readback
+compares the visible draw against the assembly, including UVs and packed
+normals, and decodes the relocated BC7 atlas. The normal registry, admission
+and final vehicle checks still reject partial bundles.
+
+## Inspect separate resources
+
+```powershell
+python -m modkit single "<inspection-root>/<label>" --static-source gt4 --split-parts `
+  --runtime-pack "<runtime.zip>" --plaintext-archive "<input.pvfs>" --out "<parts-root>/<label>"
+```
+
+Each tier writes body, rim and tire GLBs in assembly space. Only the body
+and rims become separate MDL4 files. Rim positions are relative to the outer
+tire edge with inward-positive X. Shared front callbacks require disconnected
+halves. A single front produces nine active draws in a four-corner program,
+with the second front disabled. This tests geometry only. The production
+wheel contract still requires twelve draws. Race blur uses the neutral pose.
+CAR5 readback covers full menu bounds, axle Z and front diameter. Remaining
+template fields, including camera and driver data, are unverified.
+
+The optional plaintext input supplies table layouts for four single-row
+numeric probes. They contain no allocated IDs or links. Unwritten columns
+are undefined. The engine sample interpretation uses 100 RPM and 0.01 kgf·m
+units for unscaled curves and remains provisional. Width candidates and
+diameter range checks flag unsupported tire sizes without changing them.
+No generated probe can be admitted or deployed.
+
+## Target import pilot
+
+`python -m modkit.frontends.gt4.vehicle` builds a separate `gt4-target-1`
+directory from an inspection bundle, the extracted GT4 tree, and an SQLite
+export. Supply `--bundle`, `--source-root`, `--specdb`, `--cars`, `--ir-root`,
+a runtime pack, `GTPS2ModelTool` for the source brand logo, and a local
+`--brand-json` for display metadata. The exporter requires a four-wheel
+`WheelLayout=0` car.
+
+The target pilot currently translates:
+
+- `menu` body/tire/rim source geometry to `hq/body` and `hq/wheel`, and `lod`
+  geometry to `race/body` and `race/wheel`, using the shared GT7 loose-model
+  compiler and a 12-slot articulated wheel rig. The wheel atlas merges the
+  source rim and tire textures per corner.
+- CAR5 `info` bounds, axle Z, tire diameter, steering pose and the 25 GT4
+  camera mounts. Mounts 0–24 map to the same indices; slot 2 reuses the chase
+  mount, and slots 26–29/33 are derived for cockpit/rear/mirror views because
+  GT4 has no separate interior. The cockpit detail block provides the same
+  26-float pose and 23-float control prefix consumed by the GT7 CAR5 template.
+- GT4 ENGN `sound/engine/<id>` and `sound/normal0/<id>` layers as engine and
+  exhaust loops. GT4 has no independent startup file; the startup one-shot is
+  derived from the source idle layer and recorded as `gt4_engine_idle_excerpt`.
+- Source variation color words as little-endian RGB swatches, source names,
+  `car_pict` thumbnail, and a decoded `piece/tuner_logo/<maker>.img` brand
+  logo. The source has no long-form GT4 description, so the pilot uses a
+  derived one-line description and explicitly labels the car `[GT4]`.
+
+Shared target branches accept `gt4_raw`: source FR/FF/4WD/MR/RR layouts,
+GT4 open differential types 102/110 as GT7 category 10000 type 0, existing
+fixed/adjustable 104/109 mappings, source suspension/brake/steering curves,
+native tire mapping (`gt4_cm` → `COMFORT_02_MEDIUM`, and equivalent family
+mappings), and source-driven wheels/engine/chassis/gearbox rows. A GT4 gear
+gate code is not a GT7 shift-pattern triplet; the pilot uses the most common
+native pattern for the gear count and records the unmapped source code.
+
+A pilot preview can be gated with `python -m modkit verify-preview <out-dir>`.
+Unlike GT5, GT4 is not yet wired into `load_vehicle`, the public batch or
+registry pipeline; a workspace wrapper stages it through
+`compile_gt7.build_preview` and merges the resulting tables/payloads. The
+pilot remains **experimental** and has not been verified in-game in the public
+tree.
+
+Unresolved for the pilot: body lamp channels and brake-light switching remain
+static, there is no source cockpit interior or meter, PP/driving values are
+offline estimates, source gear codes and 4WD `type4WD` values are not fully
+mapped, and Daimler/Benz wheel diameters or single-front topology exceed the
+current target wheel contract.
+
+## Evidence and tests
+
+The offline sample covers a multi-color road vehicle, open models, a race
+vehicle and two single-front-wheel layouts. The frontend follows typed
+`TableN:RowId` references and checks stock parts against each CARS directory.
+It decodes float and differential packed VIF streams, checks shape totals,
+and follows static render branches without executing the model VM. Secondary
+vertex banks and authored zero normals use custom GLB attributes.
+
+```powershell
+python -m modkit test unit
+$env:GTCM_GT4_BUNDLES = "<inspection-root>"
+$env:GTCM_GT4_STATIC = "<static-root>"
+$env:GTCM_GT4_PARTS = "<parts-root>"
+python -m unittest -v modkit.tests.test_integration_gt4
+```
+
+The local tests compare exported primitives with archived source packets and
+check embedded images. With the configured, version-bound GT7 runtime pack
+they also round-trip positions, UVs and packed normals through the shared
+vertex writer for compatible body and wheel packets. This test excludes
+packets lacking a usable normal or UV stream and reports their count.
+The static-model test independently rebuilds the assembly, verifies hashes
+and reads the actual MDL4 files. Split-resource tests also check CAR5,
+wheel slots and optional numeric probes. Full vehicle links, final PVFS
+readback and in-game behaviour remain unverified. The [roadmap](../roadmap.md)
+tracks further work.
+
+## Format and tool references
+
+- [GT4 directory and database conventions](https://nenkai.github.io/gt-modding-hub/ps2/models/)
+- [CAR4 and MDLS templates](https://github.com/Nenkai/GT-File-Specifications-Documentation/tree/master/Formats/PS2/GT4),
+  [PS2 shapes](https://github.com/Nenkai/GT-File-Specifications-Documentation/blob/master/Formats/PS2/PS2ModelCommon.bt)
+  and [render commands](https://github.com/Nenkai/GT-File-Specifications-Documentation/blob/master/Formats/Shared/ModelSetupCommands.bt)
+- Tested external releases were [GT4FS 3.4.0](https://github.com/Razer2015/GT4FS/releases/tag/3.4.0),
+  [GTSpecDB.Sqlite 2.0.2](https://github.com/Nenkai/GTSpecDB/releases/tag/2.0.2)
+  and [GTPS2ModelTool 1.1.1](https://github.com/Nenkai/GTPS2ModelTool/releases/tag/1.1.1).
+  No tools, game assets or external templates are distributed here.

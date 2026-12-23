@@ -1,0 +1,216 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 DarkLink (https://github.com/DarkLink/)
+
+"""Static inspection GLBs through the loose-model compiler. No vehicle or VFS output."""
+
+from __future__ import annotations
+
+from io import BytesIO
+import json
+from pathlib import Path
+import shutil
+import struct
+from uuid import uuid4
+
+import numpy as np
+from PIL import Image
+
+from modkit.paths import binding_hashes, sha256_file
+from . import audit_overlay, mdl4_builder, mdl4_compiler as compiler
+from . import runtime_pack, single_vehicle, source_surfaces, surface_audit
+from .body_textures import BodyAtlas
+
+
+class StaticAtlas(BodyAtlas):
+    """Single local diffuse pass with embedded PNGs and pre-transformed positions."""
+    finishing = mirrored_ground = short_indices = native_lod = True
+
+    def __init__(self, glb):
+        self.charts = source_surfaces.InteriorAtlas(side=1024)
+        self.sealed = self.primary_mapped = False
+        self.derived = 0
+        self.collecting = True
+        pos, _, _, idx = compiler.load_glb_buckets(glb, atlas=self)["paint"]
+        self.triangles = pos[idx]
+        self.source_triangles = idx.size // 3
+        self.image = self.charts.finish()
+        self.rects = self.charts.rects
+        self.primary = next(iter(self.rects))
+        self.collecting = False
+
+    def prepared_draw(self, doc, blob, prim, pos, idx):
+        if (doc.get("extras", {}).get("scope") != "static-inspection" or prim.get("mode", 4) != 4
+                or idx.max() >= len(pos) or not np.isfinite(pos).all()):
+            raise ValueError("Invalid static source geometry")
+        mat = doc["materials"][prim["material"]]
+        texture = mat["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+        key = doc["textures"][texture]["source"]
+        attrs = prim["attributes"]
+        uv = compiler._read_accessor(doc, blob, attrs["TEXCOORD_0"])
+        if uv.shape != (len(pos), 2) or not np.isfinite(uv).all():
+            raise ValueError("Invalid static texture coordinates")
+        normal = attrs.get("NORMAL", attrs.get("_SOURCE_NORMAL"))
+        if normal is None:
+            nrm = compiler._compute_smooth_normals(pos, idx)
+            missing = len(pos)
+        else:
+            nrm = compiler._read_accessor(doc, blob, normal)
+            if nrm.shape != pos.shape or not np.isfinite(nrm).all():
+                raise ValueError("Invalid static normals")
+            zero = ~nrm.any(axis=1)
+            missing = int(zero.sum())
+            if missing:
+                nrm[zero] = compiler._compute_smooth_normals(pos, idx)[zero]
+        geom = (pos, nrm, uv, idx)
+        if self.collecting:
+            self.derived += missing
+            if key not in self.charts.images:
+                image = doc["images"][key]
+                view = doc["bufferViews"][image["bufferView"]]
+                start = view["byteOffset"]
+                with Image.open(BytesIO(blob[start:start + view["byteLength"]])) as im:
+                    if im.format != "PNG":
+                        raise ValueError("Expected embedded PNG")
+                    self.charts.images[key] = im.convert("RGBA")
+            self.charts.add(key, self.charts.images[key], geom)
+            return geom
+        self.primary_mapped = True
+        return self.charts.map(key, geom)
+
+
+def compile_snapshot(source, glb, suffix, resource, axles):
+    hq = suffix == "hq/body"
+    if not hq and suffix != "race/body":
+        raise ValueError("Expected a body layout")
+    atlas = StaticAtlas(glb)
+    start = mdl4_builder.extract_shader_runtime(source)["old_gpu_code_start"]
+    front, rear = axles
+    inputs = (glb, None, front["z"], rear["z"], front["track"] / 2, rear["track"] / 2)
+    data, stats = single_vehicle.compile_loose_body(source, inputs, atlas, hq)
+    if stats["total_tris"] != atlas.source_triangles or stats["total_verts"] > 65535:
+        raise ValueError("Static assembly requires one complete 16-bit draw")
+    stats["proxy_ceiling"] = min(front["radius"], rear["radius"])
+    stats["derived_normals"] = atlas.derived
+    stats["paint_style"] = "embedded diffuse snapshot"
+    data = single_vehicle.finish_loose_body(source, data, stats, start, resource, hq=hq,
+                                           runtime=True, native=True, panel_slots={}, root=None)
+    data = compiler.retire_unused_car_images(data, resource, stats)
+    stats["output_size"] = len(data)
+    return data, stats
+
+
+def readback(path, glb, suffix, stats):
+    """Compare the actual visible draw, sampler, inline images and assembly topology."""
+    data = path.read_bytes()
+    if len(data) != stats["output_size"] or data[:4] != b"4LDM":
+        raise ValueError("Unexpected static MDL4 size or signature")
+    model = single_vehicle.check_loose_model(data, stats, suffix, native=True)
+    live = set(stats["geometry_cleanup"]["live"])
+    if set(audit_overlay.geometry(data)) != live:
+        raise ValueError("Unexpected visible or missing draw after relocation")
+    for key, srgb in (("diffuse_atlas", True), ("ground_shadow", False)):
+        entry = stats[key]
+        surface_audit._texture(model, entry["slot"], entry["bc7_sha256"], srgb)
+    atlas = StaticAtlas(glb)
+    pos, nrm, uv, idx = compiler.load_glb_buckets(glb, atlas=atlas)["paint"]
+    tid = stats["diffuse_atlas"]["slot"]
+    slots = [i for i in live if tid in model.materials[model.resolve_mesh_material(i)[0]].tex_ids]
+    if len(slots) != 1 or not np.array_equal(pos[idx], atlas.triangles):
+        raise ValueError("Expected one unaltered static body draw with the assembled atlas")
+    ground = stats["ground_shadow"]["slot"]
+    if not any(ground in model.materials[model.resolve_mesh_material(i)[0]].tex_ids for i in live):
+        raise ValueError("Missing live ground shadow binding")
+    image = model.txs3.decode_texture(tid)
+    if image is None or list(image.size) != stats["diffuse_atlas"]["size"]:
+        raise ValueError("Missing or resized static BC7 atlas")
+    expected = atlas.image.resize(image.size, Image.Resampling.LANCZOS)
+    error = np.abs(np.asarray(image, dtype=float) - np.asarray(expected)).mean((0, 1))
+    slot = slots[0]
+    if slot not in {draw.mesh_idx for draw in model.walk_model_vm("GTBE_BODY")}:
+        raise ValueError("Static surface has no body program draw")
+    mesh = model.decode_mesh(slot)
+    if (len(idx) != 3 * stats["total_tris"] or len(pos) != stats["total_verts"]
+            or not np.array_equal(mesh.indices.ravel(), idx)):
+        raise ValueError("Static model index readback mismatch")
+    fvf = model.fvfs[struct.unpack_from("<I", data, model._mesh_tbl + 128 * slot + 8)[0]]
+    attrs = {a.name: a for a in fvf.attrs}
+    dtype = {6: "<f4", 7: "<f2"}[attrs["position"].dtype]
+    if (not np.array_equal(mesh.positions, pos.astype(dtype))
+            or not np.array_equal(mesh.uvs, uv)
+            or not np.allclose(mesh.normals, nrm, atol=2 / 511, rtol=0)):
+        raise ValueError("Static model position, UV or normal readback mismatch")
+    return dict(draw=slot, vertices=len(pos), triangles=len(idx) // 3, textures=len(atlas.rects),
+                atlas_size=list(image.size), bc7_mean_absolute_error_rgba=error.tolist(),
+                derived_normals=atlas.derived, live_slots=sorted(live),
+                min=mesh.positions.min(0).tolist(), max=mesh.positions.max(0).tolist())
+
+
+def build_static(root: Path, output: Path, runtime_path: Path, cfg, *, parts=False, table_vfs=None):
+    """Diagnostic branch of single-model compilation, distinct from vehicle admission."""
+    from modkit.frontends.gt4.assembly import Assembly, verified_input
+
+    root = root.resolve(strict=True)
+    output = cfg.ensure_output_path(output.resolve(), label="static inspection output")
+    if (output.is_relative_to(root) or output.exists() or output.is_symlink()
+            or any(output.is_relative_to(p.resolve()) for p in cfg.ir.roots)
+            or (cfg.gt7.game_dir and output.is_relative_to(cfg.gt7.game_dir.resolve()))):
+        raise ValueError("Use a fresh inspection folder outside game, input and production IR directories")
+    source_hash = sha256_file(root / "manifest.json")
+    manifest, physics, tiers = verified_input(root)
+    runtime = runtime_pack.load(runtime_path, *binding_hashes(cfg))
+    report = dict(uid=manifest["museum_uid"], scope="static-models-only", admissible=False,
+                  source_manifest_sha256=source_hash,
+                  runtime_sha256=sha256_file(runtime_path), models={})
+    if parts:
+        from modkit.frontends.gt4.assembly import local_rims
+        from .part_models import info_probe, wheel_probe
+        report.update(scope="loose-parts-only", unresolved=[
+            "GT7 tire and suspension rig", "brakes and wheel blur", "driver and cameras",
+            "audio", "physics and DMSB", "media", "vehicle admission and final readback"])
+    staging = output.parent / f".static-{uuid4().hex}.tmp"
+    staging.mkdir(parents=True)
+    try:
+        if table_vfs is not None:
+            if not parts:
+                raise ValueError("Table probes require split models")
+            from modkit.frontends.gt4.running_gear import samples
+            from .part_tables import probe
+            axles = Assembly(root, physics, "menu").axles
+            report["numeric_probes"] = probe(table_vfs, staging / "fields", *samples(physics, axles))
+        for tier in tiers:
+            suffix = "hq/body" if tier == "menu" else "race/body"
+            folder = staging / tier
+            glb, target = folder / "assembled.glb", folder / "static.mdl4"
+            if parts:
+                glb, target = folder / "body.glb", folder / "body.mdl4"
+            assembly = Assembly(root, physics, tier).build(glb, rim_path=folder / "rims.glb" if parts else None)
+            data, stats = compile_snapshot(runtime[suffix], glb, suffix, f"{root.name}/{tier}/{suffix}",
+                                           assembly["axles"])
+            target.write_bytes(data)
+            check = readback(target, glb, suffix, stats)
+            expected = assembly["programs"]["body"] if parts else assembly["counts"]
+            if check["triangles"] != expected["triangles"] or target.read_bytes() != data:
+                raise ValueError("Assembly did not survive model compilation")
+            report["models"][tier] = dict(layout=suffix, assembly=assembly, stats=stats, readback=check,
+                                          glb_sha256=sha256_file(glb), mdl4_sha256=sha256_file(target))
+            if parts:
+                wheel = suffix.replace("/body", "/wheel")
+                report["models"][tier]["wheel"] = wheel_probe(
+                    runtime[wheel], folder, assembly, wheel, f"{root.name}/{tier}/{wheel}", local_rims)
+                tires = folder / "tires.glb"
+                report["models"][tier]["tire_glb_sha256"] = sha256_file(tires)
+                if tier == "menu":
+                    # Open-wheel bodies can be narrower and shorter than the full car.
+                    points = np.concatenate([StaticAtlas(p).triangles for p in (glb, folder / "rims.glb", tires)])
+                    bounds = dict(bbox_min=points.min(0).tolist(), bbox_max=points.max(0).tolist())
+                    report["info"] = info_probe(runtime["info"], staging, bounds, assembly["axles"])
+            print(tier, suffix, check["triangles"], "triangles,", len(data), "bytes verified", flush=True)
+        if verified_input(root)[0] != manifest or sha256_file(root / "manifest.json") != source_hash:
+            raise ValueError("Source changed during assembly")
+        (staging / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n",
+                                              encoding="utf8", newline="\n")
+        staging.rename(output)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return report

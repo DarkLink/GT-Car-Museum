@@ -239,6 +239,10 @@ def _apply_engine_from_ir(
     ed.set_f64(row, 0x88, float(phys_eng['limiter_rpm']))
     idle_rpm = float(phys_eng['idle_rpm']) if phys_eng.get('idle_rpm') else float(curve[0]['rpm'])
     ed.set_f64(row, 0x98, idle_rpm)
+    write_torque_samples(ed, row, curve)
+
+
+def write_torque_samples(ed, row, curve):
     ed.set_f64(row, 0xA8, float(len(curve)))
 
     for j in range(24):
@@ -289,6 +293,10 @@ def _apply_chassis_from_ir(
 ) -> None:
     ed.set_u32(row, 0x00, chassis_id)
     ed.set_str(row, 0x08, chassis_label)
+    write_chassis_dimensions(ed, row, phys_ch)
+
+
+def write_chassis_dimensions(ed, row, phys_ch):
     ed.set_f64(row, 0x020, float(phys_ch['length_mm']))
     ed.set_f64(row, 0x028, float(phys_ch['height_mm']))
     ed.set_f64(row, 0x030, float(phys_ch['wheelbase_mm']))
@@ -300,6 +308,12 @@ def _apply_chassis_from_ir(
     ed.set_f64(row, 0x0E8, float(phys_ch['tread_rear_mm']))
     ed.set_f64(row, 0x110, float(phys_ch['width_mm']))
     ed.set_f64(row, 0x118, float(phys_ch['width_mm']))
+
+
+def write_gear_ratios(ed, row, count, ratios, reverse, lo, hi, final):
+    ed.set_u32(row, 0x20, count)
+    struct.pack_into('<11d', row, 0x28, *ratios, *([0.0] * (11 - len(ratios))))
+    struct.pack_into('<4d', row, 0x80, reverse, lo, hi, final)
 
 
 def _apply_gear_from_ir(
@@ -331,9 +345,7 @@ def _apply_gear_from_ir(
             gear_type = int(phys_gear.get('gear_type') or 0)
             struct.pack_into('<II', row, 0x18, 8000, gear_type)
             row[0xA0:0xD0] = bytes(0x30)
-        ed.set_u32(row, 0x20, count)
-        struct.pack_into('<11d', row, 0x28, *ratios, *([0.0] * (11 - len(ratios))))
-        struct.pack_into('<4d', row, 0x80, phys_gear['reverse_ratio'], lo, hi, final)
+        write_gear_ratios(ed, row, count, ratios, phys_gear['reverse_ratio'], lo, hi, final)
         return
 
     # Reproduce earlier overlays, including their mistaken reverse field.
@@ -484,10 +496,11 @@ def _install_gt5_rear_lsd(ed, label, phys, parts, categories, *, source_lists=Fa
 def _install_running_gear(label, phys, chassis, parts, categories, brake, drive, native_classes=None):
     """Private standard parts. Pad and handbrake slots can reuse the same numeric IDs."""
     ch, br, dt = phys['chassis'], phys['brake'], phys['drivetrain']
+    layout_names = {0: 'FR', 1: 'FF', 2: '4WD', 3: 'MR', 4: 'RR'}
     if (len(chassis) != 0x1D0 or brake.row_size != 88 or drive.row_size != 152
             or br['brake_id'] != phys['default_part_ids']['2']
             or dt['drivetrain_id'] != phys['default_part_ids']['11']
-            or dt['layout'] != 3 or not 0 < dt['inertia'] <= 1):
+            or dt['layout'] not in layout_names or not 0 < dt['inertia'] <= 1):
         raise ValueError(f'Unsupported running gear for {label}')
     aero = ch['secondary_downforce']
     if aero != [ch['front_downforce'][2], ch['rear_downforce'][2]]:
@@ -520,7 +533,10 @@ def _install_running_gear(label, phys, chassis, parts, categories, brake, drive,
         raise ValueError(f'Invalid brake pair for {label}')
     struct.pack_into('<2d', b, 0x30, 10 * br['front_raw'], 10 * br['rear_raw'])
     d = private_part(drive, 'dt', 0x28, 7000, 0x58, (7000,))
-    if drive.get_str(d, 0x28) != 'MR' or drive.u32(d, 0x20) != dt['layout']:
+    expected_name = dt.get('layout_name') or layout_names[dt['layout']]
+    if (expected_name != layout_names[dt['layout']]
+            or drive.get_str(d, 0x28) != expected_name
+            or drive.u32(d, 0x20) != dt['layout']):
         raise ValueError(f'Incompatible drivetrain for {label}')
     drive.set_f64(d, 0x50, dt['inertia'])
 
@@ -802,6 +818,12 @@ def build_preview(
                 raise ValueError('Re-export GT5 physics with python -m modkit.frontends.gt5.export_ir')
 
     for spec in car_specs:
+        if (spec.get('preview_files') and spec.get('bbox_min') is not None
+                and spec.get('bbox_max') is not None):
+            # Precompiled source-generation models carry their own bounds;
+            # no GT5-looking exterior GLB is required or permitted.
+            chassis_offsets(spec['phys'])
+            continue
         fz, rz, half_tf, half_tr = chassis_offsets(spec['phys'])
         ext_glb = os.path.join(spec['ir_dir'], 'geometry', 'exterior_hq.glb')
         mat_json = os.path.join(spec['ir_dir'], 'geometry', 'materials.json')
@@ -1185,6 +1207,8 @@ def build_preview(
     if ed_aw is not None and len(ed_aw.rows) != aw_initial_rows:
         save_ed(ed_aw)
     introductions = dealer_intros.register(open_ed, save_ed, car_specs, RTEXT_LANGS, pack=pack) if dealer_dialogue else {}
+    if expansion and hasattr(expansion, 'after_tables'):
+        expansion.after_tables(open_ed, save_ed)
 
     new_gpb_entries = [(p, data_by_path[p]) for p, _ in gpb_entries]
     new_gpb_bytes = gt7_dmsb_writer.build_gpb4(new_gpb_entries, gpb_hdr16)

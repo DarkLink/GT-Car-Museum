@@ -307,6 +307,13 @@ def _startup(layout, bank, path, decoder):
             pcm = np.frombuffer(f.readframes(f.getnframes()), '<i2').reshape(-1, 2)
             mono = np.rint(pcm.mean(axis=1)).astype(np.int32)
     _require(len(mono) > 0 and np.any(mono), 'Empty GT5 start')
+    return _startup_from_pcm(layout, bank, mono, 48000)
+
+
+def _startup_from_pcm(layout, bank, mono, rate):
+    """Encode decoded source PCM as a mono PS-ADPCM startup stream."""
+    mono = np.asarray(mono, dtype=np.int32)
+    _require(len(mono) > 0 and np.any(mono) and 8000 <= rate <= 192000, 'Invalid startup PCM')
     adpcm = _encode_start(mono)
     (p, name), = wave_rows(layout)
     old = name.removeprefix('#')
@@ -321,9 +328,33 @@ def _startup(layout, bank, path, decoder):
         _require(header.count(pattern) == 4, 'Unexpected SNDZ lookup table')
         header = header.replace(pattern, struct.pack('<I', new))
     header = header.replace(old.encode(), str(bank).encode())
-    struct.pack_into('<BBxx7I', header, p+20, 0x20, 1, 48000, len(mono), 0, 0, 0, len(adpcm), offset)
+    struct.pack_into('<BBxx7I', header, p+20, 0x20, 1, rate, len(mono), 0, 0, 0, len(adpcm), offset)
     struct.pack_into('<I', header, 8, len(adpcm))
     return bytes(header + adpcm)
+
+
+def _verify_gt4_audio(root: Path, manifest: dict, source: int) -> dict[str, str]:
+    """Fail-closed GT4 ENGN check: engine/exhaust files must match archived source."""
+    entries = manifest.get('audio_sources') or {}
+    hashes = manifest.get('file_sha256') or {}
+    _require(set(entries) == {'engine', 'exhaust'}, 'GT4 audio sources must be engine and exhaust')
+    sound_id = f'{int(source):05}'
+    aliases = {}
+    for role, entry in sorted(entries.items()):
+        rel = f'audio/{role}.engn'
+        origin = str(entry.get('source') or '')
+        _require(origin in set(manifest.get('audio_files') or []),
+                 f'GT4 audio source is not archived: {origin}')
+        _require(f'{sound_id}' in re.findall(r'\d{5}', origin),
+                 f'GT4 audio source does not carry sound id {sound_id}')
+        path = root / rel
+        _require(path.is_file(), f'Missing GT4 audio file {rel}')
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        _require(entry.get('sha256') == digest == hashes.get(rel),
+                 f'Stale or mismatched GT4 audio file {rel}')
+        _require(entry.get('format') == 'ENGN', f'Unsupported GT4 audio format for {role}')
+        aliases[rel] = origin
+    return aliases
 
 
 def _verify_gt6_audio(root: Path, manifest: dict, source: int) -> dict[str, str]:
@@ -356,6 +387,8 @@ def compile_audio(vfs, ir, layout_id, bank, runtime=None, *, decoder=None):
     manifest = json.loads((root/'manifest.json').read_text(encoding='utf-8'))
     source = json.loads((root/'physics.json').read_text(encoding='utf-8'))['engine']['sound_id']
     audio_sources = None
+    source_gen = manifest.get('source_gen', 'gt5')
+    gt4_startup = None
     if manifest.get('gt5_asset_sources') is not None:
         for key, filename in [('engine_sound', 'engine.esgx'), ('exhaust_sound', 'exhaust.esgx'),
                               ('engine_start', 'start.sgd')]:
@@ -364,31 +397,64 @@ def compile_audio(vfs, ir, layout_id, bank, runtime=None, *, decoder=None):
             _require(Path(entry.get('vfs_path', '')).stem == f'{source:05}'
                      and hashlib.sha256((root/rel).read_bytes()).hexdigest() == manifest['file_sha256'][rel],
                      f'Missing or stale GT5 sound {key}. Re-export the IR.')
-    else:
-        _require(manifest.get('source_gen') == 'gt6', 'Unknown audio source generation')
+    elif source_gen == 'gt6':
         audio_sources = _verify_gt6_audio(root, manifest, source)
         _require(layout_id == compatible_layout(bank), 'GT6 audio layout does not match the bank')
-    engine = read_esgx((root/'audio/engine.esgx').read_bytes())
-    exhaust = read_esgx((root/'audio/exhaust.esgx').read_bytes())
+    elif source_gen == 'gt4':
+        audio_sources = _verify_gt4_audio(root, manifest, source)
+        _require(layout_id == compatible_layout(bank), 'GT4 audio layout does not match the bank')
+    else:
+        raise ValueError('Unknown audio source generation')
+    if source_gen == 'gt4':
+        from modkit.frontends.gt4.engn import decode_layer, read_engn
+        engn_engine = read_engn((root / 'audio/engine.engn').read_bytes())
+        engn_exhaust = read_engn((root / 'audio/exhaust.engn').read_bytes())
+        engine = [Loop(l.rpm, l.pitch, l.rate, l.count, l.start, l.payload) for l in engn_engine.layers]
+        exhaust = [Loop(l.rpm, l.pitch, l.rate, l.count, l.start, l.payload) for l in engn_exhaust.layers]
+        # GT4 has no distinct startup file. Derive a one-shot from the source
+        # idle layer's own loop instead of using any GT7 recording.
+        idle = engn_engine.layers[0]
+        pcm = decode_layer(idle)
+        start = int(idle.start)
+        wanted = min(len(pcm) - start, 44100)
+        if wanted < 28:
+            pcm = np.roll(pcm, -start)
+            wanted = min(len(pcm), 44100)
+        else:
+            pcm = pcm[start:start + wanted]
+        pcm = pcm.astype(np.int32).copy()
+        fade = min(len(pcm) // 4, 2205)
+        if fade > 1:
+            pcm[-fade:] = np.rint(pcm[-fade:] * np.linspace(1.0, 0.0, fade)).astype(np.int32)
+        gt4_startup = (pcm, idle.rate)
+    else:
+        engine = read_esgx((root/'audio/engine.esgx').read_bytes())
+        exhaust = read_esgx((root/'audio/exhaust.esgx').read_bytes())
     if runtime is None:
         meta, streams, startup = (vfs.read_node(vfs.lookup(p)[2]) for p in bank_paths(layout_id))
     else:
         meta, streams, startup = (runtime[f'{layout_id}/{part}'] for part in ('control', 'streams', 'start'))
     meta, streams, tracks, waves = _running_sound(meta, streams, bank, engine, exhaust)
-    if decoder is None:
-        from modkit.config import ConfigError, get_config
-        decoder = get_config().tools.vgmstream
+    if gt4_startup is not None:
+        start = _startup_from_pcm(startup, bank, gt4_startup[0], gt4_startup[1])
+    else:
         if decoder is None:
-            raise ConfigError('tools.vgmstream is not configured; install vgmstream-cli and set [tools] vgmstream')
-    if not Path(decoder).is_file():
-        raise FileNotFoundError(f'vgmstream-cli not found: {decoder}')
-    start = _startup(startup, bank, root/'audio/start.sgd', str(decoder))
+            from modkit.config import ConfigError, get_config
+            decoder = get_config().tools.vgmstream
+            if decoder is None:
+                raise ConfigError('tools.vgmstream is not configured; install vgmstream-cli and set [tools] vgmstream')
+        if not Path(decoder).is_file():
+            raise FileNotFoundError(f'vgmstream-cli not found: {decoder}')
+        start = _startup(startup, bank, root/'audio/start.sgd', str(decoder))
     report = {
         'source_id': source, 'sound_bank_id': bank, 'layout_id': layout_id,
-        'source_gen': manifest.get('source_gen', 'gt5'),
+        'source_gen': source_gen,
         'tracks': tracks, 'waves': waves,
         'engine_loops': len(engine), 'exhaust_loops': len(exhaust),
     }
+    if gt4_startup is not None:
+        report['startup_source'] = 'gt4_engine_idle_excerpt'
+        report['startup_rate'] = gt4_startup[1]
     if audio_sources is not None:
         report['audio_aliases'] = audio_sources
     return list(zip(bank_paths(bank), (meta, streams, start))), report

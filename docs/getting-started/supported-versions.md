@@ -20,6 +20,14 @@
 | Runtime layout baseline | `runtime-v1.zip` (13 entries including `layout.json`) | Regenerated indirectly from plaintext templates; original zip reused when available |
 | Pack baseline | `packs/six_signals` schema 0.1 | Local-only; public tests use synthetic example only |
 
+## Experimental GT4 inputs
+
+The [GT4 frontend](../reference/gt4.md) was exercised on US retail v1.01 with
+a GT4_US2560 SQLite export. Static MDL4 readback and the experimental
+four-wheel target-import pilot require a version-bound runtime pack. Other
+builds, single-layer discs, full public GT4 vehicle admission and in-game
+verification remain unverified. External tools are user-supplied.
+
 ## Experimental GT6 inputs
 
 GT6 frontend support is experimental and is not part of the verified v0.1.0

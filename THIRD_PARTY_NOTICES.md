@@ -9,6 +9,16 @@ version ranges in `requirements.txt` and `pyproject.toml` may resolve to newer
 versions; installed package metadata, license files, and the upstream projects
 remain authoritative.
 
+## GT4 interoperability
+
+The experimental frontend uses external [GT4FS](https://github.com/Razer2015/GT4FS)
+and [GTSpecDB.Sqlite](https://github.com/Nenkai/GTSpecDB) outputs. It can
+invoke a user-supplied [GTPS2ModelTool](https://github.com/Nenkai/GTPS2ModelTool)
+for texture extraction. [Nenkai's format templates](https://github.com/Nenkai/GT-File-Specifications-Documentation)
+and [Modding Hub](https://nenkai.github.io/gt-modding-hub/ps2/models/) informed
+the independent Python readers. No third-party tools or templates are bundled.
+See the [GT4 reference](docs/reference/gt4.md) for versions and scope.
+
 ## Runtime Python dependencies
 
 Direct dependencies declared in `pyproject.toml` / `requirements.txt`:

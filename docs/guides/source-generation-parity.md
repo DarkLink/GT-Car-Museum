@@ -3,7 +3,7 @@
 `Status: development policy · Applies to: adding or extending a vehicle source generation`
 
 GT5 is the reference source implementation for the GT7 target. GT6 is the
-first additional source generation and GT4 remains a placeholder. A new
+first additional source generation. GT4 has an experimental inspection frontend. A new
 generation has genuinely different containers, model streams, databases, and
 naming. Those differences are expected. The failure this page prevents is
 losing an invariant that GT5 already established because the equivalent GT6
@@ -133,15 +133,37 @@ implementation instead of forking it.
 | Pipeline and final gates | `single_vehicle.compile_models`, `batch.compile_one`, `six_car.verify` | Prebuilt body/wheel/info and direct expansion paths | Every source runs the same draw-width/range, finite-position, range/bbox/LOD, external-resource, budget, and final PVFS readback checks |
 | IR and identity | `vehicle_input.load_vehicle`, manifest hashes, source inventory, registry allocation | SQLite-derived physics under `gt6_raw`, split-interior metadata, source-named audio files | Identity, hash, inventory, required-file, registry, and export-completeness checks hold; a partial export is non-admissible; extension fields are explicit |
 | Geometry and LOD | `mdl4_compiler.compile_body_mdl4`, `patch_lod_and_bbox`, GT5 shape-table decode | Compressed `body_s` packs, alternate LOD levels, split interior, proxy/occluder meshes, authored DEC3N normals | Final live draw ranges, authored/smoothed normals, and bounds match decoded geometry; LOD matching uses canonical per-segment `LEVEL_0` sibling prefixes; metadata patching is on by default |
-| Materials and textures | `Mdl3ModelSet._parse_materials_summary(all_shapes=True)`, sampler-to-TID binding, `retire_unused_car_images`, decal/alpha handling | Full shape table, indexed texture directory, inline or streamed images, canopy/lens/HUD/decal alpha, window-frame half-sheet bleed, mixed multi-segment decals | Material IDs and diffuse bindings survive the GLB/IR round trip; every active reference resolves; half-sheet bleed is scaled once and reused for alpha cutouts; decal bias applies only to all-decal segments; unresolved images are reported |
+| Materials and textures | `Mdl3ModelSet._parse_materials_summary(all_shapes=True)`, sampler-to-TID binding, `retire_unused_car_images`, decal/alpha handling | Full shape table, indexed texture directory, inline or streamed images, canopy/lens/HUD/decal alpha, window-frame half-sheet bleed, mixed multi-segment decals | Material IDs and diffuse bindings survive the GLB/IR round trip; every active reference resolves; half-sheet bleed and exported decal semantics share one UV scale with alpha cutouts; coplanar decal/carbon layers are biased; unresolved images are reported |
 | Audio | `targets/gt7/engine_audio.py`, source audio hashes in IR | Source-named audio files, vacated sound-bank selection | Engine/exhaust/start audio has source-derived identity, hash ledger, and bank proof; no first-vacant or aliased fallback |
 | Wheels, brakes, transforms | `brake_surfaces.wheel_origins`/`fixed_origin`, `wheel_surfaces.bind`, `chassis_offsets` | Per-axle dimensions, local wheel transforms, calipers/arches stored in body geometry, periodic disc UVs, wheel reflection ramps | FL is at negative world X and its local inward axis is positive; per-axle radius is used; spinning wheel vs wheel-carrier vs body-fixed is explicit and unresolved motion is recorded; disc repeats and neutral maps are read back |
 | Cockpit, driver, cameras | `cockpit.build`, `compile_car5_info`, `surface_routes.cabin_surface`, window stencils | Split interior packs, new interior/steering tokens, HUD overlays, dual fixed/rotating displays, source eye and camera data | Fixed exterior duplicates do not remain visible inside the cabin; source driver eye/cameras are imported; alpha, cutout, and stencil behaviour is preserved |
 | Meter and STRB | `meter.convert`, `analog_meter` | Frame-label tables, multiple quads, mask layers, alpha masks, fixed and rotating display slots | Every timeline, frame/label, mask, and slot is preserved and counted; source tint and alpha semantics are retained |
 | Lamps | `source_lights.classify`/`verify`, `frontends/gt5/lamp_controls` | Curve kinds, different material/name forms, showroom vs race controls, per-channel beam pairs, covers, brake/tail states, position/reverse/mask channels | Every authored channel and mask resolves per tier or is recorded unresolved; HQ and race keep basicLight/basicLight2 as separate native pairs; HQ tail/reverse remain explicit unresolved until a verified path exists |
-| Physics and DMSB rows | GT5 SpecDB → normalized physics → `stock_import` rows → `_apply_*`, `DmsbEditor` | SQLite schema and units, 24-point torque, automatic gear presets, special tires, steering curves, active wing/suspension enums, new raw fields | Enums pass through by engine boundary rather than native-value whitelist (byte fields 0..255, suspension table 0..11) and unsupported values are reported; special tires reuse retained `TIRECOMPOUND` rows plus an explicit new `TIRE` row; no all-zero row when the source has values |
+| Physics and DMSB rows | GT5 SpecDB → normalized physics → `stock_import` rows → `_apply_*`, `DmsbEditor` | SQLite schema and units, 24-point torque, automatic gear presets, special tires, steering curves, active wing/suspension enums, new raw fields | Enums pass through by engine boundary rather than native-value whitelist (byte fields 0..255, suspension table 0..11) and unsupported values are reported; special tires fail closed to an evidence-backed native `TIRE` row when target TIRELIST/TIRE_MAX registration is unavailable; no all-zero row when the source has values |
 | Assembly and merge | `batch.valid_result`, `six_car.verify`, package readback | Extra rows and tables added during generation and again during merge | Explicit per-table column maps; row IDs/labels unique; all link directions resolved after merge; final bytes/readback checked |
 | Tests and docs | `test_source_lights`, `test_premium_surfaces`, `test_unit_gt6` | Tests added per fixed symptom | Parity layers below; matrix and status docs updated with evidence level |
+
+### GT4 parity matrix
+
+The [GT4 reference](../reference/gt4.md) describes the offline US retail
+sample. These outcomes apply only to the indicated scope. The reserved
+generation prefix does not allocate a target vehicle or a VFS slot.
+
+| Area | Outcome | Evidence and remaining boundary |
+| --- | --- | --- |
+| Pipeline and final gates | Reuse | Shared `vehicle_input.load_vehicle` blocks GT4 before registry lookup and generic defaults. Tests cover explicit and mistaken generations. |
+| IR and identity | Explicit difference | Source-only schema, typed SQLite links, CARS cross-check, copied-file ledger and SHA-256 readback. No GT7 fields are fabricated. |
+| Geometry and LOD | Explicit difference | The archive retains branches and both attribute banks. A single static branch and first LOD per tier feed the shared body compiler. Runtime selection is unresolved. |
+| Vertex layouts | Reuse | `test_integration_gt4` exercises the shared GLB accessor, short draws and FVF packer on real bound layouts. Synthetic tests reject invalid indices. |
+| Materials and textures | Explicit difference | Embedded local images use shared atlas, BC7 and retirement code. Zero-alpha card coverage is an approximation. Pat0 defaults, external textures, modulation, sampler and blending behaviour remain unresolved. |
+| Audio | Unresolved | ENGINE sound numbers identify archived candidates. Bank activation, aliasing and target streams require proof. |
+| Wheels, brakes, transforms | Explicit difference | Static matrix stacks and callbacks distinguish independent wheels, a centered single front and a paired front mesh. Rim units, tire placement and neutral VM pose are provisional. Split MDL4 checks cover local rims and disabled slots. Runtime suspension, steering and brake control are unresolved. |
+| Cockpit, driver, cameras | Unresolved | CAR4 mounts, optional driver sets and open tiers are separate. Camera sentinels remain raw. Driver placement and visibility require evidence. |
+| Meter and STRB | Unresolved | No verified vehicle timeline, masks or display-slot mapping. |
+| Lamps and effects | Unresolved | Source counts, offsets and callback branches are retained. Active channels, curves, flare and particle mapping are unverified. |
+| Physics and DMSB rows | Unresolved | Stock links, tire references and raw torque points are recorded. CHASSIS, ENGINE, GEAR and NormalWHEEL numeric probes share field writers. No linked rows or allocation. |
+| Assembly and merge | Reuse | Loose static MDL4 uses shared HQ/race compilation, proxies, retirement, draw checks and on-disk readback. CAR5 bounds, axle Z and front diameter round-trip. Driver data, vehicle admission, table assembly, merges and final PVFS verification remain unresolved. |
+| Tests and docs | Reuse | Synthetic fixtures and opt-in real-source tests follow the public split. Counts include unresolved packets and missing references. |
 
 ## Silent-default audit
 
