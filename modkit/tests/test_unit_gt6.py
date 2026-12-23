@@ -1195,7 +1195,7 @@ class TestGt6V3StaticAuditFixes(unittest.TestCase):
             b[8 : 8 + len(name)] = name.encode("ascii")
             return bytes(b)
 
-        tires = _Ed(32, [_row_named(10, "SPORTS_01_HARD"), _row_named(20, "RACING_01_HARD")])
+        tires = _Ed(32, [_row_named(10, "SPORTS_01_HARD"), _row_named(20, "RACING_01_HARD"), _row_named(30, "RACING_03_SOFT")])
         ctrls = _Ed(32, [_row_named(1, "n")])
         clutches = _Ed(32, [_row_named(2, "n")])
         p_ed = _Ed(112, [bytes(112)])
@@ -1213,8 +1213,9 @@ class TestGt6V3StaticAuditFixes(unittest.TestCase):
             "STOCK_TIRES": {"front": "gt5p_f1_07", "rear": "gt5p_f1_07"},
         }}}
         pl_f1, _ = stock_import.stock_lists(spec_f1, p_ed, c_ed, tires, ctrls, clutches)
-        self.assertEqual(struct.unpack_from("<II", pl_f1, 56), (20, 1))
-        self.assertEqual(spec_f1["stock_tires"][0][2], "special_fallback")
+        self.assertEqual(struct.unpack_from("<II", pl_f1, 56), (30, 1))
+        self.assertEqual(spec_f1["stock_tires"][0][:3], ["gt5p_f1_07", "RACING_03_SOFT", "special_fallback"])
+        self.assertIn("TIRELIST/TIRE_MAX", spec_f1["stock_tires"][0][3])
 
     def test_gt6_r_controls_and_missing_tire_markers(self) -> None:
         from modkit.targets.gt7 import stock_import
@@ -1277,7 +1278,7 @@ class TestGt6V3StaticAuditFixes(unittest.TestCase):
             ["gt6_default", "RACING_01_HARD", "missing"],
         ])
 
-    def test_gt6_special_tire_inserts_tire_row(self) -> None:
+    def test_gt6_special_tire_uses_native_fallback(self) -> None:
         from modkit.targets.gt7 import stock_import
 
         class _Ed:
@@ -1314,7 +1315,8 @@ class TestGt6V3StaticAuditFixes(unittest.TestCase):
         template[8 : 8 + 14] = b"RACING_01_HARD"
         struct.pack_into("<I", template, 0x18, 8)
         struct.pack_into("<III", template, 0x28, 70007, 70107, 70207)
-        tires = _Ed(80, [bytes(template)])
+        struct.pack_into("<I", template, 0x40, 704)
+        tires = _Ed(80, [bytes(template), row(30, "RACING_03_SOFT")])
         spec = {"phys": {"gt6_raw": {
             "BRAKECONTROLLER": {"Label": "n"}, "CLUTCH": {"Label": "n"},
             "STOCK_TIRES": {
@@ -1328,42 +1330,25 @@ class TestGt6V3StaticAuditFixes(unittest.TestCase):
             _Ed(32, [row(1, "n")]), _Ed(32, [row(2, "n")]),
         )
         self.assertEqual(len(tires.rows), 2)
-        new_row = tires.rows[-1]
-        self.assertEqual(tires.u32(new_row, 0), 11300)
-        self.assertEqual(tires.get_str(new_row, 8), "RACING_GT5P_F1_07")
-        self.assertEqual(tires.u32(new_row, 0x18), 8)
-        self.assertEqual(tires.u32(new_row, 0x28), 3914)
-        self.assertEqual(tires.u32(new_row, 0x2C), 3925)
-        self.assertEqual(tires.u32(new_row, 0x30), 3958)
-        self.assertEqual(struct.unpack_from("<II", pl, 56), (11300, 1))
-        self.assertEqual(struct.unpack_from("<II", pl, 64), (11300, 2))
-        self.assertEqual(spec["stock_tires"], [
-            ["gt5p_f1_07", "RACING_GT5P_F1_07", "special_inserted"],
-            ["gt5p_f1_07", "RACING_GT5P_F1_07", "special_mapped"],
-        ])
+        self.assertEqual(struct.unpack_from("<II", pl, 56), (30, 1))
+        self.assertEqual(struct.unpack_from("<II", pl, 64), (30, 2))
+        self.assertEqual(spec["stock_tires"][0][:3], ["gt5p_f1_07", "RACING_03_SOFT", "special_fallback"])
+        self.assertEqual(spec["stock_tires"][1][:3], ["gt5p_f1_07", "RACING_03_SOFT", "special_fallback"])
+        self.assertIn("TIRELIST/TIRE_MAX", spec["stock_tires"][0][3])
 
-        known = _Ed(32, [row(3914, ""), row(3925, ""), row(3958, "")])
         bad_spec = {"phys": {"gt6_raw": {
             "BRAKECONTROLLER": {"Label": "n"}, "CLUTCH": {"Label": "n"},
             "ASCC": {"Label": "normal"}, "TCSC": {"Label": "tcsc_370z_08"},
-            "STOCK_TIRES": {
-                "front": "gt5p_f1_07", "rear": "gt5p_f1_07",
-                "front_compounds": [3914, 3925, 9999],
-                "rear_compounds": [3914, 3925, 3958],
-            },
+            "STOCK_TIRES": {"front": "unknown_compound", "rear": "unknown_compound"},
         }}}
-        bad_tires = _Ed(80, [bytes(template)])
-        bad_parts = _Ed(112, [bytes(112)])
         pl_bad, _ = stock_import.stock_lists(
-            bad_spec, bad_parts, _Ed(248), bad_tires,
+            bad_spec, _Ed(112, [bytes(112)]), _Ed(248), _Ed(80, [bytes(template)]),
             _Ed(32, [row(1, "n")]), _Ed(32, [row(2, "n")]),
             ascc=_Ed(32, [row(328, "normal")]),
             tcsc=_Ed(32, [row(55, "a"), row(58, "b"), row(60, "b10")]),
-            compounds_ed=known,
         )
-        self.assertEqual(bad_spec["stock_tires"][0][2], "special_fallback")
-        self.assertIn("Unknown GT7 TIRECOMPOUND", bad_spec["stock_tires"][0][3])
-        self.assertEqual(bad_spec["stock_tires"][1][2], "special_inserted")
+        self.assertEqual(struct.unpack_from("<II", pl_bad, 56), (11008, 1))
+        self.assertEqual(bad_spec["stock_tires"][0][:3], ["unknown_compound", "RACING_01_HARD", "special_fallback"])
         self.assertEqual(bad_spec["stock_controls"]["TCSC"]["status"], "unresolved_fallback")
         self.assertEqual(bad_spec["stock_controls"]["ASCC"]["status"], "mapped")
         self.assertEqual(
@@ -1408,6 +1393,22 @@ class TestGt6V3StaticAuditFixes(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<3I", out, 40), (0, 2, 7))
         self.assertEqual(struct.unpack_from("<I", out, 72)[0], 54321)
         self.assertEqual(struct.unpack_from("<I", out, 76)[0], 4)
+
+    def test_gt6_decal_materials_export_semantics(self) -> None:
+        from modkit.frontends.gt6.export_ir import _attach_decal_semantics
+
+        mats = [
+            {"shader_ref": {"name": "X2014_Dec_Bull_Col_H__CLR_VARI", "diffuse_texture": 5,
+                            "samplers": {"alphaMapSampler": 2, "diffuseMapSampler": 3}}},
+            {"shader_ref": {"name": "CARBON_std", "diffuse_texture": 2,
+                            "samplers": {"alphaMapSampler": 2, "diffuseMapSampler": 3}}},
+            {"shader_ref": {"name": "CC_Line_A__CLR_VARI_0", "diffuse_texture": 7,
+                            "samplers": {"diffuseMapSampler": 3}}},
+        ]
+        _attach_decal_semantics(mats)
+        self.assertTrue(mats[0]["shader_ref"]["source_decal"])
+        self.assertNotIn("source_decal", mats[1]["shader_ref"])
+        self.assertNotIn("source_decal", mats[2]["shader_ref"])
 
     def test_window_surface_matches_gt6_win_out(self) -> None:
         from modkit.targets.gt7 import mdl4_compiler

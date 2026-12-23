@@ -40,7 +40,12 @@ class DmsbTable:
         self.data = data
         self.version, = struct.unpack_from('<I', data, 4)
         self.row_count, self.rows_offset, self.strings_offset = struct.unpack_from('<QQQ', data, 8)
-        self.row_size = (self.strings_offset - self.rows_offset) // self.row_count if self.row_count > 0 else 0
+        self.no_strings = self.strings_offset == 0
+        if self.no_strings and self.row_count > 0 and self.rows_offset < len(data):
+            self.row_size = (len(data) - self.rows_offset) // self.row_count
+            self.strings_offset = len(data)
+        else:
+            self.row_size = (self.strings_offset - self.rows_offset) // self.row_count if self.row_count > 0 else 0
         self.strings_len = len(data) - self.strings_offset
 
     def row(self, index: int) -> bytes:

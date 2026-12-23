@@ -80,6 +80,7 @@ class DmsbEditor:
         self.header = bytearray(data[: self.table.rows_offset])
         self.row_size = self.table.row_size
         self.rows: List[bytearray] = [bytearray(self.table.row(i)) for i in range(self.table.row_count)]
+        self.no_strings = getattr(self.table, 'no_strings', False)
         self.str_pool = bytearray(data[self.table.strings_offset :])
 
         # Build existing string -> offset cache for deduplication
@@ -169,8 +170,8 @@ class DmsbEditor:
 
         row_cnt = len(rows_out)
         rows_off = len(self.header)
-        strings_off = rows_off + row_cnt * self.row_size
+        strings_off = 0 if self.no_strings else rows_off + row_cnt * self.row_size
 
         hdr = bytearray(self.header)
         struct.pack_into('<QQQ', hdr, 8, row_cnt, rows_off, strings_off)
-        return bytes(hdr) + b''.join(bytes(r) for r in rows_out) + bytes(self.str_pool)
+        return bytes(hdr) + b''.join(bytes(r) for r in rows_out) + (b'' if self.no_strings else bytes(self.str_pool))

@@ -349,6 +349,16 @@ def load_glb_buckets(
             if hasattr(atlas, 'axles') and '|GTM_DISK_' in up_name:
                 record['route'] = 'wheel_disc'
                 continue
+            if (getattr(atlas, 'defer_exterior_canopy', False)
+                    and getattr(atlas, 'window_glass', None) is False
+                    and 'WIN_OUT' in up_name):
+                # Exterior canopy glass encloses the driver eye with outward
+                # normals; drawing it in the cockpit creates a translucent
+                # hourglass film. Keep showroom (HQ) glass, defer race body.
+                if hasattr(atlas, 'deferred_windows'):
+                    atlas.deferred_windows.add(mname)
+                record['route'] = 'deferred_exterior_canopy'
+                continue
             if (getattr(atlas, 'source_uv', False) and getattr(atlas, 'window_glass', None) is False
                     and _window_surface(up_name) and 'FRONT_GRASS_IN' in up_name):
                 atlas.deferred_windows.add(mname)
@@ -361,6 +371,12 @@ def load_glb_buckets(
                 continue
             if gt7_lod.is_lower_lod(mname, level0_prefixes):
                 record['route'] = 'duplicate_lod'
+                continue
+            if (getattr(atlas, 'separate_cabin', False)
+                    and 'BACKMIRROR' in up_name and '|INTE|' in up_name):
+                # The separate cockpit supplies the reflective room mirror;
+                # drawing the body's interior-share copy too z-fights in cockpit.
+                record['route'] = 'deferred_interior_mirror'
                 continue
             if (lighting and '|GT_NIGHT|' in up_name and
                     ('|GT_BRAKE_' not in up_name or hasattr(atlas,'brake_states'))
@@ -445,8 +461,10 @@ def load_glb_buckets(
                     if ('TEXCOORD_0' in attrs and (
                             (em.get('shader_ref') or {}).get('source_decal')
                             or '_STK_' in sh_name.upper() or '|DECAL|' in up_name)):
-                        if original_uv.min() >= -.1 and .48 <= original_uv.max() <= .6:
-                            uv = _decal_uv(original_uv)
+                        if (original_uv.min() >= -.12 and .48 <= original_uv.max() <= .7
+                                and np.all(original_uv * 32768 == np.rint(original_uv * 32768))):
+                            uv = np.clip(original_uv * 2.0, 0.0, 1.0).astype(np.float32)
+                            original_uv = uv
                     # Preserve actual diffuse bindings even on named carbon or trim shaders.
                     if g_mats[gi].get('extras', {}).get('gt5_diffuse') is not None and bucket != 'glass':
                         bucket = 'paint'
@@ -548,15 +566,18 @@ def load_glb_buckets(
                         and any(t.startswith('WIN_WAKU') for t in up_toks)
                     )
                     decal_segments = [seg for seg in up_name.split('/') if seg]
+                    material_decal = bool(sh_ref.get('source_decal'))
                     is_body_decal = (
                         tid is not None and 'TEXCOORD_0' in attrs
                         and 'alphaMapSampler' in samplers_map
-                        and bool(decal_segments)
-                        and all(
-                            any(t.split(':')[-1].startswith(('DEC_H_', 'DEC_L_', 'DEC_RB_', 'DEC_LINE_'))
-                                for t in seg.split('|'))
-                            for seg in decal_segments
-                        )
+                        and (material_decal or (
+                            bool(decal_segments)
+                            and all(
+                                any(t.split(':')[-1].startswith(('DEC_H_', 'DEC_L_', 'DEC_RB_', 'DEC_LINE_'))
+                                    for t in seg.split('|'))
+                                for seg in decal_segments
+                            )
+                        ))
                     )
                     if is_body_decal:
                         try:
@@ -590,6 +611,14 @@ def load_glb_buckets(
                         # Bias coplanar decals slightly outward along normals to prevent Z-fighting.
                         n_len = np.linalg.norm(nrm, axis=1, keepdims=True)
                         unit_n = np.divide(nrm, np.maximum(n_len, 1e-6))
+                        pos = (pos + unit_n * 0.0010).astype(np.float32)
+                    elif (tid is not None and 'TEXCOORD_0' in attrs
+                          and 'CARBON' in sh_name.upper() and 'alphaMapSampler' in samplers_map):
+                        # Carbon overlays share exact triangles with painted
+                        # body/fender layers in X2014; a tiny outward offset
+                        # avoids depth fighting without changing source mesh.
+                        n_len = np.linalg.norm(nrm, axis=1, keepdims=True)
+                        unit_n = np.divide(nrm, np.maximum(n_len, 1e-6))
                         pos = (pos + unit_n * 0.0005).astype(np.float32)
                     if is_cutout_window_frame:
                         w_img = atlas._read(tid)
@@ -601,12 +630,13 @@ def load_glb_buckets(
                             vy = np.floor(original_uv[:, 1] * ah).astype(int) % ah
                             clear = alpha_ch[vy, vx][faces].min(axis=1) < 128
                             if clear.any():
-                                ids, remap = np.unique(faces[clear].ravel(), return_inverse=True)
-                                buckets.setdefault('lens', []).append(
-                                    (pos[ids], nrm[ids], original_uv[ids], remap.astype(np.uint32)))
-                                record['lens_triangles'] = int(clear.sum())
-                                record.update(route='lens', emitted_triangles=int(clear.sum()))
+                                # Transparent window-frame triangles are holes in the
+                                # frame. Rendering them as an extra glass/lens layer
+                                # produced a translucent window-shaped mask on top of
+                                # the real cabin glass; drop them and keep only frame.
+                                record['window_cutout_dropped'] = int(clear.sum())
                                 if clear.all():
+                                    record.update(route='clear_cutout', emitted_triangles=0)
                                     continue
                                 ids, remap = np.unique(faces[~clear].ravel(), return_inverse=True)
                                 pos, nrm, uv, original_uv, idx = (
@@ -647,9 +677,18 @@ def load_glb_buckets(
                 targets = shader.get('lamp_controls', [])
                 if targets:
                     record.update(lamp_slot=shader['slot_word'] >> 16, lamp_controls=targets)
-                if (getattr(atlas,'native_lod',False) and not atlas.window_glass
+                if (not getattr(atlas, 'window_glass', False)
                         and shader.get('tail_control') and pos[:,2].min()>0 and bucket=='paint'):
                     bucket = 'stop' if any(t.get('brake_only') for t in targets) else 'tail'
+                elif (not getattr(atlas, 'window_glass', False) and targets
+                        and pos[:,2].min()>0 and bucket=='paint'
+                        and all(t.get('channel') == 'position'
+                                and t.get('parameter') == 'emissionColor' for t in targets)):
+                    # Rear position-light emitters share the tail cluster;
+                    # sending them through the unlit paint atlas made the
+                    # outer ring vanish when the brake lamp was off.
+                    bucket = 'tail'
+                    record['lamp_role'] = 'position_tail'
                 elif (getattr(atlas,'window_glass',False) and shader.get('tail_control')
                         and pos[:,2].min()>0 and bucket=='paint'):
                     # HQ template has no verified controlled-tail draw path yet.
@@ -698,6 +737,117 @@ def load_glb_buckets(
     if wiper_base is not None:
         atlas.bake_wiper_base(merged['paint'], wiper_base)
     return merged
+
+
+def resolve_cross_model_duplicates(
+    race_bytes: bytes,
+    interior_bytes: bytes,
+    race_slots: Sequence[int] = (81, 105),
+    interior_slots: Sequence[int] = (16, 35),
+    *,
+    tolerance: float = 0.0001,
+    bias: float = 0.001,
+) -> tuple[bytes, dict]:
+    """Bias near-coincident exterior race triangles outward from the cabin.
+
+    GT5 race bodies and independent cockpits are compiled separately and share
+    door/mirror/roof shell triangles within 0.1 mm. In cockpit view both draws
+    z-fight. Moving only the race-body copies slightly outward keeps exterior
+    geometry intact while letting the cockpit surface win depth.
+    """
+    race = gt7_mdl4.parse_mdl4(race_bytes, None)
+    interior = gt7_mdl4.parse_mdl4(interior_bytes, None)
+    interior_tris = []
+    interior_points = []
+    for slot in interior_slots:
+        mesh = interior.decode_mesh(slot)
+        if mesh is None:
+            continue
+        tris = mesh.positions[mesh.indices.reshape(-1, 3)].astype(np.float32)
+        interior_tris.append(tris)
+        interior_points.append(mesh.positions.astype(np.float32))
+    if not interior_tris:
+        return race_bytes, {'matched': {}, 'skipped': True}
+    itris = np.vstack(interior_tris)
+    center = np.vstack(interior_points).mean(axis=0)
+    icen = itris.mean(axis=1)
+    # Spatial buckets keep near-duplicate search linear for body meshes.
+    buckets: dict[tuple[int, int, int], list[int]] = {}
+    for i, c in enumerate(icen):
+        key = tuple(np.floor(c * 200.0).astype(int).tolist())
+        buckets.setdefault(key, []).append(i)
+    buf = bytearray(race_bytes)
+    matched_counts: dict[str, int] = {}
+    for slot in race_slots:
+        mesh = race.decode_mesh(slot)
+        if mesh is None:
+            continue
+        tris = mesh.positions[mesh.indices.reshape(-1, 3)].astype(np.float32)
+        if not len(tris):
+            continue
+        rcen = tris.mean(axis=1)
+        rnrm = mesh.normals.reshape(-1, 3)[mesh.indices.reshape(-1, 3)].mean(axis=1)
+        rnrm_len = np.linalg.norm(rnrm, axis=1, keepdims=True)
+        rnrm = np.divide(rnrm, np.maximum(rnrm_len, 1e-6))
+        matched = []
+        for i, c in enumerate(rcen):
+            key = tuple(np.floor(c * 200.0).astype(int).tolist())
+            hit = None
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        for j in buckets.get((key[0] + dx, key[1] + dy, key[2] + dz), ()):
+                            if np.linalg.norm(icen[j] - c) > tolerance:
+                                continue
+                            # same plane orientation and near-identical corners
+                            a = itris[j]
+                            b = tris[i]
+                            if min(np.max(np.abs(a - b[[0, 1, 2]])),
+                                   np.max(np.abs(a - b[[1, 2, 0]])),
+                                   np.max(np.abs(a - b[[2, 0, 1]]))) > tolerance:
+                                continue
+                            # compare face normals
+                            na = np.cross(a[1] - a[0], a[2] - a[0])
+                            nb = np.cross(b[1] - b[0], b[2] - b[0])
+                            if np.linalg.norm(na) < 1e-12 or np.linalg.norm(nb) < 1e-12:
+                                continue
+                            if np.dot(na, nb) / (np.linalg.norm(na) * np.linalg.norm(nb)) < 0.9:
+                                continue
+                            hit = i
+                            break
+                        if hit is not None:
+                            break
+                    if hit is not None:
+                        break
+                if hit is not None:
+                    break
+            if hit is not None:
+                matched.append(i)
+        if not matched:
+            continue
+        matched_counts[str(slot)] = len(matched)
+        delta = np.zeros_like(mesh.positions)
+        counts = np.zeros((len(mesh.positions), 1), dtype=np.float32)
+        idx_tri = mesh.indices.reshape(-1, 3)
+        for i in matched:
+            n = rnrm[i]
+            if np.dot(n, rcen[i] - center) < 0:
+                n = -n
+            for vi in idx_tri[i]:
+                delta[vi] += n * bias
+                counts[vi] += 1
+        pos = mesh.positions.astype(np.float32).copy()
+        pos += delta / np.maximum(counts, 1)
+        idx = mesh.indices.reshape(-1).astype(np.uint32)
+        _patch_mesh_entry_with_buffers(
+            buf, race._mesh_tbl, slot, race.fvfs,
+            pos, mesh.normals.astype(np.float32), mesh.uvs.astype(np.float32), idx,
+        )
+    if not matched_counts:
+        return race_bytes, {'matched': {}}
+    buf.extend(bytes(-len(buf) % 256))
+    struct.pack_into('<I', buf, 12, len(buf) - struct.unpack_from('<I', buf, 8)[0])
+    return bytes(buf), {'matched': matched_counts}
 
 
 def _patch_mesh_entry_with_buffers(

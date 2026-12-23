@@ -28,6 +28,12 @@ def wheel_table(root):
     return source_table(root, 'WHEEL')
 
 
+SPECIAL_NATIVE_TIRES = {
+    # Native GT7 X2014 Standard uses RACING_03_SOFT for gt5p_f1_07.
+    'gt5p_f1_07': 'RACING_03_SOFT',
+}
+
+
 def engine_lists(spec, mu, el, epl, tk=None):
     """Build a stock exhaust and two sparse GT7 lists, with no upgrade IDs."""
     if (mu.row_size, el.row_size, epl.row_size) != (104, 72, 200):
@@ -793,50 +799,7 @@ def running_base(editor, phys, category, native_classes):
     return row
 
 
-def _gt6_special_tire(editor, compound, compounds, compounds_ed=None):
-    """Return (tire_id, label, created) for a non-standard GT6 compound.
-
-    The target TIRECOMPOUND table retains legacy GT6 rows (for example
-    ``gt5p_f1_07`` = 3914), but no TIRE row references them. Clone the racing
-    row layout and point its three compound slots at the source IDs when the
-    source provided them; keep an existing matching row instead of duplicating.
-    """
-    if editor.row_size != 80 or not compounds:
-        raise ValueError('Unsupported GT7 tire layout or missing compounds')
-    if len(compounds) > 3 or any(not isinstance(v, int) or not 0 < v < 0xFFFFFFFF for v in compounds):
-        raise ValueError(f'Unsupported GT6 tire compound ids {compounds!r}')
-    if compounds_ed is not None:
-        known = {compounds_ed.u32(r, 0) for r in compounds_ed.rows}
-        missing = [int(v) for v in compounds if int(v) not in known]
-        if missing:
-            raise ValueError(f'Unknown GT7 TIRECOMPOUND ids {missing}')
-    values = [int(v) for v in compounds]
-    values.extend([0xFFFFFFFF] * (3 - len(values)))
-    for row in editor.rows:
-        if [editor.u32(row, off) for off in (0x28, 0x2C, 0x30)] == values:
-            return editor.u32(row, 0), editor.get_str(row, 8), False
-    templates = [r for r in editor.rows if editor.get_str(r, 8) in ('RACING_01_HARD', 'RACING_04_STANDARD')]
-    if not templates:
-        raise ValueError('No racing tire row template for GT6 special compound')
-    template = bytearray(templates[0])
-    if editor.u32(template, 0x18) != 8:
-        raise ValueError('Unexpected racing tire class index in template')
-    row = bytearray(template)
-    existing = {editor.u32(r, 0) for r in editor.rows}
-    tire_id = 11300  # opaque TIRE row ID; keep clear of the TYPE1 range
-    while tire_id in existing:
-        tire_id += 1
-    label = 'RACING_' + str(compound).upper()
-    editor.set_u32(row, 0, tire_id)
-    editor.set_str(row, 8, label)
-    for off, val in zip((0x28, 0x2C, 0x30), values):
-        editor.set_u32(row, off, val)
-    editor.rows.append(row)
-    return tire_id, label, True
-
-
-def stock_lists(spec, parts, categories, tires, controllers, clutches, ascc=None, tcsc=None,
-                compounds_ed=None):
+def stock_lists(spec, parts, categories, tires, controllers, clutches, ascc=None, tcsc=None):
     """Start with no installed parts. Resolve shared stock IDs using GT5 labels."""
     if (parts.row_size, categories.row_size) != (112, 248):
         raise ValueError('Unexpected part list layout')
@@ -892,31 +855,20 @@ def stock_lists(spec, parts, categories, tires, controllers, clutches, ascc=None
                     target = f'{group}_0{code[1]}_{grade}'
                     mode = 'mapped'
                 else:
-                    compounds = gt6_tires.get(f'{key}_compounds')
-                    try:
-                        if compounds:
-                            tire_id, target, created = _gt6_special_tire(
-                                tires, compound, compounds, compounds_ed=compounds_ed)
-                            mode = 'special_inserted' if created else 'special_mapped'
-                        else:
-                            mode = 'special_fallback'
-                            reason = 'missing compound list'
-                    except (ValueError, KeyError) as exc:
-                        mode = 'special_fallback'
-                        reason = str(exc)
-            elif compound:
-                compounds = gt6_tires.get(f'{key}_compounds')
-                try:
-                    if compounds:
-                        tire_id, target, created = _gt6_special_tire(
-                            tires, compound, compounds, compounds_ed=compounds_ed)
-                        mode = 'special_inserted' if created else 'special_mapped'
-                    else:
-                        mode = 'special_fallback'
-                        reason = 'missing compound list'
-                except (ValueError, KeyError) as exc:
+                    # Native GT7 TIRELIST has fixed 14 class slots and the
+                    # engine's TIRE enum tops out below synthetic IDs; adding
+                    # a TIRE row without registering it there breaks PP/tire
+                    # simulation. Use the native cross-generation row for the
+                    # same GT6 compound, or fail closed to RACING_01_HARD.
+                    target = SPECIAL_NATIVE_TIRES.get(compound, 'RACING_01_HARD')
                     mode = 'special_fallback'
-                    reason = str(exc)
+                    reason = (f'{compound}: using native {target} row; '
+                              'synthetic TIRE rows are not registered in TIRELIST/TIRE_MAX')
+            elif compound:
+                target = SPECIAL_NATIVE_TIRES.get(compound, 'RACING_01_HARD')
+                mode = 'special_fallback'
+                reason = (f'{compound}: using native {target} row; '
+                          'synthetic TIRE rows are not registered in TIRELIST/TIRE_MAX')
             if tire_id is None:
                 tire_id = lookup(tires, target)
             struct.pack_into('<II', pl, 56 + axle * 8, tire_id, axle + 1)

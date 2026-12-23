@@ -168,6 +168,20 @@ def _attach_lamp_controls(materials: list[dict[str, Any]], controls: dict[Any, A
             shader["tail_control"] = True
 
 
+def _attach_decal_semantics(materials: list[dict[str, Any]]) -> None:
+    """Mark source decal materials for half-sheet UV scaling and alpha cutout."""
+    for material in materials:
+        shader = material.get("shader_ref")
+        if not shader:
+            continue
+        name = str(shader.get("name") or "").upper()
+        samplers = shader.get("samplers") or {}
+        if (shader.get("diffuse_texture") is not None
+                and "alphaMapSampler" in samplers
+                and ("DEC" in name or "CC_LINE" in name)):
+            shader["source_decal"] = True
+
+
 def export_car_ir_from_dir(
     car_label: str,
     source_dir: Path | str,
@@ -278,6 +292,7 @@ def export_car_ir_from_dir(
         )
         hq_ctrls = _safe_read_lamp_controls(body_bytes)
         _attach_lamp_controls(mdl.materials, hq_ctrls)
+        _attach_decal_semantics(mdl.materials)
         materials_doc["textures"] = extract_gt6_textures_from_packs(body_bytes, hq_bufs, tex_dir)
         materials_doc["exterior_materials"] = mdl.materials
         materials_doc["lamp_controls"] = hq_ctrls
@@ -297,6 +312,7 @@ def export_car_ir_from_dir(
         )
         r_ctrls = _safe_read_lamp_controls(r_bytes)
         _attach_lamp_controls(rmdl.materials, r_ctrls)
+        _attach_decal_semantics(rmdl.materials)
         race_tex_dir = geom_dir / "race_textures"
         race_mats_doc = {
             "textures": extract_gt6_textures_from_packs(r_bytes, r_bufs, race_tex_dir),

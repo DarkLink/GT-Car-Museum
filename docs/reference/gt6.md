@@ -42,8 +42,11 @@ unresolved fields remain explicit rather than inferred.
   median-dot guard and explicit smooth-fallback counters), canonical
   `LEVEL_0` sibling LOD matching, VM-derived LOD/interior/caliper roles, and
   texture extraction by explicit texture ID with inline fallback. Half-sheet
-  window-frame UVs are scaled once and reused for alpha cutouts; decal bias is
-  applied only when every non-empty mesh-name segment is a `DEC_` segment.
+  window-frame UVs are scaled once and reused for alpha cutouts; decal
+  materials export `source_decal`, share one half-sheet UV scale with alpha
+  cutout/bias, and carbon overlays are biased to avoid coplanar depth fighting.
+  Race exterior canopy glass that encloses the cockpit eye is deferred so it
+  cannot render as a translucent film from inside the cockpit.
 - **Wheels, interiors, meters**: inline PMSH models occur for wheels and
   interiors; interiors may be split (`interior` + `interior_s`); meter payloads
   use STRB timelines/frames including frame-label tables and multiple quads.
@@ -55,8 +58,10 @@ unresolved fields remain explicit rather than inferred.
   under `gt6_raw` while normalized fields are exposed for the target layer.
   Enum fields are passed through by target-engine field boundary rather than a
   hard-coded native-value whitelist; out-of-range values fail explicitly.
-  Special tire compounds reuse retained GT7 `TIRECOMPOUND` rows and create an
-  explicit new `TIRE` row when needed.
+  Special tire compounds fail closed to a native cross-generation `TIRE` row
+  (`gt5p_f1_07` -> `RACING_03_SOFT`) with a recorded reason; synthetic TIRE
+  rows are not emitted because GT7's native TIRELIST/TIRE_MAX surface does not
+  register new class rows.
 - **RT04 text**: descriptions come from user-supplied extracted RT04 files.
 
 ## Parity and limitations
