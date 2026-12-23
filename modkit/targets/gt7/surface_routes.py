@@ -40,6 +40,8 @@ def cabin_surface(path):
     if 'SHARE_GROUP' in parts:
         parts.discard('GTBE_INTERIOR_SHARE')
     return bool(parts & {'GTBE_INTERIOR_SHARE', 'INTE', 'INTE_H', 'INTE1', 'INTERIOR_L',
+                         'INNER1', 'INNER_NEW1', 'STEER_YTANI_INNER', 'STEER_YTANI_INNER1',
+                         'INNER_STEER', 'CANOPY1',
                          'GT_INTERIOR', 'STEERING', 'STEER',
                          'DRIVER_INTERIORS_FOR_MENU', 'MENU_INTERIORS', 'INTERIOR_MODEL1',
                          'LOD_INTERORS', 'LM_LOD_INTERIOR_PARTS', 'L_INTERIOR1'})

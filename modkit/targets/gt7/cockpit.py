@@ -509,12 +509,11 @@ def _decode_interior_tex(raw, entries, tid, packs):
 
 
 def build(root, template, *, display=None, window_panes=None):
-    screens = {}
+    screens_by_slot = {}
     auxiliary = {}
     passes = {21: ('CAR_WINDOW_STENCILS', -1), 96: ('CAR_WINDOW_STENCILS', -1),
               81: ('GTBE_OCCLUSION_MAIN', -1), 82: ('GTBE_INTERIOR_DEPTH', -1), 74: ('GTBE_INTERIOR_SHADOW', -1),
               78: ('GTBE_INTERIOR_SHADOW', 22)}
-    screen_slot = None
     inv = json.loads((root/'source_inventory.json').read_text('utf8'))
     rel = 'car/interior/' + str(inv.get('model_code', ''))
     asset_path, path = _find_source_asset(root, inv, rel, '__interior')
@@ -603,6 +602,48 @@ def build(root, template, *, display=None, window_panes=None):
     normal_maps = {}
     keys, bindings = {}, {}
     lighting = {}
+
+    def _is_explicit_display(mi, parts):
+        return bool(display and (mi == display.get('face') or 'LCD' in parts
+                                 or 'METER_INTERIOR_FLASH' in parts
+                                 or 'SHIFT_LUMP' in parts
+                                 or 'FL_SPEED_DIGIT_STR_' in parts
+                                 or any(t.startswith('GT_EXT_METER') for t in parts)))
+
+    display_mats = set()
+    display_uv_bounds = {}
+    if display:
+        for _i, _name in sorted(src.mesh_names.items()):
+            _parts = _name.upper().split('|')
+            if _parts[1] != 'GTBE_INTERIOR':
+                continue
+            if _i in display.get('mask_meshes', []):
+                continue
+            if any(t in _parts for t in ('GT_INTERIOR_WINDOW', 'GT_NIGHT', 'GT_BRAKE_ON', 'WET')):
+                continue
+            if compiler._window_surface(_name):
+                continue
+            if any(t.startswith(('GTM_SUSPENSION_', 'GTM_DISK_', 'GT_CUSTOM_CALIPER_')) for t in _parts):
+                continue
+            if _is_explicit_display(_i, _parts):
+                _dm = pmsh_map.get(_i) or src.decode_mesh(_i)
+                if _dm is not None:
+                    display_mats.add(_dm.mat_idx)
+        if display_mats:
+            for _i, _name in sorted(src.mesh_names.items()):
+                _parts = _name.upper().split('|')
+                if _parts[1] != 'GTBE_INTERIOR':
+                    continue
+                if any(t in _parts for t in ('GT_INTERIOR_WINDOW', 'GT_NIGHT', 'GT_BRAKE_ON', 'WET')):
+                    continue
+                if _i in display.get('mask_meshes', []) or compiler._window_surface(_name):
+                    continue
+                _dm = pmsh_map.get(_i) or src.decode_mesh(_i)
+                if _dm is not None and _dm.mat_idx in display_mats and len(_dm.uvs):
+                    lo, hi = _dm.uvs.min(0), _dm.uvs.max(0)
+                    prev = display_uv_bounds.get(_dm.mat_idx)
+                    display_uv_bounds[_dm.mat_idx] = (lo, hi) if prev is None else (np.minimum(prev[0], lo), np.maximum(prev[1], hi))
+
     for i, name in sorted(src.mesh_names.items()):
         parts = name.upper().split('|')
         if parts[1] in ('GTBE_INTERIOR_DEPTH', 'GTBE_INTERIOR_SHADOW'):
@@ -641,21 +682,32 @@ def build(root, template, *, display=None, window_panes=None):
         if 'GTAOROTATE' in name.upper() and np.linalg.norm(mesh.positions.mean(0)) < .1:
             deferred[i] = 'local pivot'
             continue
+        shader = materials[mesh.mat_idx]['shader_ref']
+        tid = shader.get('diffuse_texture')
+        sh_upper = (shader.get('name') or '').upper()
+        if tid is None and (
+            ('GLASS' in parts and any(k in sh_upper for k in ('WINDOW', 'GLASS')))
+            or ('GRASS' in sh_upper and any('HUD' in p for p in parts))
+        ):
+            deferred[i] = 'transparent pane'
+            continue
         moving = any(t in parts for t in ('STEERING','STEER_ROTATE','ROTATE_STEER','STEER_YTANI_INNER','INNER_STEER'))
-        is_display = bool(display and (i == display.get('face') or 'LCD' in parts or 'METER_INTERIOR_FLASH' in parts
-                                       or 'FL_SPEED_DIGIT_STR_' in parts
-                                       or any(t.startswith('GT_EXT_METER') for t in parts)))
-        if 'METER' in name.upper() or 'LCD' in parts or 'FL_SPEED_DIGIT_STR_' in parts:
+        is_display = bool(display and (_is_explicit_display(i, parts) or mesh.mat_idx in display_mats))
+        if 'METER' in name.upper() or 'LCD' in parts or 'FL_SPEED_DIGIT_STR_' in parts or 'SHIFT_LUMP' in parts:
             gauges.append(i)
         if is_display:
             slot = 49 if (moving or 'STEERING' in parts) else 61
-            if screen_slot not in (None, slot):
-                raise ValueError('Mixed moving and fixed display')
-            screen_slot = slot
-            uv = mesh.uvs / mesh.uvs.max(0) if i == display.get('face') else np.clip(mesh.uvs,0,1)
-            screens[i] = mesh.positions, mesh.normals, uv, mesh.indices.reshape(-1)
+            uv = mesh.uvs
+            if i == display.get('face'):
+                uv = uv / uv.max(0)
+            else:
+                if is_pmsh and mesh.mat_idx in display_uv_bounds:
+                    lo, hi = display_uv_bounds[mesh.mat_idx]
+                    if np.all(lo >= -0.02) and np.all(hi <= 0.52):
+                        uv = uv * 2.0
+                uv = np.clip(uv, 0, 1)
+            screens_by_slot.setdefault(slot, {})[i] = mesh.positions, mesh.normals, uv, mesh.indices.reshape(-1)
             continue
-        shader = materials[mesh.mat_idx]['shader_ref']
         # Dashboard annunciators are conditional emissive alpha cards.
         # The opaque static atlas cannot represent their inactive state.
         if (any(t.split(':')[-1].startswith('DISPLAY_ICONS') for t in parts)
@@ -699,10 +751,13 @@ def build(root, template, *, display=None, window_panes=None):
                            parameters=surfaces.parameter_colors(src,shader))
 
     backing = None
-    if screen_slot == 61 and 'face' not in display:
+    if 61 in screens_by_slot and 'face' not in display:
         from modkit.targets.gt7.dial_backing import recover
-        backing = recover(src,materials,entries,screens,draws,bindings)
+        backing = recover(src,materials,entries,screens_by_slot[61],draws,bindings)
     screen_reference = 13 if backing else 61
+    active_screen_slots = sorted(screens_by_slot)
+    primary_screen_slot = 61 if 61 in screens_by_slot else (active_screen_slots[0] if active_screen_slots else None)
+    all_screen_meshes = sorted(i for grp in screens_by_slot.values() for i in grp)
     atlas = flat.finish()
     if mapped:
         color, normal_image = relief.finish(), normals.finish()
@@ -755,14 +810,17 @@ def build(root, template, *, display=None, window_panes=None):
         chunks.append(wheel)
         live += (48,)
     if display:
-        if not screens or not any(x.mesh_idx == screen_slot and
-                                  (x.bone_slot == 22 if screen_slot == 49 else x.bone_slot < 0)
-                                  for x in mdl.walk_model_vm('GTBE_INTERIOR')):
+        if not active_screen_slots:
             raise ValueError('Missing dynamic meter draw')
         if mdl.materials[mdl.resolve_mesh_material(screen_reference)[0]].tex_ids != ([46,33] if backing else [33]):
             raise ValueError('Unknown display sampler')
-        live += (screen_slot,)
-        chunks.append(compiler._merge_bucket_geometry(screens))
+        for slot in active_screen_slots:
+            if not any(x.mesh_idx == slot and
+                       (x.bone_slot == 22 if slot == 49 else x.bone_slot < 0)
+                       for x in mdl.walk_model_vm('GTBE_INTERIOR')):
+                raise ValueError('Missing dynamic meter draw')
+            live += (slot,)
+            chunks.append(compiler._merge_bucket_geometry(screens_by_slot[slot]))
     if 82 in auxiliary:
         auxiliary[81] = auxiliary[82]
     for slot, parts in auxiliary.items():
@@ -787,7 +845,7 @@ def build(root, template, *, display=None, window_panes=None):
             compiler._collapse_mesh_ranges(out, mdl._mesh_tbl, i)
             compiler._collapse_mesh_ranges_r2(out, mdl._mesh_tbl, i)
     for i, chunk in zip(live, chunks):
-        ref = screen_reference if i == screen_slot else 36 if i in normal_slots else 35
+        ref = screen_reference if i in screens_by_slot else 36 if i in normal_slots else 35
         src_off, dst = (mdl._mesh_tbl + j*128 for j in (ref, i))
         if i not in auxiliary:
             # The old 48/49 two-stream flags are incompatible with inline FVF 3.
@@ -828,8 +886,9 @@ def build(root, template, *, display=None, window_panes=None):
                                    source_triangles=sum(len(x[3])//3 for x in v.values()),
                                    triangles=len(chunks[live.index(k)][3])//3)
                             for k,v in auxiliary.items()},
-                 gauges=gauges, meshes=sorted([*draws, *mapped, *steering, *screens]), steering=list(steering),
-                 display_slot=screen_slot, display_meshes=list(screens),
+                 gauges=gauges, meshes=sorted([*draws, *mapped, *steering, *all_screen_meshes]), steering=list(steering),
+                 display_slot=primary_screen_slot, display_slots=active_screen_slots,
+                 display_meshes=all_screen_meshes,
                  triangles=sum(len(chunk[-1])//3 for chunk in chunks), texture=texture)
     if mapped:
         stats['normal_atlas'] = relief_stats

@@ -766,5 +766,122 @@ class TestGt6FanCarSupport(unittest.TestCase):
         np.testing.assert_allclose(vec, [-0.186, 0.595, -0.873], atol=1e-5)
 
 
+class TestGt6V2Regressions(unittest.TestCase):
+    def test_gt6_suspension_row_writes_all_14_damper_and_margin_fields(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from modkit.targets.gt7 import stock_import
+
+        class _FakeEditor:
+            row_size = 1000
+            name = "SUSPENSION.dmsb"
+            rows: list[bytes] = []
+
+            def set_u32(self, buf, off, val):
+                struct.pack_into("<I", buf, off, val)
+
+            def set_f64(self, buf, off, val):
+                struct.pack_into("<d", buf, off, float(val))
+
+            def set_str(self, _buf, _off, _val):
+                pass
+
+        phys = {
+            "suspension": {"damper_adjusters": [{"levels": 10}]},
+            "gt6_raw": {
+                "SUSPENSION": {
+                    "brmarginF": 15, "brmarginR": 20,
+                    "limrF": 125, "limrR": 130,
+                    "bumprubberDMF": 50, "bumprubberDMR": 55,
+                    "dampV1BF": 30, "dampV1BR": 31, "dampV2BF": 70, "dampV2BR": 71,
+                    "dampV1RF": 32, "dampV1RR": 33, "dampV2RF": 72, "dampV2RR": 73,
+                }
+            },
+        }
+        ed = _FakeEditor()
+        with patch.object(stock_import, "_stock_mode", return_value=bytes(1000 - 0x3E0)):
+            row = stock_import.suspension_row(ed, phys)
+        self.assertEqual(struct.unpack_from("<I", row, 24)[0], 9004)
+        self.assertAlmostEqual(struct.unpack_from("<d", row, 0xE0)[0], 15.0)
+        self.assertAlmostEqual(struct.unpack_from("<d", row, 0xE8)[0], 20.0)
+        self.assertAlmostEqual(struct.unpack_from("<d", row, 0x100)[0], 125.0)
+        self.assertAlmostEqual(struct.unpack_from("<d", row, 0x108)[0], 130.0)
+        self.assertAlmostEqual(struct.unpack_from("<d", row, 0x198)[0], 100.0)
+        self.assertAlmostEqual(struct.unpack_from("<d", row, 0x1A0)[0], 110.0)
+        for off, exp in zip(range(0x1A8, 0x1E8, 8), (0.30, 0.31, 0.70, 0.71, 0.32, 0.33, 0.72, 0.73)):
+            self.assertAlmostEqual(struct.unpack_from("<d", row, off)[0], exp, places=6)
+
+    def test_gt6_engine_lists_links_stock_turbinekit_only_when_turbo(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from modkit.targets.gt7 import stock_import
+
+        class _Ed:
+            def __init__(self, row_size, start_id=1):
+                self.row_size = row_size
+                self.rows = []
+                self._id = start_id
+
+            def max_u32(self, _off=0):
+                return max((struct.unpack_from("<I", r, 0)[0] for r in self.rows), default=self._id - 1)
+
+            def set_u32(self, buf, off, val):
+                struct.pack_into("<I", buf, off, val)
+
+            def set_f64(self, buf, off, val):
+                struct.pack_into("<d", buf, off, float(val))
+
+            def set_str(self, _buf, _off, _val):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ir = Path(tmp)
+            (ir / "source_inventory.json").write_text("{}", encoding="utf-8")
+            mu, el, epl, tk = _Ed(104, 10), _Ed(72, 20), _Ed(200, 30), _Ed(112, 18000)
+            spec_turbo = {
+                "ir_dir": str(ir),
+                "label": "sample_turbo",
+                "phys": {
+                    "gt6_raw": {
+                        "MUFFLER": {"category": 0},
+                        "TURBINEKIT": {
+                            "category": 0, "wastegate": 20, "boost1": 20,
+                            "peakrpm1": 170, "response1": 120,
+                            "boost2": 0, "peakrpm2": 0, "response2": 0,
+                        },
+                    }
+                },
+            }
+            eng, parts = stock_import.engine_lists(spec_turbo, mu, el, epl, tk=tk)
+            self.assertEqual(len(tk.rows), 1)
+            tid = struct.unpack_from("<I", tk.rows[0], 0)[0]
+            self.assertEqual(struct.unpack_from("<I", eng, 0x28)[0], tid)
+            self.assertEqual(struct.unpack_from("<I", parts, 0x64)[0], tid)
+            self.assertEqual(struct.unpack_from("<I", tk.rows[0], 0x18)[0], 17000)
+            self.assertAlmostEqual(struct.unpack_from("<d", tk.rows[0], 0x20)[0], 2.0)
+            self.assertAlmostEqual(struct.unpack_from("<d", tk.rows[0], 0x28)[0], 2.0)
+            self.assertAlmostEqual(struct.unpack_from("<d", tk.rows[0], 0x30)[0], 17000.0)
+            self.assertAlmostEqual(struct.unpack_from("<d", tk.rows[0], 0x38)[0], 12.0)
+
+            spec_na = {
+                "ir_dir": str(ir),
+                "label": "sample_na",
+                "phys": {"gt6_raw": {"MUFFLER": {"category": 0}, "TURBINEKIT": {"wastegate": 0, "boost1": 0}}},
+            }
+            eng_na, parts_na = stock_import.engine_lists(spec_na, mu, el, epl, tk=tk)
+            self.assertEqual(len(tk.rows), 1)
+            self.assertEqual(struct.unpack_from("<I", eng_na, 0x28)[0], 0xFFFFFFFF)
+            self.assertEqual(struct.unpack_from("<I", parts_na, 0x64)[0], 0xFFFFFFFF)
+
+    def test_cabin_surface_matches_x2014_inner_tokens_without_exterior_false_positives(self) -> None:
+        from modkit.targets.gt7 import surface_routes
+
+        self.assertTrue(surface_routes.cabin_surface("|GTBE_BODY|FIX|GT_LOD|LOD_L|Inner1|Steer_ytani_inner1|foo|"))
+        self.assertTrue(surface_routes.cabin_surface("|GTBE_BODY|FIX|GT_LOD|LOD_L|Inner|INNER_new1|bar|"))
+        self.assertTrue(surface_routes.cabin_surface("|GTBE_BODY|FIX|GT_LOD|LOD_L|Inner1|CANOPY1|baz|"))
+        self.assertFalse(surface_routes.cabin_surface("|GTBE_BODY|FIX|GT_LOD|LOD_H|BODY|MAIN_PANEL|"))
+        self.assertFalse(surface_routes.cabin_surface("|GTBE_BODY|FIX|GT_LOD|LOD_H|WIN_H|Win_waku_Out_1|"))
+
+
 if __name__ == "__main__":
     unittest.main()

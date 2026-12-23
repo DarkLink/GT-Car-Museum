@@ -28,7 +28,7 @@ def wheel_table(root):
     return source_table(root, 'WHEEL')
 
 
-def engine_lists(spec, mu, el, epl):
+def engine_lists(spec, mu, el, epl, tk=None):
     """Build a stock exhaust and two sparse GT7 lists, with no upgrade IDs."""
     if (mu.row_size, el.row_size, epl.row_size) != (104, 72, 200):
         raise ValueError('Unsupported GT7 stock exhaust layout')
@@ -68,6 +68,31 @@ def engine_lists(spec, mu, el, epl):
     parts[0x1c:0xc4] = b'\xff' * 168
     el.set_u32(engine, 0x2c, mid)
     epl.set_u32(parts, 0x7c + 4 * kind, mid)
+    if tk is not None and 'gt6_raw' in spec['phys']:
+        tk_raw = spec['phys']['gt6_raw'].get('TURBINEKIT') or {}
+        if tk_raw and (float(tk_raw.get('wastegate') or 0) > 0 or float(tk_raw.get('boost1') or 0) > 0):
+            if tk.row_size != 112:
+                raise ValueError('Unsupported GT7 stock turbine layout')
+            tk_cat = int(tk_raw.get('category') or 0)
+            if not (0 <= tk_cat <= 3):
+                raise ValueError(f'Unsupported GT6 TURBINEKIT category {tk_cat}')
+            trow = bytearray(tk.row_size)
+            tid = tk.max_u32(0) + 1
+            tk.set_u32(trow, 0, tid)
+            tk.set_str(trow, 8, f"tk_{spec['label']}_a")
+            tk.set_str(trow, 16, spec['label'])
+            tk.set_u32(trow, 0x18, 17000 + tk_cat)
+            tk.set_u32(trow, 0x1c, 0)
+            tk.set_f64(trow, 0x20, float(tk_raw.get('wastegate') or 0) / 10.0)
+            tk.set_f64(trow, 0x28, float(tk_raw.get('boost1') or 0) / 10.0)
+            tk.set_f64(trow, 0x30, float(tk_raw.get('peakrpm1') or 0) * 100.0)
+            tk.set_f64(trow, 0x38, float(tk_raw.get('response1') or 0) / 10.0)
+            tk.set_f64(trow, 0x40, float(tk_raw.get('boost2') or 0) / 10.0)
+            tk.set_f64(trow, 0x48, float(tk_raw.get('peakrpm2') or 0) * 100.0)
+            tk.set_f64(trow, 0x50, float(tk_raw.get('response2') or 0) / 10.0)
+            tk.rows.append(trow)
+            el.set_u32(engine, 0x28, tid)
+            epl.set_u32(parts, 0x64 + 4 * tk_cat, tid)
     # Preserve the native list footer independently of optional part IDs.
     epl.set_u32(parts, 0xc4, 5)
     return engine, parts
@@ -519,6 +544,26 @@ def suspension_row(editor, phys):
         editor.set_u32(row, 24, category)
         for pos in (32, 40):
             editor.set_str(row, pos, '-')
+        su_raw = phys['gt6_raw'].get('SUSPENSION') or {}
+        for pos, key, scale in (
+            (0xe0, 'brmarginF', 1.0),
+            (0xe8, 'brmarginR', 1.0),
+            (0x100, 'limrF', 1.0),
+            (0x108, 'limrR', 1.0),
+            (0x198, 'bumprubberDMF', 2.0),
+            (0x1a0, 'bumprubberDMR', 2.0),
+            (0x1a8, 'dampV1BF', 0.01),
+            (0x1b0, 'dampV1BR', 0.01),
+            (0x1b8, 'dampV2BF', 0.01),
+            (0x1c0, 'dampV2BR', 0.01),
+            (0x1c8, 'dampV1RF', 0.01),
+            (0x1d0, 'dampV1RR', 0.01),
+            (0x1d8, 'dampV2RF', 0.01),
+            (0x1e0, 'dampV2RR', 0.01),
+        ):
+            val = su_raw.get(key)
+            if val is not None:
+                editor.set_f64(row, pos, float(val) * scale)
         for pos in (0x2d8, 0x2f8):
             editor.set_f64(row, pos, levels)
         for pos in range(0x320, 0x3e0, 32):

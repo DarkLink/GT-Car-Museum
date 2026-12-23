@@ -660,6 +660,8 @@ def build_preview(
     if stock_parts and not (stock_records and running_gear):
         raise ValueError('Stock parts require stock records and the GT5 running gear')
     ed_mu = open_ed('MUFFLER.dmsb') if stock_parts else None
+    ed_tk = open_ed('TURBINEKIT.dmsb') if (stock_parts and 'TURBINEKIT.dmsb' in path_by_base) else None
+    tk_initial_rows = len(ed_tk.rows) if ed_tk is not None else 0
     ed_epl = open_ed('EnginePartsList.dmsb')
     ed_pl = open_ed('PartsList.dmsb')
     ed_pcl = open_ed('PartsCategoryList.dmsb')
@@ -883,7 +885,7 @@ def build_preview(
         if not source_dimensions:
             base_eng = ed_eng.rows[_find_row_idx(ed_eng, 0x10, dlbl)]
         if stock_parts:
-            base_el, base_epl = stock_import.engine_lists(spec, ed_mu, ed_el, ed_epl)
+            base_el, base_epl = stock_import.engine_lists(spec, ed_mu, ed_el, ed_epl, tk=ed_tk)
         else:
             base_el = ed_el.rows[_find_row_idx(ed_el, 0x08, f'el_{dlbl}')]
             base_epl = ed_epl.rows[_find_row_idx(ed_epl, 0x08, f'epl_{dlbl}')]
@@ -1165,6 +1167,8 @@ def build_preview(
         save_ed(ed_va)
     if ed_mu is not None:
         save_ed(ed_mu)
+    if ed_tk is not None and len(ed_tk.rows) != tk_initial_rows:
+        save_ed(ed_tk)
     introductions = dealer_intros.register(open_ed, save_ed, car_specs, RTEXT_LANGS, pack=pack) if dealer_dialogue else {}
 
     new_gpb_entries = [(p, data_by_path[p]) for p, _ in gpb_entries]

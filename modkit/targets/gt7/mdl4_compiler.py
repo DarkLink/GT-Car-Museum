@@ -517,9 +517,36 @@ def load_glb_buckets(
                 if atlas is not None and bucket == 'paint':
                     tid = g_mats[gi].get('extras', {}).get('gt5_diffuse') if 0 <= gi < len(g_mats) else None
                     cabin = getattr(atlas, 'separate_cabin', False) and atlas.cabin_surface(mname)
+                    sh_ref = em.get('shader_ref') or {}
+                    samplers_map = sh_ref.get('samplers', {})
+                    is_cutout_window_frame = (
+                        tid is not None and 'TEXCOORD_0' in attrs
+                        and 'alphaMapSampler' in samplers_map
+                        and any(t.startswith('WIN_WAKU') for t in up_name.split('|'))
+                    )
+                    if is_cutout_window_frame:
+                        w_img = atlas._read(tid)
+                        if w_img.mode == 'RGBA' and int(np.asarray(w_img.getchannel('A')).min()) < 128:
+                            alpha_ch = np.asarray(w_img.getchannel('A'))
+                            ah, aw = alpha_ch.shape
+                            faces = idx.reshape(-1, 3)
+                            vx = np.floor(original_uv[:, 0] * aw).astype(int) % aw
+                            vy = np.floor(original_uv[:, 1] * ah).astype(int) % ah
+                            clear = alpha_ch[vy, vx][faces].min(axis=1) < 128
+                            if clear.any():
+                                ids, remap = np.unique(faces[clear].ravel(), return_inverse=True)
+                                buckets.setdefault('lens', []).append(
+                                    (pos[ids], nrm[ids], original_uv[ids], remap.astype(np.uint32)))
+                                record['lens_triangles'] = int(clear.sum())
+                                record.update(route='lens', emitted_triangles=int(clear.sum()))
+                                if clear.all():
+                                    continue
+                                ids, remap = np.unique(faces[~clear].ravel(), return_inverse=True)
+                                pos, nrm, uv, original_uv, idx = (
+                                    pos[ids], nrm[ids], uv[ids], original_uv[ids], remap.astype(np.uint32))
                     if (lighting and tid is not None and 'TEXCOORD_0' in attrs
-                            and (((em.get('shader_ref') or {}).get('front_lamp_alpha') and pos[:,2].max()<0)
-                                 or ((em.get('shader_ref') or {}).get('rear_cover') and pos[:,2].min()>0))):
+                            and ((sh_ref.get('front_lamp_alpha') and pos[:,2].max()<0)
+                                 or (sh_ref.get('rear_cover') and pos[:,2].min()>0))):
                         faces = idx.reshape(-1,3)
                         clear = source_lights.cover_faces(atlas._read(tid),original_uv,idx,
                                                           trim=bool(em['shader_ref'].get('rear_cover')))
