@@ -883,5 +883,169 @@ class TestGt6V2Regressions(unittest.TestCase):
         self.assertFalse(surface_routes.cabin_surface("|GTBE_BODY|FIX|GT_LOD|LOD_H|WIN_H|Win_waku_Out_1|"))
 
 
+class TestGt6V3StaticAuditFixes(unittest.TestCase):
+    def test_active_wing_row_type_9_and_disabled(self) -> None:
+        from modkit.targets.gt7 import stock_import
+
+        class _AwEd:
+            row_size = 408
+
+            def __init__(self):
+                self.rows = []
+
+            def u32(self, buf, off):
+                return struct.unpack_from("<I", buf, off)[0]
+
+            def max_u32(self, _off=0):
+                return max((self.u32(r, 0) for r in self.rows), default=17000)
+
+            def set_u32(self, buf, off, val):
+                struct.pack_into("<I", buf, off, val)
+
+            def set_str(self, _buf, _off, _val):
+                pass
+
+        ed = _AwEd()
+        self.assertIsNone(stock_import.active_wing_row(ed, {"gt6_raw": {"CHASSIS": {"ActiveWingType": 0}}}, 20001, "na"))
+        self.assertEqual(len(ed.rows), 0)
+        phys = {
+            "gt6_raw": {
+                "CHASSIS": {
+                    "ActiveWingType": 9, "ActiveWingVelocity1": 30, "ActiveWingVelocity2": 60,
+                    "activeWingVelocity3": 0, "ActiveWingMovingSpeed": 0,
+                    "ActiveWingDownForce": 10, "activeWingDownForce2": 0,
+                }
+            }
+        }
+        aw_id = stock_import.active_wing_row(ed, phys, 20502, "sample")
+        self.assertEqual(aw_id, 20502)
+        self.assertEqual(len(ed.rows), 1)
+        self.assertEqual(struct.unpack_from("<8I", ed.rows[0], 0x18), (41000, 9, 30, 60, 0, 0, 0, 10))
+        self.assertEqual(ed.rows[0][0x38:], bytes(408 - 0x38))
+
+    def test_gt6_active_suspension_type_and_chassis_offsets(self) -> None:
+        from unittest.mock import patch
+        from modkit.targets.gt7 import stock_import
+
+        class _Ed:
+            row_size = 464
+            name = "CHASSIS.dmsb"
+            rows = []
+
+            def set_u32(self, buf, off, val):
+                struct.pack_into("<I", buf, off, val)
+
+            def set_f64(self, buf, off, val):
+                struct.pack_into("<d", buf, off, float(val))
+
+            def f64(self, buf, off):
+                return struct.unpack_from("<d", buf, off)[0]
+
+            def u32(self, buf, off):
+                return struct.unpack_from("<I", buf, off)[0]
+
+            def get_str(self, _buf, _off):
+                return "native_a"
+
+            def set_str(self, _buf, _off, _val):
+                pass
+
+        su_ed = _Ed()
+        su_ed.row_size = 1000
+        su_ed.name = "SUSPENSION.dmsb"
+        phys = {
+            "suspension": {"damper_adjusters": [{"levels": 10}]},
+            "gt6_raw": {
+                "GENERIC_CAR": {"Category": 1},
+                "CHASSIS": {"cartype": 1, "TireWidthRate": 0, "GasCapacity": 100},
+                "SUSPENSION": {"ActiveSuspensionType": 6},
+            },
+        }
+        with patch.object(stock_import, "_stock_mode", return_value=bytes(1000 - 0x3E0)):
+            su_row = stock_import.suspension_row(su_ed, phys)
+        self.assertEqual(struct.unpack_from("<I", su_row, 0x318)[0], 6)
+
+        ch_ed = _Ed()
+        with patch.object(stock_import, "_class_defaults"):
+            ch_row = stock_import.chassis_base(ch_ed, {"phys": phys}, {0: set(), 1: set()})
+        self.assertEqual(struct.unpack_from("<I", ch_row, 0x88)[0], 0)
+        self.assertEqual(struct.unpack_from("<I", ch_row, 0xA4)[0], 100)
+
+    def test_gt6_steer_curves_and_stock_tires(self) -> None:
+        from collections import Counter
+        from modkit.targets.gt7 import stock_import
+
+        class _Ed:
+            def __init__(self, row_size, rows=None):
+                self.row_size = row_size
+                self.rows = list(rows or [])
+
+            def u32(self, buf, off):
+                return struct.unpack_from("<I", buf, off)[0]
+
+            def max_u32(self, _off=0):
+                return max((self.u32(r, 0) for r in self.rows), default=100)
+
+            def get_str(self, buf, off):
+                return buf[off : off + 24].split(b"\x00", 1)[0].decode("ascii", "ignore")
+
+            def set_u32(self, buf, off, val):
+                struct.pack_into("<I", buf, off, val)
+
+            def set_str(self, _buf, _off, _val):
+                pass
+
+        tail = bytes(range(1, 456 - 344 + 1))
+        base_steer = bytearray(456)
+        struct.pack_into("<I", base_steer, 24, 3000)
+        base_steer[344:] = tail
+        steer_ed = _Ed(456, [bytes(base_steer) for _ in range(105)])
+        side_ed = _Ed(40)
+        parts = bytearray(112)
+        cats = bytearray(248)
+        struct.pack_into("<I", parts, 32, 0xFFFFFFFF)
+        struct.pack_into("<I", cats, 64, 0xFFFFFFFF)
+        st_raw = {"Label": "test_st", "ID": 150, "steerlimit": 20, "steerlimitMin": 20, "steerlimitMax": 20}
+        for mode in ("pad", "steer", "dirt"):
+            for axis in ("x", "y"):
+                for k in range(1, 7):
+                    st_raw[f"{mode}graph{axis}{k}"] = k * 10
+        res = stock_import.source_controls({"label": "sample", "phys": {"gt6_raw": {"STEER": st_raw}}}, steer_ed, side_ed, parts, cats)
+        self.assertEqual(res["source"], "test_st")
+        self.assertEqual(res["source_id"], 150)
+        new_row = steer_ed.rows[-1]
+        vals = struct.unpack_from("<39d", new_row, 32)
+        self.assertEqual(vals[-3:], (20.0, 20.0, 20.0))
+        self.assertEqual(vals[:6], (10.0, 20.0, 30.0, 40.0, 50.0, 60.0))
+        self.assertEqual(new_row[344:], tail)
+
+        def _row_named(rid, name):
+            b = bytearray(32)
+            struct.pack_into("<I", b, 0, rid)
+            b[8 : 8 + len(name)] = name.encode("ascii")
+            return bytes(b)
+
+        tires = _Ed(32, [_row_named(10, "SPORTS_01_HARD"), _row_named(20, "RACING_01_HARD")])
+        ctrls = _Ed(32, [_row_named(1, "n")])
+        clutches = _Ed(32, [_row_named(2, "n")])
+        p_ed = _Ed(112, [bytes(112)])
+        c_ed = _Ed(248)
+        spec_sh = {"phys": {"gt6_raw": {"STOCK_TIRES": {"front": "gthd_trial_s1", "rear": "gthd_trial_s1"}}}}
+        pl_sh, _ = stock_import.stock_lists(spec_sh, p_ed, c_ed, tires, ctrls, clutches)
+        self.assertEqual(struct.unpack_from("<II", pl_sh, 56), (10, 1))
+        self.assertEqual(spec_sh["stock_tires"], [["gthd_trial_s1", "SPORTS_01_HARD"], ["gthd_trial_s1", "SPORTS_01_HARD"]])
+
+        spec_f1 = {"phys": {"gt6_raw": {"STOCK_TIRES": {"front": "gt5p_f1_07", "rear": "gt5p_f1_07"}}}}
+        pl_f1, _ = stock_import.stock_lists(spec_f1, p_ed, c_ed, tires, ctrls, clutches)
+        self.assertEqual(struct.unpack_from("<II", pl_f1, 56), (20, 1))
+        self.assertEqual(spec_f1["stock_tires"][0][2], "special_fallback")
+
+    def test_window_surface_matches_gt6_win_out(self) -> None:
+        from modkit.targets.gt7 import mdl4_compiler
+
+        self.assertTrue(mdl4_compiler._window_surface("|GTBE_BODY|FIX|GT_LOD|LOD_H|X2014_X1_SubD_|WIN_H|Win_Out_|Win_Out_Shape"))
+        self.assertTrue(mdl4_compiler._window_surface("|GTBE_BODY|FIX|GT_LOD|LOD_L|WIN_L|LOD_Win_Out__AUTO_GEN|LEVEL_0|Win_Out_|Win_Out_Shape"))
+
+
 if __name__ == "__main__":
     unittest.main()

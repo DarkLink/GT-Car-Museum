@@ -719,6 +719,31 @@ def build(root, template, *, display=None, window_panes=None):
             tid = None
         channel = surfaces.base_channel(src, shader) if tid is not None else None
         rgb = surfaces.constant_color(src, shader) if tid is None else None
+        mesh_pos, mesh_nrm, mesh_uv, mesh_idx = mesh.positions, mesh.normals, mesh.uvs, mesh.indices.reshape(-1)
+        alpha_composited_im = None
+        if tid is not None and 'alphaMapSampler' in shader.get('samplers', {}):
+            raw_rgba = _decode_interior_tex(raw, entries, tid, stream_packs).convert('RGBA')
+            alpha_ch = np.asarray(raw_rgba.getchannel('A'))
+            a_min, a_max = int(alpha_ch.min()), int(alpha_ch.max())
+            if a_max < 128:
+                deferred[i] = 'translucent overlay'
+                continue
+            if a_min < 128:
+                ah, aw = alpha_ch.shape
+                faces = mesh_idx.reshape(-1, 3)
+                uv_c = mesh_uv[faces].mean(axis=1)
+                cx = np.floor(uv_c[:, 0] * aw).astype(int) % aw
+                cy = np.floor(uv_c[:, 1] * ah).astype(int) % ah
+                keep = alpha_ch[cy, cx] >= 128
+                if not keep.any():
+                    deferred[i] = 'cutout empty'
+                    continue
+                if not keep.all():
+                    ids, remap = np.unique(faces[keep].ravel(), return_inverse=True)
+                    mesh_pos, mesh_nrm, mesh_uv, mesh_idx = (
+                        mesh_pos[ids], mesh_nrm[ids], mesh_uv[ids], remap.astype(np.uint32))
+                undercoat = Image.new('RGBA', raw_rgba.size, (24, 26, 28, 255))
+                alpha_composited_im = Image.alpha_composite(undercoat, raw_rgba).convert('RGB')
         normal_id = surfaces.normal_texture(src, shader, entries)
         normal = None
         if not moving and normal_id is not None:
@@ -728,17 +753,19 @@ def build(root, template, *, display=None, window_panes=None):
         layout = relief if normal else flat
         key = (tid,channel,tuple(rgb or ()),normal_id if normal else None)
         if key not in layout.images:
-            if tid is not None:
+            if alpha_composited_im is not None:
+                im = alpha_composited_im
+            elif tid is not None:
                 im = surfaces.diffuse(_decode_interior_tex(raw, entries, tid, stream_packs), channel)
             else:
                 im = Image.new('RGB',(8,8),tuple(rgb or (96,96,96)))
         else:
             im = layout.images[key]
         attr = src.fvfs[mesh.fvf_idx].get_attr(('map12','map1')) if (not is_pmsh and 0 <= mesh.fvf_idx < len(src.fvfs)) else None
-        half = bool(attr and attr.dtype == 1 and surfaces.fixed_sheet(mesh.uvs))
-        uv = mesh.uvs * (2 if half else 1) if tid is not None or normal else np.full_like(mesh.uvs,.5)
+        half = bool(attr and attr.dtype == 1 and surfaces.fixed_sheet(mesh_uv))
+        uv = mesh_uv * (2 if half else 1) if tid is not None or normal else np.full_like(mesh_uv,.5)
         target = steering if moving else mapped if normal else draws
-        target[i] = mesh.positions, mesh.normals, uv, mesh.indices.reshape(-1)
+        target[i] = mesh_pos, mesh_nrm, uv, mesh_idx
         if normal:
             bump,xy = normal
             size = tuple(map(max,zip(im.size,bump.size)))

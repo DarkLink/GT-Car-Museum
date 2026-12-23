@@ -655,6 +655,29 @@ def extract_gt6_textures_from_packs(
                 out.append(rec)
             except Exception:
                 continue
+    # Fall back to inline TXS3 payloads for entries absent from body_s packs.
+    for e in entries:
+        if e.index in decoded_ids:
+            continue
+        if e.data_off <= 0 or e.data_size <= 0 or e.data_off + e.data_size > len(body_bytes):
+            continue
+        if e.width <= 0 or e.height <= 0 or e.width > 4096 or e.height > 4096:
+            continue
+        try:
+            img = decode_txs3_entry(body_bytes, e)
+            fn = f"tex_{e.index:03d}.png"
+            img.save(tex_dir / fn, format="PNG")
+            decoded_ids.add(e.index)
+            out.append({
+                "index": e.index,
+                "file": fn,
+                "width": e.width,
+                "height": e.height,
+                "cell_gcm_fmt": f"0x{e.fmt:02X}",
+                "inline_off": f"0x{e.data_off:X}",
+            })
+        except Exception:
+            continue
     out.sort(key=lambda r: int(r["index"]))
     return out
 

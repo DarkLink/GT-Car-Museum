@@ -291,7 +291,8 @@ def chassis_base(editor, spec, native_classes):
                                        (288, 296), (320, 344), (344, 400), (400, 408),
                                        (408, 424), (424, 448), (448, 464)])
         struct.pack_into('<II', row, 24, 4000, int(gt6_ch.get('cartype') or 0))
-        editor.set_u32(row, 136, int(gt6_ch.get('GasCapacity') or 80))
+        editor.set_u32(row, 0x88, int(gt6_ch.get('TireWidthRate') or 0))
+        editor.set_u32(row, 0xA4, int(gt6_ch.get('GasCapacity') or 80))
         for offset in (144, 152):
             vals = [editor.f64(r, offset) for r in samples]
             editor.set_f64(row, offset, median(vals) if vals else 0.0)
@@ -462,20 +463,43 @@ def source_controls(spec, steer, side, parts, categories):
     if 'gt6_raw' in spec['phys']:
         if steer.u32(parts, 32) != steer.u32(categories, 64):
             raise ValueError('Inconsistent stock steering references')
-        stock_steer = next((r for r in steer.rows if steer.u32(r, 24) == 3000), None)
-        if stock_steer is None:
-            raise ValueError('No standard steering row')
-        row = bytearray(stock_steer)
+        st_raw = spec['phys']['gt6_raw'].get('STEER') or {}
+        curve_keys = [
+            f'{mode}graph{axis}{k}'
+            for mode in ('pad', 'steer', 'dirt')
+            for axis in ('x', 'y')
+            for k in range(1, 7)
+        ] + ['steerlimit', 'steerlimitMin', 'steerlimitMax']
         sid = steer.max_u32() + 1
         label = spec['label']
-        steer.set_u32(row, 0, sid)
-        steer.set_str(row, 8, f'st_{label}_a')
-        steer.set_str(row, 16, label)
+        if st_raw and all(st_raw.get(k) is not None for k in curve_keys) and steer.row_size == 456:
+            tails = Counter(bytes(r[344:]) for r in steer.rows if steer.u32(r, 24) == 3000)
+            tail, count = tails.most_common(1)[0]
+            if count < 100:
+                raise ValueError('No standard steering extension')
+            row = bytearray(steer.row_size)
+            steer.set_u32(row, 0, sid)
+            steer.set_str(row, 8, f'st_{label}_a')
+            steer.set_str(row, 16, label)
+            steer.set_u32(row, 24, 3000)
+            struct.pack_into('<39d', row, 32, *(float(st_raw[k]) for k in curve_keys))
+            row[344:] = tail
+            src_name = str(st_raw.get('Label') or 'gt6_steer')
+            src_id = int(st_raw.get('ID') or 0)
+        else:
+            stock_steer = next((r for r in steer.rows if steer.u32(r, 24) == 3000), None)
+            if stock_steer is None:
+                raise ValueError('No standard steering row')
+            row = bytearray(stock_steer)
+            steer.set_u32(row, 0, sid)
+            steer.set_str(row, 8, f'st_{label}_a')
+            steer.set_str(row, 16, label)
+            src_name, src_id = 'gt6_default', 0
         steer.rows.append(row)
         steer.set_u32(parts, 32, sid)
         steer.set_u32(categories, 64, sid)
         steer.set_u32(categories, 68, 0xffffffff)
-        return dict(source='gt6_default', source_id=0, steering_id=sid)
+        return dict(source=src_name, source_id=src_id, steering_id=sid)
     root = Path(spec['ir_dir'])
     manifest = json.loads((root / 'source_inventory.json').read_text(encoding='utf8'))
     shared = root.parents[1] / 'shared' / 'gt5' / manifest['patch_sha256']
@@ -566,6 +590,9 @@ def suspension_row(editor, phys):
                 editor.set_f64(row, pos, float(val) * scale)
         for pos in (0x2d8, 0x2f8):
             editor.set_f64(row, pos, levels)
+        active_sus = int(su_raw.get('ActiveSuspensionType') or 0)
+        if active_sus > 0:
+            editor.set_u32(row, 0x318, active_sus)
         for pos in range(0x320, 0x3e0, 32):
             editor.set_u32(row, pos, levels)
         row[0x3e0:] = _stock_mode(editor, category, lambda r: bytes(r[0x3e0:]))
@@ -592,6 +619,35 @@ def suspension_row(editor, phys):
         editor.set_u32(row, pos, levels)
     row[0x3e0:] = _stock_mode(editor, category, lambda r: bytes(r[0x3e0:]))
     return row
+
+
+def active_wing_row(editor, phys, ch_id, label):
+    """Append a GT6 ACTIVEWING row when ``ActiveWingType > 0`` and return its ID."""
+    if editor is None or 'gt6_raw' not in phys:
+        return None
+    ch_raw = phys['gt6_raw'].get('CHASSIS') or {}
+    aw_type = int(ch_raw.get('ActiveWingType') or 0)
+    if aw_type <= 0:
+        return None
+    if editor.row_size != 408:
+        raise ValueError('Unsupported ACTIVEWING layout')
+    existing = {editor.u32(r, 0) for r in editor.rows}
+    aw_id = ch_id if ch_id not in existing else editor.max_u32(0) + 1
+    row = bytearray(editor.row_size)
+    editor.set_u32(row, 0x00, aw_id)
+    editor.set_str(row, 0x08, f'aw_{label}_a')
+    editor.set_str(row, 0x10, label)
+    editor.set_u32(row, 0x18, 41000)
+    editor.set_u32(row, 0x1C, aw_type)
+    editor.set_u32(row, 0x20, int(ch_raw.get('ActiveWingVelocity1') or 0))
+    editor.set_u32(row, 0x24, int(ch_raw.get('ActiveWingVelocity2') or 0))
+    editor.set_u32(row, 0x28, int(ch_raw.get('activeWingVelocity3') or 0))
+    editor.set_u32(row, 0x2C, int(ch_raw.get('ActiveWingMovingSpeed') or 0))
+    editor.set_u32(row, 0x30, 0)
+    editor.set_u32(row, 0x34, int(ch_raw.get('ActiveWingDownForce') or 0))
+    editor.set_u32(row, 0x38, int(ch_raw.get('activeWingDownForce2') or 0))
+    editor.rows.append(row)
+    return aw_id
 
 
 def running_base(editor, phys, category, native_classes):
@@ -657,11 +713,26 @@ def stock_lists(spec, parts, categories, tires, controllers, clutches):
             value = Counter(parts.u32(r, offset) for r in parts.rows).most_common(1)[0][0]
             parts.set_u32(pl, offset, value)
             categories.set_u32(cat, offset + 128, value)
-        target = 'RACING_01_HARD'
+        gt6_tires = spec['phys']['gt6_raw'].get('STOCK_TIRES') or {}
         spec['stock_tires'] = []
-        for axle in (0, 1):
+        for axle, key in enumerate(('front', 'rear')):
+            compound = str(gt6_tires.get(key) or '')
+            target = 'RACING_01_HARD'
+            mode = 'default'
+            if '_' in compound:
+                family, code = compound.rsplit('_', 1)
+                if family == 'gthd_trial' and len(code) == 2 and code[0] in 'nsr' and code[1] in '123':
+                    group = {'n': 'COMFORT', 's': 'SPORTS', 'r': 'RACING'}[code[0]]
+                    grade = {'1': 'HARD', '2': 'MEDIUM', '3': 'SOFT'}[code[1]]
+                    target = f'{group}_0{code[1]}_{grade}'
+                    mode = 'mapped'
+                else:
+                    mode = 'special_fallback'
             struct.pack_into('<II', pl, 56 + axle * 8, lookup(tires, target), axle + 1)
-            spec['stock_tires'].append(['gt6_default', target])
+            entry = [compound or 'gt6_default', target]
+            if mode == 'special_fallback':
+                entry.append(mode)
+            spec['stock_tires'].append(entry)
         return pl, cat
 
     root = Path(spec['ir_dir'])

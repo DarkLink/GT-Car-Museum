@@ -662,6 +662,8 @@ def build_preview(
     ed_mu = open_ed('MUFFLER.dmsb') if stock_parts else None
     ed_tk = open_ed('TURBINEKIT.dmsb') if (stock_parts and 'TURBINEKIT.dmsb' in path_by_base) else None
     tk_initial_rows = len(ed_tk.rows) if ed_tk is not None else 0
+    ed_aw = open_ed('ACTIVEWING.dmsb') if (stock_parts and 'ACTIVEWING.dmsb' in path_by_base) else None
+    aw_initial_rows = len(ed_aw.rows) if ed_aw is not None else 0
     ed_epl = open_ed('EnginePartsList.dmsb')
     ed_pl = open_ed('PartsList.dmsb')
     ed_pcl = open_ed('PartsCategoryList.dmsb')
@@ -1015,6 +1017,11 @@ def build_preview(
             stock_import.stock_categories(r_pl, r_pcl)
         if source_controls:
             spec['controls'] = stock_import.source_controls(spec, steer, side, r_pl, r_pcl)
+        if ed_aw is not None:
+            aw_id = stock_import.active_wing_row(ed_aw, spec['phys'], ch_id, lbl)
+            if aw_id is not None:
+                ed_pl.set_u32(r_pl, 0x68, aw_id)
+                ed_pcl.set_u32(r_pcl, 0xF0, aw_id)
         ed_ch.rows.append(r_ch)
         ed_pl.rows.append(r_pl)
         ed_pcl.rows.append(r_pcl)
@@ -1169,6 +1176,8 @@ def build_preview(
         save_ed(ed_mu)
     if ed_tk is not None and len(ed_tk.rows) != tk_initial_rows:
         save_ed(ed_tk)
+    if ed_aw is not None and len(ed_aw.rows) != aw_initial_rows:
+        save_ed(ed_aw)
     introductions = dealer_intros.register(open_ed, save_ed, car_specs, RTEXT_LANGS, pack=pack) if dealer_dialogue else {}
 
     new_gpb_entries = [(p, data_by_path[p]) for p, _ in gpb_entries]

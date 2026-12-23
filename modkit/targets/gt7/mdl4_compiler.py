@@ -202,7 +202,7 @@ def pack_vertices_for_fvf(
 def _window_surface(name):
     parts = name.upper().split('|')
     return ('OUTSIDE_WINDOW_GLASS' in parts or 'GRASS' in parts
-            or any(t.startswith(('FRONT_GRASS_', 'REAR_GRASS', 'SIDE_GRASS')) for t in parts)
+            or any(t.startswith(('FRONT_GRASS_', 'REAR_GRASS', 'SIDE_GRASS', 'WIN_OUT')) for t in parts)
             or ('GLASS' in parts and any(t.startswith(('FRONT_GLASS', 'LEFT_SIDE_DOOR', 'RIGHT_SIDE_DOOR'))
                                          for t in parts)))
 
@@ -355,6 +355,10 @@ def load_glb_buckets(
             if 'GT5_CUSTOM_C_' in mname or 'GT_WING_' in up_name:
                 record['route'] = 'custom'
                 continue
+            path_tokens = {t.split(':')[-1] for t in up_name.split('|')}
+            if (path_tokens & {'LEVEL_1', 'LEVEL_2', 'LEVEL_3'}) and 'LEVEL_0' not in path_tokens:
+                record['route'] = 'duplicate_lod'
+                continue
             if (lighting and '|GT_NIGHT|' in up_name and
                     ('|GT_BRAKE_' not in up_name or hasattr(atlas,'brake_states'))
                     and 'OC_ADD_' not in up_name):
@@ -450,6 +454,17 @@ def load_glb_buckets(
 
                 if getattr(atlas, 'source_uv', False) and _window_surface(up_name):
                     bucket = 'glass'
+                # Untextured GT6 exterior lamp covers & HUD combiner glass use shader names with GRASS.
+                if (getattr(atlas, 'source_uv', False) and 'GRASS' in sh_name.upper()
+                        and (em.get('shader_ref') or {}).get('diffuse_texture') is None):
+                    toks = up_name.split('|')
+                    if any(t.startswith(('LIT_COVER', 'LENS_LOW', 'LENS_HI')) for t in toks):
+                        bucket = 'lens'
+                    elif any('HUD' in t for t in toks):
+                        if getattr(atlas, 'separate_cabin', False):
+                            record['route'] = 'deferred_hud_glass'
+                            continue
+                        bucket = 'glass'
                 # The lower LOD may flatten Transparency_Glass into the
                 # shape name instead of retaining a parent group.
                 if getattr(atlas, 'source_uv', False) and ('|LIGHT|GLASS|' in up_name or (
@@ -519,11 +534,53 @@ def load_glb_buckets(
                     cabin = getattr(atlas, 'separate_cabin', False) and atlas.cabin_surface(mname)
                     sh_ref = em.get('shader_ref') or {}
                     samplers_map = sh_ref.get('samplers', {})
+                    up_toks = up_name.split('|')
+                    if 'TO_DELETE' in sh_name.upper() and any(t.startswith(('DEC_H_', 'DEC_L_', 'DEC_LINE_')) for t in up_toks):
+                        record['route'] = 'deleted_decal'
+                        continue
                     is_cutout_window_frame = (
                         tid is not None and 'TEXCOORD_0' in attrs
                         and 'alphaMapSampler' in samplers_map
-                        and any(t.startswith('WIN_WAKU') for t in up_name.split('|'))
+                        and any(t.startswith('WIN_WAKU') for t in up_toks)
                     )
+                    is_body_decal = (
+                        tid is not None and 'TEXCOORD_0' in attrs
+                        and 'alphaMapSampler' in samplers_map
+                        and any(t.startswith(('DEC_H_', 'DEC_L_', 'DEC_RB_', 'DEC_LINE_')) for t in up_toks)
+                    )
+                    if is_body_decal:
+                        try:
+                            d_img = atlas._read(tid)
+                        except FileNotFoundError:
+                            d_img = None
+                        if d_img is not None and d_img.mode == 'RGBA':
+                            d_alpha = np.asarray(d_img.getchannel('A'))
+                            a_min, a_max = int(d_alpha.min()), int(d_alpha.max())
+                            if a_min < 128:
+                                ah, aw = d_alpha.shape
+                                faces = idx.reshape(-1, 3)
+                                uv_c = original_uv[faces].mean(axis=1)
+                                cx = np.floor(uv_c[:, 0] * aw).astype(int) % aw
+                                cy = np.floor(uv_c[:, 1] * ah).astype(int) % ah
+                                ca = d_alpha[cy, cx]
+                                if a_max < 128:
+                                    keep = ca >= 8
+                                else:
+                                    vx = np.floor(original_uv[:, 0] * aw).astype(int) % aw
+                                    vy = np.floor(original_uv[:, 1] * ah).astype(int) % ah
+                                    va = d_alpha[vy, vx][faces]
+                                    keep = ~((ca < 64) & (va.max(axis=1) < 128))
+                                if not keep.any():
+                                    record['route'] = 'clear_decal'
+                                    continue
+                                if not keep.all():
+                                    ids, remap = np.unique(faces[keep].ravel(), return_inverse=True)
+                                    pos, nrm, uv, original_uv, idx = (
+                                        pos[ids], nrm[ids], uv[ids], original_uv[ids], remap.astype(np.uint32))
+                        # Bias coplanar decals slightly outward along normals to prevent Z-fighting.
+                        n_len = np.linalg.norm(nrm, axis=1, keepdims=True)
+                        unit_n = np.divide(nrm, np.maximum(n_len, 1e-6))
+                        pos = (pos + unit_n * 0.0005).astype(np.float32)
                     if is_cutout_window_frame:
                         w_img = atlas._read(tid)
                         if w_img.mode == 'RGBA' and int(np.asarray(w_img.getchannel('A')).min()) < 128:

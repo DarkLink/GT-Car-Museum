@@ -109,6 +109,31 @@ class Gt6SpecDb:
                         pr = cur.execute(f"SELECT * FROM {tbl} WHERE ID = ?", (pid,)).fetchone()
                         if pr is not None:
                             out[tbl] = dict(pr)
+                if all(self._table_exists(t) for t in ("GENERIC_ITEMS", "FRONTTIRE", "REARTIRE", "TIRECOMPOUND")):
+                    stock_tires: dict[str, Any] = {}
+                    for axle, dp_col, gi_col, t_tbl in (
+                        ("front", "FRONTTIRE_G", "FrontTireLabel", "FRONTTIRE"),
+                        ("rear", "REARTIRE_G", "RearTireLabel", "REARTIRE"),
+                    ):
+                        gid = dp.get(dp_col)
+                        if not (isinstance(gid, int) and 0 < gid < UNSET_PART_ID):
+                            continue
+                        tr = cur.execute(
+                            f"""
+                            SELECT tc.ID AS cid, tc.Label AS clabel, t.Label AS tlabel
+                            FROM GENERIC_ITEMS gi
+                            JOIN {t_tbl} t ON t.ID = gi.{gi_col}
+                            JOIN TIRECOMPOUND tc ON tc.ID = t.tirecompound0
+                            WHERE gi.ID = ?
+                            """,
+                            (gid,),
+                        ).fetchone()
+                        if tr is not None:
+                            stock_tires[axle] = str(tr["clabel"])
+                            stock_tires[f"{axle}_id"] = int(tr["cid"])
+                            stock_tires[f"{axle}_tire"] = str(tr["tlabel"])
+                    if stock_tires:
+                        out["STOCK_TIRES"] = stock_tires
 
         # Normalized SI helper fields so downstream targets do not branch on GT6 units.
         normalized: dict[str, Any] = {}
