@@ -74,8 +74,10 @@ def engine_lists(spec, mu, el, epl, tk=None):
                     raise ValueError('Unsupported GT5 stock turbine row')
                 turbine_raw = raw
                 tk_cat = int(raw[10])
-        elif 'tk_' + manifest['orig_label'] + '_a' in labels.values():
-            raise ValueError('GT5 turbine lacks a default part reference')
+        else:
+            _, tk_labels = source_table(shared, 'TURBINEKIT')
+            if 'tk_' + manifest['orig_label'] + '_a' in tk_labels.values():
+                raise ValueError('GT5 turbine lacks a default part reference')
     row = bytearray(mu.row_size)
     mid = mu.max_u32(0) + 1
     mu.set_u32(row, 0, mid)
@@ -791,7 +793,7 @@ def running_base(editor, phys, category, native_classes):
     return row
 
 
-def _gt6_special_tire(editor, compound, compounds):
+def _gt6_special_tire(editor, compound, compounds, compounds_ed=None):
     """Return (tire_id, label, created) for a non-standard GT6 compound.
 
     The target TIRECOMPOUND table retains legacy GT6 rows (for example
@@ -801,8 +803,14 @@ def _gt6_special_tire(editor, compound, compounds):
     """
     if editor.row_size != 80 or not compounds:
         raise ValueError('Unsupported GT7 tire layout or missing compounds')
-    values = [int(v) if isinstance(v, int) and 0 <= int(v) < 0xFFFFFFFF else 0xFFFFFFFF
-              for v in compounds[:3]]
+    if len(compounds) > 3 or any(not isinstance(v, int) or not 0 < v < 0xFFFFFFFF for v in compounds):
+        raise ValueError(f'Unsupported GT6 tire compound ids {compounds!r}')
+    if compounds_ed is not None:
+        known = {compounds_ed.u32(r, 0) for r in compounds_ed.rows}
+        missing = [int(v) for v in compounds if int(v) not in known]
+        if missing:
+            raise ValueError(f'Unknown GT7 TIRECOMPOUND ids {missing}')
+    values = [int(v) for v in compounds]
     values.extend([0xFFFFFFFF] * (3 - len(values)))
     for row in editor.rows:
         if [editor.u32(row, off) for off in (0x28, 0x2C, 0x30)] == values:
@@ -827,7 +835,8 @@ def _gt6_special_tire(editor, compound, compounds):
     return tire_id, label, True
 
 
-def stock_lists(spec, parts, categories, tires, controllers, clutches, ascc=None, tcsc=None):
+def stock_lists(spec, parts, categories, tires, controllers, clutches, ascc=None, tcsc=None,
+                compounds_ed=None):
     """Start with no installed parts. Resolve shared stock IDs using GT5 labels."""
     if (parts.row_size, categories.row_size) != (112, 248):
         raise ValueError('Unexpected part list layout')
@@ -853,12 +862,18 @@ def stock_lists(spec, parts, categories, tires, controllers, clutches, ascc=None
         categories.set_u32(cat, 160, 1)
         categories.set_u32(cat, 164, 0)
         categories.set_u32(cat, 244, 0)
+        spec.setdefault('stock_controls', {})
         for offset, key, editor in ((88, 'ASCC', ascc), (92, 'TCSC', tcsc)):
             label = (raw.get(key) or {}).get('Label')
+            status = 'missing'
+            value = Counter(parts.u32(r, offset) for r in parts.rows).most_common(1)[0][0]
             if editor is not None and label:
-                value = lookup(editor, str(label))
-            else:
-                value = Counter(parts.u32(r, offset) for r in parts.rows).most_common(1)[0][0]
+                labels = {editor.get_str(r, 8): editor.u32(r, 0) for r in editor.rows}
+                if str(label) in labels:
+                    value, status = labels[str(label)], 'mapped'
+                else:
+                    status = 'unresolved_fallback'
+            spec['stock_controls'][key] = {'source': label, 'target': value, 'status': status}
             parts.set_u32(pl, offset, value)
             categories.set_u32(cat, offset + 128, value)
         gt6_tires = raw.get('STOCK_TIRES') or {}
@@ -867,6 +882,7 @@ def stock_lists(spec, parts, categories, tires, controllers, clutches, ascc=None
             compound = str(gt6_tires.get(key) or '')
             target = 'RACING_01_HARD'
             tire_id = None
+            reason = None
             mode = 'missing' if not compound else 'default'
             if '_' in compound:
                 family, code = compound.rsplit('_', 1)
@@ -879,28 +895,36 @@ def stock_lists(spec, parts, categories, tires, controllers, clutches, ascc=None
                     compounds = gt6_tires.get(f'{key}_compounds')
                     try:
                         if compounds:
-                            tire_id, target, created = _gt6_special_tire(tires, compound, compounds)
+                            tire_id, target, created = _gt6_special_tire(
+                                tires, compound, compounds, compounds_ed=compounds_ed)
                             mode = 'special_inserted' if created else 'special_mapped'
                         else:
                             mode = 'special_fallback'
-                    except (ValueError, KeyError):
+                            reason = 'missing compound list'
+                    except (ValueError, KeyError) as exc:
                         mode = 'special_fallback'
+                        reason = str(exc)
             elif compound:
                 compounds = gt6_tires.get(f'{key}_compounds')
                 try:
                     if compounds:
-                        tire_id, target, created = _gt6_special_tire(tires, compound, compounds)
+                        tire_id, target, created = _gt6_special_tire(
+                            tires, compound, compounds, compounds_ed=compounds_ed)
                         mode = 'special_inserted' if created else 'special_mapped'
                     else:
                         mode = 'special_fallback'
-                except (ValueError, KeyError):
+                        reason = 'missing compound list'
+                except (ValueError, KeyError) as exc:
                     mode = 'special_fallback'
+                    reason = str(exc)
             if tire_id is None:
                 tire_id = lookup(tires, target)
             struct.pack_into('<II', pl, 56 + axle * 8, tire_id, axle + 1)
             entry = [compound or 'gt6_default', target]
             if mode in ('special_inserted', 'special_mapped', 'special_fallback', 'missing'):
                 entry.append(mode)
+            if reason:
+                entry.append(reason)
             spec['stock_tires'].append(entry)
         return pl, cat
 

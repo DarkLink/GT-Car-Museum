@@ -1342,6 +1342,35 @@ class TestGt6V3StaticAuditFixes(unittest.TestCase):
             ["gt5p_f1_07", "RACING_GT5P_F1_07", "special_mapped"],
         ])
 
+        known = _Ed(32, [row(3914, ""), row(3925, ""), row(3958, "")])
+        bad_spec = {"phys": {"gt6_raw": {
+            "BRAKECONTROLLER": {"Label": "n"}, "CLUTCH": {"Label": "n"},
+            "ASCC": {"Label": "normal"}, "TCSC": {"Label": "tcsc_370z_08"},
+            "STOCK_TIRES": {
+                "front": "gt5p_f1_07", "rear": "gt5p_f1_07",
+                "front_compounds": [3914, 3925, 9999],
+                "rear_compounds": [3914, 3925, 3958],
+            },
+        }}}
+        bad_tires = _Ed(80, [bytes(template)])
+        bad_parts = _Ed(112, [bytes(112)])
+        pl_bad, _ = stock_import.stock_lists(
+            bad_spec, bad_parts, _Ed(248), bad_tires,
+            _Ed(32, [row(1, "n")]), _Ed(32, [row(2, "n")]),
+            ascc=_Ed(32, [row(328, "normal")]),
+            tcsc=_Ed(32, [row(55, "a"), row(58, "b"), row(60, "b10")]),
+            compounds_ed=known,
+        )
+        self.assertEqual(bad_spec["stock_tires"][0][2], "special_fallback")
+        self.assertIn("Unknown GT7 TIRECOMPOUND", bad_spec["stock_tires"][0][3])
+        self.assertEqual(bad_spec["stock_tires"][1][2], "special_inserted")
+        self.assertEqual(bad_spec["stock_controls"]["TCSC"]["status"], "unresolved_fallback")
+        self.assertEqual(bad_spec["stock_controls"]["ASCC"]["status"], "mapped")
+        self.assertEqual(
+            struct.unpack_from("<I", pl_bad, 92)[0],
+            bad_spec["stock_controls"]["TCSC"]["target"],
+        )
+
     def test_gt6_tuner_category_two_is_preserved(self) -> None:
         from modkit.targets.gt7 import stock_import
 

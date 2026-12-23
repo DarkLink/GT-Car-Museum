@@ -697,6 +697,7 @@ def build_preview(
         raise ValueError('Source lists require independent running gear')
     if source_lists:
         shared_parts = [open_ed(name+'.dmsb') for name in ('TIRE','BRAKECONTROLLER','CLUTCH','ASCC','TCSC')]
+        compounds_ed = open_ed('TIRECOMPOUND.dmsb')
         tire_rows_before = len(shared_parts[0].rows)
     else:
         tire_rows_before = None
@@ -896,7 +897,8 @@ def build_preview(
             base_el = ed_el.rows[_find_row_idx(ed_el, 0x08, f'el_{dlbl}')]
             base_epl = ed_epl.rows[_find_row_idx(ed_epl, 0x08, f'epl_{dlbl}')]
         if source_lists:
-            base_pl, base_pcl = stock_import.stock_lists(spec, ed_pl, ed_pcl, *shared_parts)
+            base_pl, base_pcl = stock_import.stock_lists(
+                spec, ed_pl, ed_pcl, *shared_parts, compounds_ed=compounds_ed)
             base_ch = (stock_import.chassis_base(ed_ch, spec, native_classes) if source_dimensions
                        else ed_ch.rows[_find_row_idx(ed_ch, 8, f'ch_{dlbl}_a')])
         else:
