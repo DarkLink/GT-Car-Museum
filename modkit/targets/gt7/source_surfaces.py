@@ -122,8 +122,12 @@ def normal_xy(image):
 
 
 def fixed_sheet(uv):
-    # Quantized full sheets can include a bleed of several texels on either edge.
-    return (np.all(np.abs(uv.min(0)) <= 1/128) and np.all(np.abs(uv.max(0)-.5) <= 1/128)
+    # Quantized half sheets can include a small bleed on either edge. The
+    # lower bound is tight; the upper edge tolerates up to 1/64 (0.510986 in
+    # the source window-frame meshes) while staying far below full sheets.
+    lo, hi = uv.min(0), uv.max(0)
+    return (np.all(lo >= -1/128) and np.all(lo <= 1/128)
+            and np.all(hi >= .5 - 1/128) and np.all(hi <= .5 + 1/64)
             and np.all(uv*32768 == np.rint(uv*32768)))
 
 

@@ -24,6 +24,13 @@ class TestSourceSurfaces(unittest.TestCase):
         self.assertFalse(surface.fixed_sheet(uv*2))
         self.assertFalse(surface.fixed_sheet(uv[:1]))
 
+    def test_fixed_sheet_window_bleed(self):
+        half_bleed = np.array([[0.0, 0.0], [16382 / 32768, 16744 / 32768]], dtype=np.float32)
+        self.assertTrue(surface.fixed_sheet(half_bleed))
+        full = np.array([[14 / 32768, 0.0], [32766 / 32768, 0.99]], dtype=np.float32)
+        self.assertFalse(surface.fixed_sheet(full))
+        self.assertFalse(surface.fixed_sheet(np.array([[0.0, 0.0], [0.53, 0.5]], dtype=np.float32)))
+
     def test_authored_normals_must_agree_with_faces(self):
         smooth = np.eye(3)
         np.testing.assert_array_equal(mdl3._authored_normals(smooth,-smooth),smooth)

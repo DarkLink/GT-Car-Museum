@@ -38,16 +38,25 @@ unresolved fields remain explicit rather than inferred.
   `body_s` packs (one or more named packs), PMSH quantized positions, FVF
   attribute streams, and SPU-style `p_fmt` triangle streams. Decoders cover
   several stream variants (ring-cache index formats, variable-bitwidth and
-  `79f80000` streams), VM-derived LOD/interior/caliper roles, and texture
-  extraction by explicit texture ID with inline fallback.
+  `79f80000` streams), authored DEC3N normals (FVF normal attribute, with a
+  median-dot guard and explicit smooth-fallback counters), canonical
+  `LEVEL_0` sibling LOD matching, VM-derived LOD/interior/caliper roles, and
+  texture extraction by explicit texture ID with inline fallback. Half-sheet
+  window-frame UVs are scaled once and reused for alpha cutouts; decal bias is
+  applied only when every non-empty mesh-name segment is a `DEC_` segment.
 - **Wheels, interiors, meters**: inline PMSH models occur for wheels and
   interiors; interiors may be split (`interior` + `interior_s`); meter payloads
   use STRB timelines/frames including frame-label tables and multiple quads.
 - **SpecDB normalization**: units and schemas differ from GT5 (for example drag
   coefficient stored in thousandths, 24-point torque curves, downforce
   scaling, automatic gear presets, active wing/suspension fields, and stock
-  tire/steering tables). Original table rows are preserved under `gt6_raw`
-  while normalized fields are exposed for the target layer.
+  tire/steering tables, and all four packed VARIATION color words including
+  `ColorChip1..3` and high-byte flags). Original table rows are preserved
+  under `gt6_raw` while normalized fields are exposed for the target layer.
+  Enum fields are passed through by target-engine field boundary rather than a
+  hard-coded native-value whitelist; out-of-range values fail explicitly.
+  Special tire compounds reuse retained GT7 `TIRECOMPOUND` rows and create an
+  explicit new `TIRE` row when needed.
 - **RT04 text**: descriptions come from user-supplied extracted RT04 files.
 
 ## Parity and limitations
@@ -68,10 +77,13 @@ Known limits of the current public state:
 - The standard batch/six-car orchestration does not load GT6 vehicles; local
   experimental builds used separate entry points, which is the main reason
   GT5-solved invariants were not automatically enforced.
-- Several parity areas remain open or need regression tests (for example
-  complete material/texture accounting, duplicate interior/exterior geometry,
-  wheel/brake transform classes, stock physics defaults, cross-table links in
-  extra rows/tables, and status documentation).
+- Several parity areas remain open or need regression tests: GT6 car/paint
+  body multi-color factory rows (source reflection ramps/LUTs are not yet
+  archived, so color chips are registered at table level but do not recolor
+  the body), per-material wheel rim atlases, wheel-carrier motion/animation,
+  HQ controlled tail/reverse lamp paths, cockpit alpha/depth semantics,
+  source-derived audio bank allocation proof, and complete public
+  batch/compile orchestration for GT6 IR.
 - No GT6 vehicle, tier, or regional variant is claimed to be fully verified.
   Offline readback and read-only parsing are not in-game evidence.
 

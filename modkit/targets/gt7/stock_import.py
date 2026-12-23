@@ -35,10 +35,18 @@ def engine_lists(spec, mu, el, epl, tk=None):
     root = Path(spec['ir_dir'])
     manifest = json.loads((root / 'source_inventory.json').read_text(encoding='utf-8'))
     kind = 0
+    turbine_raw = None
+    tk_cat = 0
     if 'gt6_raw' in spec['phys']:
         mu_raw = (spec['phys']['gt6_raw'].get('MUFFLER') or {})
-        raw_kind = int(mu_raw.get('category') or 0)
-        kind = raw_kind if 0 <= raw_kind <= 3 else 0
+        if mu_raw and mu_raw.get('category') is not None:
+            raw_kind = int(mu_raw['category'])
+            if raw_kind not in (0, 1, 2, 3):
+                raise ValueError(f'Unsupported GT6 MUFFLER category {raw_kind}')
+            kind = raw_kind
+            spec['muffler'] = {'status': 'mapped', 'category': raw_kind}
+        else:
+            spec['muffler'] = {'status': 'missing', 'category': 0}
     else:
         shared = root.parents[1] / 'shared' / 'gt5' / manifest['patch_sha256']
         rows, labels = source_table(shared, 'MUFFLER')
@@ -52,6 +60,22 @@ def engine_lists(spec, mu, el, epl, tk=None):
                 raise ValueError('Unsupported GT5 stock muffler')
         elif stock_label in labels.values():
             raise ValueError('GT5 muffler lacks a default part reference')
+        tk_key = spec['phys'].get('default_part_ids', {}).get('15')
+        if tk_key is not None:
+            tk_rows, tk_labels = source_table(shared, 'TURBINEKIT')
+            label = tk_labels.get(tk_key)
+            if label == 'na':
+                pass
+            elif label != 'tk_' + manifest['orig_label'] + '_a':
+                raise ValueError('GT5 stock turbine identity mismatch')
+            else:
+                raw = tk_rows[tk_key]
+                if len(raw) != 21 or raw[10] not in (0, 1, 2, 3) or not (raw[11] or raw[12]):
+                    raise ValueError('Unsupported GT5 stock turbine row')
+                turbine_raw = raw
+                tk_cat = int(raw[10])
+        elif 'tk_' + manifest['orig_label'] + '_a' in labels.values():
+            raise ValueError('GT5 turbine lacks a default part reference')
     row = bytearray(mu.row_size)
     mid = mu.max_u32(0) + 1
     mu.set_u32(row, 0, mid)
@@ -74,7 +98,7 @@ def engine_lists(spec, mu, el, epl, tk=None):
             if tk.row_size != 112:
                 raise ValueError('Unsupported GT7 stock turbine layout')
             tk_cat = int(tk_raw.get('category') or 0)
-            if not (0 <= tk_cat <= 3):
+            if not (0 <= tk_cat <= 4):
                 raise ValueError(f'Unsupported GT6 TURBINEKIT category {tk_cat}')
             trow = bytearray(tk.row_size)
             tid = tk.max_u32(0) + 1
@@ -93,6 +117,26 @@ def engine_lists(spec, mu, el, epl, tk=None):
             tk.rows.append(trow)
             el.set_u32(engine, 0x28, tid)
             epl.set_u32(parts, 0x64 + 4 * tk_cat, tid)
+    elif tk is not None and turbine_raw is not None:
+        if tk.row_size != 112:
+            raise ValueError('Unsupported GT7 stock turbine layout')
+        trow = bytearray(tk.row_size)
+        tid = tk.max_u32(0) + 1
+        tk.set_u32(trow, 0, tid)
+        tk.set_str(trow, 8, f"tk_{spec['label']}_a")
+        tk.set_str(trow, 16, spec['label'])
+        tk.set_u32(trow, 0x18, 17000 + tk_cat)
+        tk.set_u32(trow, 0x1c, 0)
+        for pos, value, scale in (
+            (0x20, turbine_raw[11], 0.1), (0x28, turbine_raw[12], 0.1),
+            (0x30, turbine_raw[13], 100.0), (0x38, turbine_raw[14], 0.1),
+            (0x40, turbine_raw[15], 0.1), (0x48, turbine_raw[16], 100.0),
+            (0x50, turbine_raw[17], 0.1),
+        ):
+            tk.set_f64(trow, pos, float(value) * scale)
+        tk.rows.append(trow)
+        el.set_u32(engine, 0x28, tid)
+        epl.set_u32(parts, 0x64 + 4 * tk_cat, tid)
     # Preserve the native list footer independently of optional part IDs.
     epl.set_u32(parts, 0xc4, 5)
     return engine, parts
@@ -282,8 +326,8 @@ def chassis_base(editor, spec, native_classes):
         gt6_ch = phys['gt6_raw'].get('CHASSIS') or {}
         gt6_gc = phys['gt6_raw'].get('GENERIC_CAR') or {}
         kind = int(gt6_gc.get('Category') or 0)
-        if kind not in (0, 1):
-            kind = 0
+        if kind not in (0, 1, 2):
+            raise ValueError(f'Unsupported GT6 vehicle category {kind}')
         row = bytearray(464)
         samples = [r for r in editor.rows if editor.get_str(r, 16) in native_classes[kind]
                    and editor.u32(r, 24) == 4000]
@@ -327,13 +371,15 @@ def chassis_base(editor, spec, native_classes):
 def _vehicle_kind(phys) -> int:
     if 'gt6_raw' in phys:
         cat = int((phys['gt6_raw'].get('GENERIC_CAR') or {}).get('Category') or 0)
-        return cat if cat in (0, 1) else 0
+        if cat not in (0, 1, 2):
+            raise ValueError(f'Unsupported GT6 vehicle category {cat}')
+        return cat
     return bytes.fromhex(phys['raw_tables_hex']['generic_car'])[41]
 
 
 def model_base(editor, catalog, phys, native_classes):
     kind = _vehicle_kind(phys)
-    if editor.row_size != 496 or kind not in (0, 1):
+    if editor.row_size != 496 or kind not in (0, 1, 2):
         raise ValueError('Unsupported model format')
     ids = {catalog.u32(r, 0) for r in catalog.rows if catalog.get_str(r, 8) in native_classes[kind]}
     samples = [r for r in editor.rows if editor.u32(r, 16) in ids]
@@ -359,9 +405,9 @@ def catalog_row(editor, phys, bank):
         if len(generic) != 47 or generic[41] not in (0, 1):
             raise ValueError('Unsupported catalog format or GT5 vehicle type')
         kind = generic[41]
-    if editor.row_size != 96 or kind not in (0, 1):
+    if editor.row_size != 96 or kind not in (0, 1, 2):
         raise ValueError('Unsupported catalog format or GT5 vehicle type')
-    group = 6 if kind else 7  # Gr.X for unclassified race cars, Gr.N for road cars
+    group = 6 if kind == 1 else 7  # Gr.X for unclassified race cars, Gr.N for road/tuner cars
     # Use the most common complete settings tuple of unlinked native entries.
     settings = Counter(struct.unpack_from('<3I4x5I', r, 60) for r in editor.rows
                        if struct.unpack_from('<3I', r, 40) == (0, kind, group)
@@ -371,7 +417,7 @@ def catalog_row(editor, phys, bank):
     defaults = settings.most_common(1)[0][0]
     row = bytearray(96)
     struct.pack_into('<3I', row, 40, 0, kind, group)
-    struct.pack_into('<9I', row, 60, *defaults[:3], 0 if kind else bank, *defaults[3:])
+    struct.pack_into('<9I', row, 60, *defaults[:3], 0 if kind == 1 else bank, *defaults[3:])
     return row
 
 
@@ -391,7 +437,7 @@ def vehicle_type(editor, phys):
         cat = generic[41]
     row = bytearray(48)
     editor.set_u32(row, 16, 0xffffffff)
-    if cat < 2:
+    if cat <= 2:
         row[20 + cat] = 1
     row[40] = 1  # all 133 native MR entries
     return row
@@ -596,8 +642,15 @@ def suspension_row(editor, phys):
         for pos in (0x2d8, 0x2f8):
             editor.set_f64(row, pos, levels)
         active_sus = int(su_raw.get('ActiveSuspensionType') or 0)
+        if not 0 <= active_sus < ENGINE_SUSPENSION_TYPES:
+            raise ValueError(
+                f'ActiveSuspensionType={active_sus} outside engine table 0..{ENGINE_SUSPENSION_TYPES - 1}'
+            )
         if active_sus > 0:
             editor.set_u32(row, 0x318, active_sus)
+            phys.setdefault('enum_audit', {})['active_suspension'] = {
+                'type': active_sus, 'status': 'engine_table',
+            }
         for pos in range(0x320, 0x3e0, 32):
             editor.set_u32(row, pos, levels)
         row[0x3e0:] = _stock_mode(editor, category, lambda r: bytes(r[0x3e0:]))
@@ -626,14 +679,45 @@ def suspension_row(editor, phys):
     return row
 
 
+ENGINE_ACTIVE_WING_BRANCHES = frozenset({7, 9, 14, 34, 38})
+ENGINE_SUSPENSION_TYPES = 12  # target engine table indices 0..11
+
+
+def _wing_byte(ch, key, label, required=False):
+    raw = ch.get(key)
+    if raw is None:
+        if required:
+            raise ValueError(f'{label}: missing {key}')
+        return 0
+    value = int(raw)
+    if not 0 <= value <= 255:
+        raise ValueError(f'{label}: {key}={value} outside the target byte field')
+    return value
+
+
 def active_wing_row(editor, phys, ch_id, label):
-    """Append a GT6 ACTIVEWING row when ``ActiveWingType > 0`` and return its ID."""
+    """Append a GT6 ACTIVEWING row when ``ActiveWingType > 0`` and return its ID.
+
+    Target types are pass-through values, not a whitelist: the engine has a
+    jump table and special branches for values absent from native cars (for
+    example type 9). Only the byte-wide field boundary is enforced because the
+    target packs +0x1C..+0x38 into low bytes.
+    """
     if editor is None or 'gt6_raw' not in phys:
         return None
     ch_raw = phys['gt6_raw'].get('CHASSIS') or {}
-    aw_type = int(ch_raw.get('ActiveWingType') or 0)
-    if aw_type <= 0:
+    raw_type = ch_raw.get('ActiveWingType')
+    aw_type = int(raw_type) if raw_type is not None else 0
+    if aw_type == 0:
         return None
+    if aw_type < 0:
+        raise ValueError(f'{label}: invalid ActiveWingType {aw_type}')
+    aw_type = _wing_byte(ch_raw, 'ActiveWingType', label, required=True)
+    fields = [
+        ('ActiveWingVelocity1', 0x20), ('ActiveWingVelocity2', 0x24),
+        ('activeWingVelocity3', 0x28), ('ActiveWingMovingSpeed', 0x2C),
+        ('ActiveWingDownForce', 0x34), ('activeWingDownForce2', 0x38),
+    ]
     if editor.row_size != 408:
         raise ValueError('Unsupported ACTIVEWING layout')
     existing = {editor.u32(r, 0) for r in editor.rows}
@@ -644,14 +728,20 @@ def active_wing_row(editor, phys, ch_id, label):
     editor.set_str(row, 0x10, label)
     editor.set_u32(row, 0x18, 41000)
     editor.set_u32(row, 0x1C, aw_type)
-    editor.set_u32(row, 0x20, int(ch_raw.get('ActiveWingVelocity1') or 0))
-    editor.set_u32(row, 0x24, int(ch_raw.get('ActiveWingVelocity2') or 0))
-    editor.set_u32(row, 0x28, int(ch_raw.get('activeWingVelocity3') or 0))
-    editor.set_u32(row, 0x2C, int(ch_raw.get('ActiveWingMovingSpeed') or 0))
+    for key, off in fields:
+        editor.set_u32(row, off, _wing_byte(ch_raw, key, label))
     editor.set_u32(row, 0x30, 0)
-    editor.set_u32(row, 0x34, int(ch_raw.get('ActiveWingDownForce') or 0))
-    editor.set_u32(row, 0x38, int(ch_raw.get('activeWingDownForce2') or 0))
     editor.rows.append(row)
+    if aw_type in ENGINE_ACTIVE_WING_BRANCHES:
+        status = 'engine_branch'
+    elif 1 <= aw_type <= 41:
+        status = 'jump_table'
+    else:
+        status = 'default_branch'
+    phys.setdefault('enum_audit', {})['active_wing'] = {
+        'type': aw_type, 'status': status,
+        'fields': {key: int(ch_raw.get(key) or 0) for key, _ in fields},
+    }
     return aw_id
 
 
@@ -667,7 +757,15 @@ def running_base(editor, phys, category, native_classes):
         if 'gt6_raw' in phys:
             gt6_dt = phys['gt6_raw'].get('DRIVETRAIN') or {}
             layout = int(gt6_dt.get('drivetype') or phys['drivetrain']['layout'])
-            type4wd = int(gt6_dt.get('type4WD') or 254)
+            raw_type = gt6_dt.get('type4WD')
+            type4wd = 254 if raw_type is None else int(raw_type)
+            if not 0 <= type4wd <= 255:
+                raise ValueError(f'Unsupported GT6 type4WD {type4wd}')
+            if type4wd != 254:
+                phys.setdefault('enum_audit', {})['drivetrain_type4wd'] = {
+                    'source': type4wd, 'written': 254, 'status': 'unresolved_fallback',
+                }
+                type4wd = 254
         else:
             raw = bytes.fromhex(phys['drivetrain']['raw_hex'])
             if len(raw) != 21 or raw[16:18] != bytes([3, 254]):
@@ -693,7 +791,43 @@ def running_base(editor, phys, category, native_classes):
     return row
 
 
-def stock_lists(spec, parts, categories, tires, controllers, clutches):
+def _gt6_special_tire(editor, compound, compounds):
+    """Return (tire_id, label, created) for a non-standard GT6 compound.
+
+    The target TIRECOMPOUND table retains legacy GT6 rows (for example
+    ``gt5p_f1_07`` = 3914), but no TIRE row references them. Clone the racing
+    row layout and point its three compound slots at the source IDs when the
+    source provided them; keep an existing matching row instead of duplicating.
+    """
+    if editor.row_size != 80 or not compounds:
+        raise ValueError('Unsupported GT7 tire layout or missing compounds')
+    values = [int(v) if isinstance(v, int) and 0 <= int(v) < 0xFFFFFFFF else 0xFFFFFFFF
+              for v in compounds[:3]]
+    values.extend([0xFFFFFFFF] * (3 - len(values)))
+    for row in editor.rows:
+        if [editor.u32(row, off) for off in (0x28, 0x2C, 0x30)] == values:
+            return editor.u32(row, 0), editor.get_str(row, 8), False
+    templates = [r for r in editor.rows if editor.get_str(r, 8) in ('RACING_01_HARD', 'RACING_04_STANDARD')]
+    if not templates:
+        raise ValueError('No racing tire row template for GT6 special compound')
+    template = bytearray(templates[0])
+    if editor.u32(template, 0x18) != 8:
+        raise ValueError('Unexpected racing tire class index in template')
+    row = bytearray(template)
+    existing = {editor.u32(r, 0) for r in editor.rows}
+    tire_id = 11300  # opaque TIRE row ID; keep clear of the TYPE1 range
+    while tire_id in existing:
+        tire_id += 1
+    label = 'RACING_' + str(compound).upper()
+    editor.set_u32(row, 0, tire_id)
+    editor.set_str(row, 8, label)
+    for off, val in zip((0x28, 0x2C, 0x30), values):
+        editor.set_u32(row, off, val)
+    editor.rows.append(row)
+    return tire_id, label, True
+
+
+def stock_lists(spec, parts, categories, tires, controllers, clutches, ascc=None, tcsc=None):
     """Start with no installed parts. Resolve shared stock IDs using GT5 labels."""
     if (parts.row_size, categories.row_size) != (112, 248):
         raise ValueError('Unexpected part list layout')
@@ -706,8 +840,8 @@ def stock_lists(spec, parts, categories, tires, controllers, clutches):
         pl.extend(b'\xff' * 96)
         cat.extend(b'\xff' * 232)
         raw = spec['phys']['gt6_raw']
-        ctrl_label = str((raw.get('BRAKECONTROLLER') or {}).get('Label') or 'n')
-        clutch_label = str((raw.get('CLUTCH') or {}).get('Label') or 'n')
+        ctrl_label = (raw.get('BRAKECONTROLLER') or {}).get('Label')
+        clutch_label = (raw.get('CLUTCH') or {}).get('Label')
         if ctrl_label not in ('n', 'r') or clutch_label not in ('n', 'r'):
             raise ValueError(f'Unsupported GT6 default controls: {ctrl_label!r}/{clutch_label!r}')
         controller = lookup(controllers, ctrl_label)
@@ -719,8 +853,12 @@ def stock_lists(spec, parts, categories, tires, controllers, clutches):
         categories.set_u32(cat, 160, 1)
         categories.set_u32(cat, 164, 0)
         categories.set_u32(cat, 244, 0)
-        for offset in (88, 92):
-            value = Counter(parts.u32(r, offset) for r in parts.rows).most_common(1)[0][0]
+        for offset, key, editor in ((88, 'ASCC', ascc), (92, 'TCSC', tcsc)):
+            label = (raw.get(key) or {}).get('Label')
+            if editor is not None and label:
+                value = lookup(editor, str(label))
+            else:
+                value = Counter(parts.u32(r, offset) for r in parts.rows).most_common(1)[0][0]
             parts.set_u32(pl, offset, value)
             categories.set_u32(cat, offset + 128, value)
         gt6_tires = raw.get('STOCK_TIRES') or {}
@@ -728,6 +866,7 @@ def stock_lists(spec, parts, categories, tires, controllers, clutches):
         for axle, key in enumerate(('front', 'rear')):
             compound = str(gt6_tires.get(key) or '')
             target = 'RACING_01_HARD'
+            tire_id = None
             mode = 'missing' if not compound else 'default'
             if '_' in compound:
                 family, code = compound.rsplit('_', 1)
@@ -737,12 +876,30 @@ def stock_lists(spec, parts, categories, tires, controllers, clutches):
                     target = f'{group}_0{code[1]}_{grade}'
                     mode = 'mapped'
                 else:
-                    mode = 'special_fallback'
+                    compounds = gt6_tires.get(f'{key}_compounds')
+                    try:
+                        if compounds:
+                            tire_id, target, created = _gt6_special_tire(tires, compound, compounds)
+                            mode = 'special_inserted' if created else 'special_mapped'
+                        else:
+                            mode = 'special_fallback'
+                    except (ValueError, KeyError):
+                        mode = 'special_fallback'
             elif compound:
-                mode = 'special_fallback'
-            struct.pack_into('<II', pl, 56 + axle * 8, lookup(tires, target), axle + 1)
+                compounds = gt6_tires.get(f'{key}_compounds')
+                try:
+                    if compounds:
+                        tire_id, target, created = _gt6_special_tire(tires, compound, compounds)
+                        mode = 'special_inserted' if created else 'special_mapped'
+                    else:
+                        mode = 'special_fallback'
+                except (ValueError, KeyError):
+                    mode = 'special_fallback'
+            if tire_id is None:
+                tire_id = lookup(tires, target)
+            struct.pack_into('<II', pl, 56 + axle * 8, tire_id, axle + 1)
             entry = [compound or 'gt6_default', target]
-            if mode in ('special_fallback', 'missing'):
+            if mode in ('special_inserted', 'special_mapped', 'special_fallback', 'missing'):
                 entry.append(mode)
             spec['stock_tires'].append(entry)
         return pl, cat

@@ -15,7 +15,7 @@ def default_variation(items):
     if len(items) == 1:
         return indices[0]
     if len(marked) != 1:
-        raise ValueError('Ambiguous GT5 default paint')
+        raise ValueError('Ambiguous default paint')
     return marked[0]
 
 

@@ -85,6 +85,9 @@ class Gt6SpecDb:
             var_rows = cur.execute(
                 "SELECT * FROM VARIATION WHERE Label = ? ORDER BY VarOrder", (car_label,)
             ).fetchall()
+            def opt_int(row, key: str) -> int:
+                return int(row[key] or 0) if key in row.keys() else 0
+
             out["VARIATIONS"] = [
                 {
                     "var_order": r["VarOrder"],
@@ -92,6 +95,9 @@ class Gt6SpecDb:
                     "name_ja": r["NameJpn"] or "",
                     "is_default": bool(int(r["Flag"] or 0) & 1),
                     "color_chip_int": int(r["ColorChip"] or 0),
+                    "color_chip1_int": opt_int(r, "ColorChip1"),
+                    "color_chip2_int": opt_int(r, "ColorChip2"),
+                    "color_chip3_int": opt_int(r, "ColorChip3"),
                     # GT6 ColorChip is packed little-endian RGB (R in the low byte).
                     "color_chip_hex": "#{:02X}{:02X}{:02X}".format(
                         int(r["ColorChip"] or 0) & 0xFF,
@@ -119,27 +125,42 @@ class Gt6SpecDb:
                             out[tbl] = dict(pr)
                 if all(self._table_exists(t) for t in ("GENERIC_ITEMS", "FRONTTIRE", "REARTIRE", "TIRECOMPOUND")):
                     stock_tires: dict[str, Any] = {}
-                    for axle, dp_col, gi_col, t_tbl in (
-                        ("front", "FRONTTIRE_G", "FrontTireLabel", "FRONTTIRE"),
-                        ("rear", "REARTIRE_G", "RearTireLabel", "REARTIRE"),
+                    for axle, dp_col, gi_col, direct_col, t_tbl in (
+                        ("front", "FRONTTIRE_G", "FrontTireLabel", "FRONTTIRE", "FRONTTIRE"),
+                        ("rear", "REARTIRE_G", "RearTireLabel", "REARTIRE", "REARTIRE"),
                     ):
-                        gid = dp.get(dp_col)
-                        if not (isinstance(gid, int) and 0 < gid < UNSET_PART_ID):
+                        tire_id = None
+                        direct = dp.get(direct_col)
+                        if isinstance(direct, int) and 0 < direct < UNSET_PART_ID:
+                            tire_id = int(direct)
+                        else:
+                            gid = dp.get(dp_col)
+                            if isinstance(gid, int) and 0 < gid < UNSET_PART_ID:
+                                gi = cur.execute(
+                                    f"SELECT {gi_col} AS tid FROM GENERIC_ITEMS WHERE ID = ?", (gid,)
+                                ).fetchone()
+                                if gi is not None and isinstance(gi["tid"], int) and 0 < gi["tid"] < UNSET_PART_ID:
+                                    tire_id = int(gi["tid"])
+                        if tire_id is None:
                             continue
                         tr = cur.execute(
                             f"""
-                            SELECT tc.ID AS cid, tc.Label AS clabel, t.Label AS tlabel
-                            FROM GENERIC_ITEMS gi
-                            JOIN {t_tbl} t ON t.ID = gi.{gi_col}
-                            JOIN TIRECOMPOUND tc ON tc.ID = t.tirecompound0
-                            WHERE gi.ID = ?
+                            SELECT t.Label AS tlabel, t.tirecompound0 AS c0,
+                                   t.tirecompound1 AS c1, t.tirecompound2 AS c2,
+                                   tc.ID AS cid, tc.Label AS clabel
+                            FROM {t_tbl} t JOIN TIRECOMPOUND tc ON tc.ID = t.tirecompound0
+                            WHERE t.ID = ?
                             """,
-                            (gid,),
+                            (tire_id,),
                         ).fetchone()
                         if tr is not None:
                             stock_tires[axle] = str(tr["clabel"])
                             stock_tires[f"{axle}_id"] = int(tr["cid"])
                             stock_tires[f"{axle}_tire"] = str(tr["tlabel"])
+                            stock_tires[f"{axle}_compounds"] = [
+                                int(tr[k]) if isinstance(tr[k], int) and int(tr[k]) < UNSET_PART_ID else None
+                                for k in ("c0", "c1", "c2")
+                            ]
                     if stock_tires:
                         out["STOCK_TIRES"] = stock_tires
 

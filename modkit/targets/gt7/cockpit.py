@@ -612,6 +612,7 @@ def build(root, template, *, display=None, window_panes=None):
 
     display_mats = set()
     display_uv_bounds = {}
+    display_uv_scales = {}
     if display:
         for _i, _name in sorted(src.mesh_names.items()):
             _parts = _name.upper().split('|')
@@ -641,8 +642,7 @@ def build(root, template, *, display=None, window_panes=None):
                 _dm = pmsh_map.get(_i) or src.decode_mesh(_i)
                 if _dm is not None and _dm.mat_idx in display_mats and len(_dm.uvs):
                     lo, hi = _dm.uvs.min(0), _dm.uvs.max(0)
-                    prev = display_uv_bounds.get(_dm.mat_idx)
-                    display_uv_bounds[_dm.mat_idx] = (lo, hi) if prev is None else (np.minimum(prev[0], lo), np.maximum(prev[1], hi))
+                    display_uv_bounds[_i] = (lo, hi)
 
     for i, name in sorted(src.mesh_names.items()):
         parts = name.upper().split('|')
@@ -701,10 +701,13 @@ def build(root, template, *, display=None, window_panes=None):
             if i == display.get('face'):
                 uv = uv / uv.max(0)
             else:
-                if is_pmsh and mesh.mat_idx in display_uv_bounds:
-                    lo, hi = display_uv_bounds[mesh.mat_idx]
+                scale = 1.0
+                if is_pmsh and i in display_uv_bounds:
+                    lo, hi = display_uv_bounds[i]
                     if np.all(lo >= -0.02) and np.all(hi <= 0.52):
                         uv = uv * 2.0
+                        scale = 2.0
+                display_uv_scales[i] = scale
                 uv = np.clip(uv, 0, 1)
             screens_by_slot.setdefault(slot, {})[i] = mesh.positions, mesh.normals, uv, mesh.indices.reshape(-1)
             continue
@@ -915,7 +918,7 @@ def build(root, template, *, display=None, window_panes=None):
                             for k,v in auxiliary.items()},
                  gauges=gauges, meshes=sorted([*draws, *mapped, *steering, *all_screen_meshes]), steering=list(steering),
                  display_slot=primary_screen_slot, display_slots=active_screen_slots,
-                 display_meshes=all_screen_meshes,
+                 display_meshes=all_screen_meshes, display_uv_scales=display_uv_scales,
                  triangles=sum(len(chunk[-1])//3 for chunk in chunks), texture=texture)
     if mapped:
         stats['normal_atlas'] = relief_stats

@@ -11,8 +11,20 @@ from modkit.frontends.gt5.variation import default_variation
 def swatch_words(item):
     """Preserve the four packed color slots, including gaps and high-byte flags."""
     if 'raw_hex' not in item:
-        chip = int(item.get('color_chip_int') or item.get('bgr_int') or 0) & 0xFFFFFF
-        return (chip, 0, 0, 0)
+        # GT6 VARIATION rows use the same four packed words as native GT7 rows:
+        # ColorChip (low RGB + high flag), then ColorChip1..3. Do not truncate
+        # to 24 bits or drop the secondary chips.
+        words = (
+            int(item.get('color_chip_int') or item.get('bgr_int') or 0),
+            int(item.get('color_chip1_int') or 0),
+            int(item.get('color_chip2_int') or 0),
+            int(item.get('color_chip3_int') or 0),
+        )
+        if any(word < 0 or word > 0xFFFFFFFF for word in words):
+            raise ValueError('Unknown packed swatch format')
+        if words[0] >> 24 not in (0, 1, 3, 7) or any(w >> 24 not in (0, 1) for w in words[1:]):
+            raise ValueError('Unknown packed swatch format')
+        return words
     words = struct.unpack('>11I', bytes.fromhex(item['raw_hex']))
     if words[1] != item['var_index'] or words[5] != item['bgr_int']:
         raise ValueError('GT5 variation disagrees with source bytes')

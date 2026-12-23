@@ -55,6 +55,13 @@ class _RouteAtlas:
 
 
 class TestGenerationTargetContracts(unittest.TestCase):
+    def test_body_compile_patches_lod_and_bbox_by_default(self) -> None:
+        import inspect
+        from modkit.targets.gt7 import mdl4_compiler
+
+        signature = inspect.signature(mdl4_compiler.compile_body_mdl4)
+        self.assertIs(signature.parameters["patch_lod_and_bbox"].default, True)
+
     def test_imported_label_filter_excludes_both_source_generations(self) -> None:
         from modkit.targets.gt7.performance import _is_imported_label
 
@@ -69,8 +76,9 @@ class TestGenerationTargetContracts(unittest.TestCase):
             "shader_ref": {"name": "Body_Test", "diffuse_texture": 5, "slot_word": 0, "samplers": {}},
         }
         meshes = [
-            _triangle_mesh("|GTBE_BODY|FIX|LEVEL_0|BODY|MAIN|BODY|"),
-            _triangle_mesh("|GTBE_BODY|FIX|LEVEL_1|BODY|MAIN|BODY|"),
+            _triangle_mesh("|GTBE_BODY|FIX|GT_LOD|LOD_H|MAIN|LEVEL_0|BODY|"),
+            _triangle_mesh("|GTBE_BODY|FIX|GT_LOD|LOD_H|MAIN|LEVEL_1|BODY|"),
+            _triangle_mesh("|GTBE_BODY|FIX|GT_LOD|LOD_H|SOLO|LEVEL_1|BODY|"),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -92,11 +100,68 @@ class TestGenerationTargetContracts(unittest.TestCase):
             atlas = _RouteAtlas()
             buckets = mdl4_compiler.load_glb_buckets(str(glb), str(mats_json), atlas=atlas)
 
-        self.assertEqual([r["route"] for r in atlas.routes], ["paint", "duplicate_lod"])
+        self.assertEqual([r["route"] for r in atlas.routes], ["paint", "duplicate_lod", "paint"])
         self.assertEqual(atlas.routes[0]["material"], 37)
         self.assertEqual(atlas.routes[0]["shader"], "Body_Test")
-        self.assertEqual(len(buckets["paint"][3]), 3)
+        self.assertEqual(len(buckets["paint"][3]), 6)
         self.assertNotIn("duplicate_lod", buckets)
+
+    def test_gt6_audio_aliases_are_hash_checked(self) -> None:
+        import hashlib
+        from modkit.targets.gt7.engine_audio import _verify_gt6_audio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "audio").mkdir()
+            files = {
+                "carsound__engine__58025.esgx": b"ENGINE",
+                "carsound__normal0__58025.esgx": b"EXHAUST",
+                "carsound__start__58025.sgd": b"START",
+            }
+            hashes = {}
+            for name, data in files.items():
+                (root / "audio" / name).write_bytes(data)
+                hashes["audio/" + name] = hashlib.sha256(data).hexdigest()
+            for canonical, origin in (("engine.esgx", "carsound__engine__58025.esgx"),
+                                      ("exhaust.esgx", "carsound__normal0__58025.esgx"),
+                                      ("start.sgd", "carsound__start__58025.sgd")):
+                data = files[origin]
+                (root / "audio" / canonical).write_bytes(data)
+                hashes["audio/" + canonical] = hashlib.sha256(data).hexdigest()
+            manifest = {
+                "source_gen": "gt6",
+                "audio_files": ["audio/" + name for name in files],
+                "audio_aliases": {
+                    "engine.esgx": "carsound__engine__58025.esgx",
+                    "exhaust.esgx": "carsound__normal0__58025.esgx",
+                    "start.sgd": "carsound__start__58025.sgd",
+                },
+                "file_sha256": hashes,
+            }
+            aliases = _verify_gt6_audio(root, manifest, 58025)
+            self.assertEqual(aliases["engine.esgx"], "carsound__engine__58025.esgx")
+            (root / "audio/engine.esgx").write_bytes(b"TAMPERED")
+            with self.assertRaisesRegex(ValueError, "differs from origin"):
+                _verify_gt6_audio(root, manifest, 58025)
+            bad = dict(manifest, audio_aliases={"engine.esgx": "carsound__engine__58025.esgx"})
+            with self.assertRaisesRegex(ValueError, "aliases must contain"):
+                _verify_gt6_audio(root, bad, 58025)
+
+    def test_lod_prefix_matching_handles_slashed_segments(self) -> None:
+        from modkit.formats.gt7 import lod
+
+        names = [
+            "/|GTBE_BODY|FIX|GT_LOD|LOD_L|X1|LOD_Lit_Cover__AUTO_GEN|LEVEL_0|Lit_Cover_|Shape/"
+            "|GTBE_BODY|FIX|GT_LOD|LOD_L|X1|LOD_Win__AUTO_GEN|LEVEL_0|Win_Out_|Shape",
+            "/|GTBE_BODY|FIX|GT_LOD|LOD_L|X1|LOD_Lit_Cover__AUTO_GEN|LEVEL_1|Lit_Cover_3|Shape/"
+            "|GTBE_BODY|FIX|GT_LOD|LOD_L|X1|LOD_Win__AUTO_GEN|LEVEL_1|Win_Out_1|Shape",
+            "|GTBE_BODY|FIX|GT_LOD|LOD_L|UNIQUE|LEVEL_1|Only|Shape",
+            "|GTBE_BODY|FIX|GT_LOD|LOD_L|MIXED|LEVEL_0|Keep|LEVEL_1|AlsoKeep",
+        ]
+        zero = lod.level0_prefixes(names)
+        self.assertTrue(lod.is_lower_lod(names[1], zero))
+        self.assertFalse(lod.is_lower_lod(names[2], zero))
+        self.assertFalse(lod.is_lower_lod(names[3], zero))
 
     def test_gt6_canopy_glass_and_hud_overlay_are_routed_explicitly(self) -> None:
         materials = [{} for _ in range(38)]

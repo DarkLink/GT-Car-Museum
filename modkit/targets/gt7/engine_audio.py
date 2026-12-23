@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import struct
 import subprocess
 import tempfile
@@ -325,12 +326,36 @@ def _startup(layout, bank, path, decoder):
     return bytes(header + adpcm)
 
 
+def _verify_gt6_audio(root: Path, manifest: dict, source: int) -> dict[str, str]:
+    """Fail-closed GT6 audio check: aliases must be complete and byte-identical."""
+    aliases = manifest.get('audio_aliases') or {}
+    _require(set(aliases) == {'engine.esgx', 'exhaust.esgx', 'start.sgd'},
+             'GT6 audio aliases must contain engine.esgx, exhaust.esgx and start.sgd')
+    listed = set(manifest.get('audio_files') or [])
+    hashes = manifest.get('file_sha256') or {}
+    sound_id = f'{int(source):05}'
+    for canonical, origin in sorted(aliases.items()):
+        origin_rel = 'audio/' + origin
+        canonical_rel = 'audio/' + canonical
+        _require(origin_rel in listed, f'GT6 audio origin not listed: {origin}')
+        origin_path, canonical_path = root / origin_rel, root / canonical_rel
+        _require(origin_path.is_file() and canonical_path.is_file(), f'Missing GT6 audio alias {canonical}')
+        _require(sound_id in re.findall(r'\d{5}', origin), f'GT6 audio origin does not carry sound id {sound_id}')
+        origin_hash = hashlib.sha256(origin_path.read_bytes()).hexdigest()
+        canonical_hash = hashlib.sha256(canonical_path.read_bytes()).hexdigest()
+        _require(hashes.get(origin_rel) == origin_hash, f'Stale GT6 audio origin {origin}')
+        _require(origin_hash == canonical_hash, f'GT6 audio alias differs from origin: {canonical}')
+        _require(hashes.get(canonical_rel) == canonical_hash, f'Stale GT6 audio alias {canonical}')
+    return {canonical: origin for canonical, origin in sorted(aliases.items())}
+
+
 def compile_audio(vfs, ir, layout_id, bank, runtime=None, *, decoder=None):
     """Return a GT5-only waveform set and the independent overlay paths."""
     _require(10000 <= bank <= 99999, 'Expected a five-digit GTES2 ID')
     root = Path(ir)
     manifest = json.loads((root/'manifest.json').read_text(encoding='utf-8'))
     source = json.loads((root/'physics.json').read_text(encoding='utf-8'))['engine']['sound_id']
+    audio_sources = None
     if manifest.get('gt5_asset_sources') is not None:
         for key, filename in [('engine_sound', 'engine.esgx'), ('exhaust_sound', 'exhaust.esgx'),
                               ('engine_start', 'start.sgd')]:
@@ -340,8 +365,9 @@ def compile_audio(vfs, ir, layout_id, bank, runtime=None, *, decoder=None):
                      and hashlib.sha256((root/rel).read_bytes()).hexdigest() == manifest['file_sha256'][rel],
                      f'Missing or stale GT5 sound {key}. Re-export the IR.')
     else:
-        for filename in ('engine.esgx', 'exhaust.esgx', 'start.sgd'):
-            _require((root / 'audio' / filename).is_file(), f'Missing audio/{filename}')
+        _require(manifest.get('source_gen') == 'gt6', 'Unknown audio source generation')
+        audio_sources = _verify_gt6_audio(root, manifest, source)
+        _require(layout_id == compatible_layout(bank), 'GT6 audio layout does not match the bank')
     engine = read_esgx((root/'audio/engine.esgx').read_bytes())
     exhaust = read_esgx((root/'audio/exhaust.esgx').read_bytes())
     if runtime is None:
@@ -357,7 +383,12 @@ def compile_audio(vfs, ir, layout_id, bank, runtime=None, *, decoder=None):
     if not Path(decoder).is_file():
         raise FileNotFoundError(f'vgmstream-cli not found: {decoder}')
     start = _startup(startup, bank, root/'audio/start.sgd', str(decoder))
-    return list(zip(bank_paths(bank), (meta, streams, start))), {
-        'source_id': source, 'sound_bank_id': bank, 'tracks': tracks, 'waves': waves,
+    report = {
+        'source_id': source, 'sound_bank_id': bank, 'layout_id': layout_id,
+        'source_gen': manifest.get('source_gen', 'gt5'),
+        'tracks': tracks, 'waves': waves,
         'engine_loops': len(engine), 'exhaust_loops': len(exhaust),
     }
+    if audio_sources is not None:
+        report['audio_aliases'] = audio_sources
+    return list(zip(bank_paths(bank), (meta, streams, start))), report

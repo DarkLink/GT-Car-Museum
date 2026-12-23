@@ -77,6 +77,8 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
     aw = _table(editor, "ACTIVEWING")
     steer = _table(editor, "STEER")
     custom = _table(editor, "CARCUSTOM_INFO")
+    tire = _table(editor, "TIRE")
+    compound = _table(editor, "TIRECOMPOUND")
 
     ids = [cc.u32(row, 0) for row in cc.rows]
     _require(len(ids) == len(set(ids)), "Duplicate vehicle IDs in CarCodeList")
@@ -100,7 +102,13 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
     aw_ids = set() if aw is None else {aw.u32(row, 0) for row in aw.rows}
     steer_ids = set() if steer is None else {steer.u32(row, 0) for row in steer.rows}
     custom_ids = set() if custom is None else {custom.u32(row, 0) for row in custom.rows}
+    tire_ids = set() if tire is None else {tire.u32(row, 0) for row in tire.rows}
+    tire_by_id = {} if tire is None else _by_id(tire)
+    compound_ids = set() if compound is None else {compound.u32(row, 0) for row in compound.rows}
 
+    wing_types: dict[str, int] = {}
+    suspension_types: dict[str, int] = {}
+    missing_turbines: list[str] = []
     for label, spec in cars.items():
         car_id = int(spec["car_id"])
         model_code = str(spec["model_code"])
@@ -179,12 +187,37 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
                 _require(9000 <= category <= 9004, f"{label}: SUSPENSION category {category} out of range")
                 slot = 0x74 + 4 * (category - 9000)
                 _require(pcl.u32(crow, slot) == sus_id, f"{label}: PartsCategoryList suspension slot mismatch")
+                sus_type = su.u32(sus_row, 0x318) if su.row_size >= 0x31C else 0
+                _require(0 <= sus_type < 12, f"{label}: ActiveSuspensionType {sus_type} outside engine table")
+                suspension_types[str(sus_type)] = suspension_types.get(str(sus_type), 0) + 1
+
+        if tire is not None and pl.row_size >= 0x48:
+            for off, axle in ((56, 1), (64, 2)):
+                tire_id = pl.u32(prow, off)
+                if tire_id != UNSET:
+                    _require(tire_id in tire_ids, f"{label}: PartsList->TIRE {tire_id} missing")
+                    _require(pl.u32(prow, off + 4) == axle, f"{label}: tire axle slot mismatch")
+                    if compound is not None:
+                        trow = tire_by_id[tire_id]
+                        for coff in (0x28, 0x2C, 0x30):
+                            cid = tire.u32(trow, coff)
+                            if cid != UNSET:
+                                _require(cid in compound_ids,
+                                         f"{label}: TIRE {tire_id}->TIRECOMPOUND {cid} missing")
 
         if pl.row_size >= 0x6C and pcl.row_size >= 0xF4:
             aw_pl, aw_pcl = pl.u32(prow, 0x68), pcl.u32(crow, 0xF0)
             _require(aw_pl == aw_pcl, f"{label}: ACTIVEWING double link mismatch")
             if aw_pl != UNSET:
                 _require(aw is not None and aw_pl in aw_ids, f"{label}: ACTIVEWING {aw_pl} missing")
+                arow = next((r for r in aw.rows if aw.u32(r, 0) == aw_pl), None)
+                _require(arow is not None, f"{label}: ACTIVEWING {aw_pl} missing")
+                for off in range(0x1C, 0x3C, 4):
+                    value = aw.u32(arow, off)
+                    _require(value <= 255, f"{label}: ACTIVEWING field +0x{off:X}={value} exceeds byte field")
+                aw_type = aw.u32(arow, 0x1C)
+                _require(aw_type > 0, f"{label}: ACTIVEWING type must be positive")
+                wing_types[str(aw_type)] = wing_types.get(str(aw_type), 0) + 1
 
         if el.row_size >= 0x2C and epl.row_size >= 0x74:
             turbo = el.u32(erow, 0x28)
@@ -193,10 +226,14 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
                 trow = next((r for r in tk.rows if tk.u32(r, 0) == turbo), None)
                 _require(trow is not None, f"{label}: TURBINEKIT {turbo} missing")
                 category = tk.u32(trow, 0x18) - 17000
-                _require(0 <= category <= 3, f"{label}: TURBINEKIT category {category} out of range")
+                _require(0 <= category <= 4, f"{label}: TURBINEKIT category {category} out of range")
                 _require(epl.u32(epl_row, 0x64 + 4 * category) == turbo,
                          f"{label}: EnginePartsList turbine link mismatch")
-    return {"cars": len(cars), "tables": len(required)}
+            elif eng.row_size >= 0x50 and eng.get_str(erow_eng, 0x48).strip().upper() == 'TURBO':
+                missing_turbines.append(label)
+    return {"cars": len(cars), "tables": len(required),
+            "active_wing_types": wing_types, "active_suspension_types": suspension_types,
+            "missing_turbines": sorted(set(missing_turbines))}
 
 
 def verify_preview(out: Path | str, *, manifest: Path | str | None = None,

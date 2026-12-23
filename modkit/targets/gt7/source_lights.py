@@ -249,19 +249,9 @@ def bind(out, mdl, hq, paint, groups, live):
     if controlled:
         if controlled != groups.keys():
             raise ValueError('Conflicting front lamp states')
-        if hq:
-            # HQ template exposes basicLight on slot (26, 99) / material 144.
-            pair = pairs[2]
-            slot = pair[0]
-            merged = {k: g for ch in sorted(controlled) for k, g in groups[ch].items()}
-            geo = compiler._merge_bucket_geometry(merged)
-            if len(geo[0]) > 65535:
-                raise ValueError('Oversized lamp assembly')
-            _use_layout(out, mdl, slot, slot, live)
-            vb, *_ = compiler._patch_mesh_entry_with_buffers(out, mdl._mesh_tbl, slot, mdl.fvfs, *geo)
-            rm = _write_bulb(out, mdl, slot, geo, vb, False)
-            return dict(variable=var, offset=locate(commands([pair])), draws={'lit': slot},
-                        material=rm, triangles={'lit': len(geo[-1]) // 3}, fixed=True, low_pair=False)
+        # Both HQ and race templates expose the two native bulb pairs (26,99)
+        # for basicLight and (25,100) for basicLight2. Keep them separate so
+        # dipped/full beam curves and lightIdxs stay per-channel.
         record = dict(variable=var, fixed=True, draws={}, materials={}, triangles={}, offsets={})
         for channel in sorted(controlled):
             pair = BEAMS[channel]

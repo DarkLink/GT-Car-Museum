@@ -19,7 +19,9 @@ import zlib
 
 import numpy as np
 
-from modkit.frontends.gt5.mdl3 import DecodedMesh, Mdl3ModelSet, _compute_smooth_normals
+from modkit.frontends.gt5.mdl3 import (
+    DecodedMesh, Mdl3ModelSet, _authored_normals, _compute_smooth_normals, _decode_dec3n_normals,
+)
 from modkit.frontends.gt5.txs3_ps3 import decode_txs3_entry, parse_txs3_entries
 
 
@@ -692,6 +694,65 @@ def extract_gt6_textures(body_bytes: bytes, body_s_dec: bytes, tex_dir: Path) ->
     return extract_gt6_textures_from_packs(body_bytes, (body_s_dec,), tex_dir)
 
 
+def _decode_pmsh_normals(
+    buf: bytes,
+    s0: int, s1: int, s2: int, p_idx: int,
+    nv: int,
+    qinfo: dict[str, Any],
+    pfvf: dict[str, Any] | None,
+    has_extra: bool,
+) -> np.ndarray | None:
+    """Decode authored DEC3N normals when the PMSH stream layout exposes them."""
+    if pfvf is None:
+        return None
+    attr = next(
+        (a for a in pfvf.get("attrs", ())
+         if str(a.get("name", "")).lower() == "normal"
+         and int(a.get("dtype", 0)) == 6 and int(a.get("count", 0)) == 1),
+        None,
+    )
+    if attr is None:
+        return None
+    stride = int(pfvf.get("stride") or 0)
+    off = int(attr["offset"])
+
+    def decode(words: np.ndarray) -> np.ndarray | None:
+        normals = _decode_dec3n_normals(words)
+        if normals.shape != (nv, 3) or not np.isfinite(normals).all():
+            return None
+        return normals
+
+    if has_extra and (int(qinfo.get("bw") or 0) == 32 or off == 12):
+        base_b = 6 if (qinfo["bx"], qinfo["by"], qinfo["bz"]) == (16, 16, 16) else 5
+        step = base_b + 4
+        if s0 >= 0 and s0 + nv * step <= len(buf):
+            arr = np.frombuffer(buf[s0 : s0 + nv * step], dtype=np.uint8).reshape(nv, step)
+            normals = decode(np.ascontiguousarray(arr[:, base_b : base_b + 4]).view(">u4").ravel())
+            if normals is not None:
+                return normals
+
+    for start, end in ((s1, s2 if s2 > s1 else p_idx), (s2, p_idx)):
+        if start <= 0 or end <= start or stride <= 0 or off + 4 > stride:
+            continue
+        span = end - start
+        if not (nv * stride <= span <= nv * stride + 64):
+            continue
+        arr = np.frombuffer(buf[start : start + nv * stride], dtype=np.uint8).reshape(nv, stride)
+        normals = decode(np.ascontiguousarray(arr[:, off : off + 4]).view(">u4").ravel())
+        if normals is not None:
+            return normals
+
+    if has_extra:
+        base_b = 6 if (qinfo["bx"], qinfo["by"], qinfo["bz"]) == (16, 16, 16) else 5
+        step = base_b + 4
+        if s0 >= 0 and s0 + nv * step <= len(buf):
+            arr = np.frombuffer(buf[s0 : s0 + nv * step], dtype=np.uint8).reshape(nv, step)
+            normals = decode(np.ascontiguousarray(arr[:, base_b : base_b + 4]).view(">u4").ravel())
+            if normals is not None:
+                return normals
+    return None
+
+
 def _decode_pmsh_sub_list(
     buf: bytes,
     p_spu: int,
@@ -699,11 +760,12 @@ def _decode_pmsh_sub_list(
     qinfo: dict[str, Any] | None,
     pfvf: dict[str, Any] | None,
     stats: dict[str, Any],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
     """Decode ``n_sub`` 48-byte ``PMSH`` SPU sub-chunk records from ``buf``."""
     all_pos: list[np.ndarray] = []
     all_uvs: list[np.ndarray] = []
     all_idx: list[np.ndarray] = []
+    all_nrm: list[np.ndarray] = []
     v_base = 0
     for si in range(n_sub):
         sub_off = p_spu + si * 0x30
@@ -735,9 +797,27 @@ def _decode_pmsh_sub_list(
             tris = decode_gt6_compressed_indices(buf, p_idx, nv, p_end=p_fmt if p_fmt > p_idx else None)
         if len(tris) < 3 or not np.isfinite(pos).all():
             continue
+        smooth = _compute_smooth_normals(pos, tris)
+        source = _decode_pmsh_normals(buf, s0, s1, s2, p_idx, nv, qinfo, pfvf, has_extra)
+        if source is not None:
+            dot = np.einsum("ij,ij->i", smooth, source)
+            if np.isfinite(dot).all() and np.median(dot) >= 0.8:
+                normals = _authored_normals(smooth, source)
+                stats["pmsh_normal_authored_chunks"] = stats.get("pmsh_normal_authored_chunks", 0) + 1
+                stats["pmsh_normal_verts_authored"] = stats.get("pmsh_normal_verts_authored", 0) + int((dot > 0).sum())
+                stats["pmsh_normal_verts_fallback"] = stats.get("pmsh_normal_verts_fallback", 0) + int((dot <= 0).sum())
+            else:
+                normals = smooth
+                stats["pmsh_normal_fallback_smooth_chunks"] = stats.get("pmsh_normal_fallback_smooth_chunks", 0) + 1
+                stats["pmsh_normal_verts_fallback"] = stats.get("pmsh_normal_verts_fallback", 0) + nv
+        else:
+            normals = smooth
+            stats["pmsh_normal_fallback_smooth_chunks"] = stats.get("pmsh_normal_fallback_smooth_chunks", 0) + 1
+            stats["pmsh_normal_verts_fallback"] = stats.get("pmsh_normal_verts_fallback", 0) + nv
         all_pos.append(pos)
         all_uvs.append(uvs)
         all_idx.append(tris + v_base)
+        all_nrm.append(normals)
         v_base += nv
         stats["decoded_sub_chunks"] += 1
         if has_extra:
@@ -746,7 +826,7 @@ def _decode_pmsh_sub_list(
             stats["pmsh_packed_sub_chunks"] += 1
     if not all_pos:
         return None
-    return np.vstack(all_pos), np.vstack(all_uvs), np.concatenate(all_idx)
+    return np.vstack(all_pos), np.vstack(all_uvs), np.concatenate(all_idx), np.vstack(all_nrm)
 
 
 def _scan_gt6_vm_draws(code: bytes) -> list[tuple[int, int]]:
@@ -950,13 +1030,10 @@ def decode_body_s_meshes(
     ]
     pos_in_non_exp = {mi: idx for idx, mi in enumerate(non_explicit)}
 
-    # Collect named groups that already ship LEVEL_0 so paired LEVEL_1/2/3 LODs
-    # are not double-emitted into the same exterior mesh.
-    has_level0 = {
-        nm.split("|LEVEL_0|", 1)[0]
-        for nm in m.mesh_names.values()
-        if "|LEVEL_0|" in nm
-    }
+    # Collect LEVEL_0 sibling prefixes per slash-separated segment so paired
+    # LEVEL_1/2/3 LODs are not double-emitted into the same exterior mesh.
+    from modkit.formats.gt7.lod import is_lower_lod, level0_prefixes
+    zero_prefixes = level0_prefixes(m.mesh_names.values())
     vm_roles = parse_gt6_body_vm_roles(body_bytes, m)
     lower_lod_vm: set[int] = vm_roles["lower_lod_meshes"]
     synthetic_names: dict[int, str] = vm_roles["synthetic_names"]
@@ -1011,10 +1088,7 @@ def decode_body_s_meshes(
             if exclude_proxies and not m.is_primary_mesh(mesh_idx):
                 stats["excluded_proxies"] += 1
                 continue
-            if exclude_proxies and (
-                mesh_idx in lower_lod_vm
-                or any(f"|LEVEL_{k}|" in name and name.split(f"|LEVEL_{k}|", 1)[0] in has_level0 for k in (1, 2, 3))
-            ):
+            if exclude_proxies and (mesh_idx in lower_lod_vm or is_lower_lod(name, zero_prefixes)):
                 stats["excluded_lower_lods"] += 1
                 continue
             if p_bbox <= 0 or p_bbox + 0x60 > len(pack_buf):
@@ -1042,8 +1116,7 @@ def decode_body_s_meshes(
             if res is None:
                 stats["failed_entries"] += 1
                 continue
-            positions, uvs_all, indices = res
-            normals = _compute_smooth_normals(positions, indices)
+            positions, uvs_all, indices, normals = res
             decoded.append(
                 DecodedMesh(
                     mesh_idx=mesh_idx,
@@ -1109,9 +1182,8 @@ def decode_inline_pmsh_mdl3(
             if res is None:
                 stats["failed_entries"] += 1
                 continue
-            positions, uvs_all, indices = res
+            positions, uvs_all, indices, normals = res
             mv = struct.unpack_from(">12I", mdl_bytes, m.p_meshes + mesh_idx * 0x30)
-            normals = _compute_smooth_normals(positions, indices)
             decoded.append(
                 DecodedMesh(
                     mesh_idx=mesh_idx,

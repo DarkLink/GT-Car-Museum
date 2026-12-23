@@ -25,6 +25,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from modkit.formats.gt7 import lod as gt7_lod
 from modkit.formats.gt7 import mdl4 as gt7_mdl4, txs3 as gt7_txs3
 
 
@@ -335,6 +336,9 @@ def load_glb_buckets(
         atlas.light_groups = {}
     if hasattr(atlas, 'routes') or hasattr(atlas, 'brake_states'):
         atlas.routes = []
+    level0_prefixes = set()
+    if materials_json_path is not None:
+        level0_prefixes = gt7_lod.level0_prefixes(mesh.get('name', '') for mesh in g.get('meshes', []))
     for mesh in g.get('meshes', []):
         mname = mesh.get('name', '')
         record = {'path': mname, 'route': 'empty'}
@@ -355,8 +359,7 @@ def load_glb_buckets(
             if 'GT5_CUSTOM_C_' in mname or 'GT_WING_' in up_name:
                 record['route'] = 'custom'
                 continue
-            path_tokens = {t.split(':')[-1] for t in up_name.split('|')}
-            if (path_tokens & {'LEVEL_1', 'LEVEL_2', 'LEVEL_3'}) and 'LEVEL_0' not in path_tokens:
+            if gt7_lod.is_lower_lod(mname, level0_prefixes):
                 record['route'] = 'duplicate_lod'
                 continue
             if (lighting and '|GT_NIGHT|' in up_name and
@@ -416,8 +419,9 @@ def load_glb_buckets(
                 uv = _read_accessor(g, bin_data, attrs['TEXCOORD_0']).astype(np.float32)
                 if getattr(atlas, 'source_uv', False):
                     from modkit.targets.gt7.source_surfaces import fixed_sheet
+                    if fixed_sheet(uv):
+                        uv = np.clip(uv * 2, 0, 1).astype(np.float32)
                     original_uv = uv
-                    uv = uv*2 if fixed_sheet(uv) else uv
                 elif not raw_uvs:
                     uv = np.where(np.isfinite(uv) & (np.abs(uv) <= 8.0), uv, 0.0).astype(np.float32)
                     uv = np.mod(uv, 1.0).astype(np.float32)
@@ -543,10 +547,16 @@ def load_glb_buckets(
                         and 'alphaMapSampler' in samplers_map
                         and any(t.startswith('WIN_WAKU') for t in up_toks)
                     )
+                    decal_segments = [seg for seg in up_name.split('/') if seg]
                     is_body_decal = (
                         tid is not None and 'TEXCOORD_0' in attrs
                         and 'alphaMapSampler' in samplers_map
-                        and any(t.startswith(('DEC_H_', 'DEC_L_', 'DEC_RB_', 'DEC_LINE_')) for t in up_toks)
+                        and bool(decal_segments)
+                        and all(
+                            any(t.split(':')[-1].startswith(('DEC_H_', 'DEC_L_', 'DEC_RB_', 'DEC_LINE_'))
+                                for t in seg.split('|'))
+                            for seg in decal_segments
+                        )
                     )
                     if is_body_decal:
                         try:
@@ -640,6 +650,10 @@ def load_glb_buckets(
                 if (getattr(atlas,'native_lod',False) and not atlas.window_glass
                         and shader.get('tail_control') and pos[:,2].min()>0 and bucket=='paint'):
                     bucket = 'stop' if any(t.get('brake_only') for t in targets) else 'tail'
+                elif (getattr(atlas,'window_glass',False) and shader.get('tail_control')
+                        and pos[:,2].min()>0 and bucket=='paint'):
+                    # HQ template has no verified controlled-tail draw path yet.
+                    record['lamp_unresolved'] = 'hq_tail'
                 role = source_lights.classify(mname, shader, pos)
                 if role == 'projector_lens':
                     bucket, role = 'lens', None
@@ -1531,7 +1545,7 @@ def compile_body_mdl4(
     paint_style: str = 'charcoal',
     collapse_interior: bool = False,
     atlas=None,
-    patch_lod_and_bbox: bool = False,
+    patch_lod_and_bbox: bool = True,
 ) -> Tuple[bytes, dict]:
     """
     Graft real GT5 exterior_hq.glb into car/0001/0102/hq/body MDL4 template using strictly

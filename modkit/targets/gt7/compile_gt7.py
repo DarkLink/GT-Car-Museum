@@ -276,7 +276,8 @@ def _apply_engine_references(ed, row, spec, vfs, audio_payloads, runtime=None):
     payloads, report = engine_audio.compile_audio(vfs, spec['ir_dir'], layout, bank, runtime)
     ed.set_u32(row, 0x244, bank)
     audio_payloads.extend(payloads)
-    return {'shift_rpm': rpm, 'sound_source': 'gt5', **report}
+    return {'shift_rpm': rpm,
+            'sound_source': (spec.get('man') or {}).get('source_gen', 'gt5'), **report}
 
 
 def _apply_chassis_from_ir(
@@ -636,7 +637,7 @@ def build_preview(
     ed_ct = open_ed('CarType.dmsb')
     native_classes = None
     if source_running:
-        native_classes = [frozenset(ed_ct.get_str(r, 8) for r in ed_ct.rows if r[off]) for off in (20, 21)]
+        native_classes = [frozenset(ed_ct.get_str(r, 8) for r in ed_ct.rows if r[off]) for off in (20, 21, 22)]
     ed_vc = open_ed('VARIATION_CARLIST.dmsb')
     ed_va = open_ed('VARIATION.dmsb') if source_swatches else None
     swatches = {}
@@ -695,7 +696,10 @@ def build_preview(
     if source_lists and not source_running:
         raise ValueError('Source lists require independent running gear')
     if source_lists:
-        shared_parts = [open_ed(name+'.dmsb') for name in ('TIRE','BRAKECONTROLLER','CLUTCH')]
+        shared_parts = [open_ed(name+'.dmsb') for name in ('TIRE','BRAKECONTROLLER','CLUTCH','ASCC','TCSC')]
+        tire_rows_before = len(shared_parts[0].rows)
+    else:
+        tire_rows_before = None
     if source_running and not source_controls:
         raise ValueError('Independent running gear needs source controls')
     if source_controls and not source_specs:
@@ -1152,6 +1156,8 @@ def build_preview(
         performance_report = performance.apply(car_specs, ed_ch, ed_eng, ed_dt, ed_br, ed_su, ed_pi)
     else:
         performance_report = None
+    if source_lists and len(shared_parts[0].rows) != tire_rows_before:
+        save_ed(shared_parts[0])
     if source_controls:
         save_ed(steer)
         save_ed(side)
