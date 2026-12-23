@@ -49,6 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("single", "compile one vehicle's loose models"),
         ("compile", "compile configured GT5 IR bundles into a plaintext GT7 preview"),
         ("six", "stage and verify a six-car plaintext PVFS preview"),
+        ("verify-preview", "read back and verify any plaintext GT7 preview"),
         ("state-audit", "read-only state and active-wing evidence"),
         ("audit-overlay", "compare two plaintext PVFS preview builds"),
         ("race-sizes", "measure native race/body sizes"),
@@ -178,6 +179,8 @@ def main(argv: list[str] | None = None) -> int:
             from .targets.gt7.compile_gt7 import main as target_main
         elif cmd == "six":
             from .targets.gt7.six_car import main as target_main
+        elif cmd == "verify-preview":
+            from .targets.gt7.verify_preview import main as target_main
         elif cmd == "state-audit":
             from .targets.gt7.state_audit import main as target_main
         elif cmd == "audit-overlay":

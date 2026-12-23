@@ -57,7 +57,9 @@ name looks similar. The integration must follow
 [source-generation parity](../guides/source-generation-parity.md): record
 `Reuse` / `Explicit difference` / `Unresolved` / `Not applicable` for every
 affected GT5 mechanism, use the shared target gates and final readback, and
-report unknown materials, names, or fields instead of defaulting them.
+report unknown materials, names, or fields instead of defaulting them. Use
+`modkit verify-preview <out-dir>` for pack-independent readback of an
+assembled preview.
 
 Known limits of the current public state:
 

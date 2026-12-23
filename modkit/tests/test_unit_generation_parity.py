@@ -55,6 +55,13 @@ class _RouteAtlas:
 
 
 class TestGenerationTargetContracts(unittest.TestCase):
+    def test_imported_label_filter_excludes_both_source_generations(self) -> None:
+        from modkit.targets.gt7.performance import _is_imported_label
+
+        self.assertTrue(_is_imported_label("sample_car__gt5"))
+        self.assertTrue(_is_imported_label("sample_car__gt6"))
+        self.assertFalse(_is_imported_label("native_car"))
+
     def test_gt6_glb_preserves_material_identity_and_drops_extra_lods(self) -> None:
         materials = [{} for _ in range(38)]
         materials[37] = {

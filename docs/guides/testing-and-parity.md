@@ -36,7 +36,9 @@ apply:
   unresolved external references, material bindings, and lamp/metadata rows.
 - **Per-vehicle cross-table check**: verify every link in both directions
   (car code, parts/categories, engine/gear/chassis/suspension/wheel/color,
-  active wing/turbo, customization, performance).
+  active wing/turbo, customization, performance). `admission.verify_car_links`
+  is the shared implementation; `modkit verify-preview <out-dir>` runs it,
+  along with PVFS hash, slot, geometry, and lamp readback, on any preview.
 - **Regression per defect class**: add the test at the layer that would have
   caught the original failure, not only where the symptom appeared.
 

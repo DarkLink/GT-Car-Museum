@@ -37,6 +37,9 @@ class Ps3TextureEntry:
     width: int
     height: int
     depth: int
+    # Offset stored in the header before language-specific relocation. A zero
+    # value marks an external/absent payload, not a pointer to the TXS3 header.
+    raw_data_off: int = 0
 
 
 def morton_unswizzle_2d(data: bytes, width: int, height: int, bpp: int) -> bytes:
@@ -89,6 +92,7 @@ def parse_txs3_entries(buf: bytes, txs_offset: int = 0) -> List[Ps3TextureEntry]
         if eoff + 32 > len(buf):
             break
         doff, dsz, flags, w, h, d = struct.unpack_from('>IIIHHH', buf, eoff)
+        raw_doff = doff
         if txs_offset > 0 and doff < txs_offset:
             doff += txs_offset
         fmt = (flags >> 16) & 0xFF
@@ -105,6 +109,7 @@ def parse_txs3_entries(buf: bytes, txs_offset: int = 0) -> List[Ps3TextureEntry]
                 width=w,
                 height=h,
                 depth=max(1, d),
+                raw_data_off=raw_doff,
             )
         )
     return entries

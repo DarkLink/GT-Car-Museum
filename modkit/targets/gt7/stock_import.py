@@ -458,6 +458,20 @@ def combustion_engine(editor, engine):
     return row
 
 
+def _install_side_brake(spec, side, categories, label):
+    """Install the native SIDE_BRAKE row when stock tires are present."""
+    if spec.get('stock_tires') or side.u32(categories, 52) != 0xffffffff:
+        payload, = {bytes(r[24:]) for r in side.rows}
+        row = bytearray(side.row_size)
+        bid = side.max_u32() + 1
+        side.set_u32(row, 0, bid)
+        side.set_str(row, 8, f'sb_{label}_b')
+        side.set_str(row, 16, label)
+        row[24:] = payload
+        side.rows.append(row)
+        side.set_u32(categories, 52, bid)
+
+
 def source_controls(spec, steer, side, parts, categories):
     """Map three GT5 steering curves and their limits to the native GT7 groups."""
     if 'gt6_raw' in spec['phys']:
@@ -499,6 +513,7 @@ def source_controls(spec, steer, side, parts, categories):
         steer.set_u32(parts, 32, sid)
         steer.set_u32(categories, 64, sid)
         steer.set_u32(categories, 68, 0xffffffff)
+        _install_side_brake(spec, side, categories, label)
         return dict(source=src_name, source_id=src_id, steering_id=sid)
     root = Path(spec['ir_dir'])
     manifest = json.loads((root / 'source_inventory.json').read_text(encoding='utf8'))
@@ -533,17 +548,7 @@ def source_controls(spec, steer, side, parts, categories):
     steer.set_u32(parts, 32, sid)
     steer.set_u32(categories, 64, sid)
     steer.set_u32(categories, 68, 0xffffffff)
-    # SIDE_BRAKE is an optional category. Do not install it on the car.
-    if spec.get('stock_tires') or side.u32(categories, 52) != 0xffffffff:
-        payload, = {bytes(r[24:]) for r in side.rows}
-        row = bytearray(side.row_size)
-        bid = side.max_u32()+1
-        side.set_u32(row, 0, bid)
-        side.set_str(row, 8, f'sb_{label}_b')
-        side.set_str(row, 16, label)
-        row[24:] = payload
-        side.rows.append(row)
-        side.set_u32(categories, 52, bid)
+    _install_side_brake(spec, side, categories, label)
     return dict(source=labels[key], source_id=key, steering_id=sid)
 
 
@@ -700,11 +705,16 @@ def stock_lists(spec, parts, categories, tires, controllers, clutches):
         pl, cat = bytearray(16), bytearray(16)
         pl.extend(b'\xff' * 96)
         cat.extend(b'\xff' * 232)
-        controller = lookup(controllers, 'n')
-        clutch = lookup(clutches, 'n')
+        raw = spec['phys']['gt6_raw']
+        ctrl_label = str((raw.get('BRAKECONTROLLER') or {}).get('Label') or 'n')
+        clutch_label = str((raw.get('CLUTCH') or {}).get('Label') or 'n')
+        if ctrl_label not in ('n', 'r') or clutch_label not in ('n', 'r'):
+            raise ValueError(f'Unsupported GT6 default controls: {ctrl_label!r}/{clutch_label!r}')
+        controller = lookup(controllers, ctrl_label)
+        clutch = lookup(clutches, clutch_label)
         parts.set_u32(pl, 28, controller)
         parts.set_u32(pl, 80, clutch)
-        categories.set_u32(cat, 56, controller)
+        categories.set_u32(cat, 56 if ctrl_label == 'n' else 60, controller)
         categories.set_u32(cat, 192, clutch)
         categories.set_u32(cat, 160, 1)
         categories.set_u32(cat, 164, 0)
@@ -713,12 +723,12 @@ def stock_lists(spec, parts, categories, tires, controllers, clutches):
             value = Counter(parts.u32(r, offset) for r in parts.rows).most_common(1)[0][0]
             parts.set_u32(pl, offset, value)
             categories.set_u32(cat, offset + 128, value)
-        gt6_tires = spec['phys']['gt6_raw'].get('STOCK_TIRES') or {}
+        gt6_tires = raw.get('STOCK_TIRES') or {}
         spec['stock_tires'] = []
         for axle, key in enumerate(('front', 'rear')):
             compound = str(gt6_tires.get(key) or '')
             target = 'RACING_01_HARD'
-            mode = 'default'
+            mode = 'missing' if not compound else 'default'
             if '_' in compound:
                 family, code = compound.rsplit('_', 1)
                 if family == 'gthd_trial' and len(code) == 2 and code[0] in 'nsr' and code[1] in '123':
@@ -728,9 +738,11 @@ def stock_lists(spec, parts, categories, tires, controllers, clutches):
                     mode = 'mapped'
                 else:
                     mode = 'special_fallback'
+            elif compound:
+                mode = 'special_fallback'
             struct.pack_into('<II', pl, 56 + axle * 8, lookup(tires, target), axle + 1)
             entry = [compound or 'gt6_default', target]
-            if mode == 'special_fallback':
+            if mode in ('special_fallback', 'missing'):
                 entry.append(mode)
             spec['stock_tires'].append(entry)
         return pl, cat

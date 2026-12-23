@@ -137,7 +137,7 @@ class TestGt6SpecDb(unittest.TestCase):
             INSERT INTO CHASSIS VALUES (100, 310);
             INSERT INTO ENGINE VALUES (200, 42);
             INSERT INTO BRAKE VALUES (999, 50);
-            INSERT INTO VARIATION VALUES ('sample_car_01', 0, 'Test White', '白', 1, 16777215, 1, 2);
+            INSERT INTO VARIATION VALUES ('sample_car_01', 0, 'Test Red', '赤', 1, 160, 1, 2);
             """
         )
         with Gt6SpecDb.from_connection(con) as db:
@@ -149,7 +149,7 @@ class TestGt6SpecDb(unittest.TestCase):
         self.assertAlmostEqual(rec["normalized"]["drag_cd"], 0.310, places=6)
         self.assertEqual(rec["normalized"]["sound_id"], 42)
         self.assertTrue(rec["VARIATIONS"][0]["is_default"])
-        self.assertEqual(rec["VARIATIONS"][0]["color_chip_hex"], "#FFFFFF")
+        self.assertEqual(rec["VARIATIONS"][0]["color_chip_hex"], "#A00000")
 
 
 class TestGt6LampCurveKindZero(unittest.TestCase):
@@ -235,6 +235,8 @@ class TestGt6IrExport(unittest.TestCase):
             self.assertEqual(manifest["cockpit"]["interior_layout"], "split")
             self.assertTrue(manifest["cockpit"]["has_meter"])
             self.assertEqual(manifest["audio_files"], ["audio/carsound__engine__00042.esgx"])
+            self.assertEqual(manifest["audio_aliases"], {"engine.esgx": "carsound__engine__00042.esgx"})
+            self.assertEqual((out / "audio/engine.esgx").read_bytes(), b"ESGX")
             self.assertIn("physics.json", manifest["file_sha256"])
             loc = json.loads((out / "localization.json").read_text(encoding="utf-8"))
             self.assertEqual(loc["descriptions"]["us"], "Desc")
@@ -454,6 +456,42 @@ class TestGt6V11Regressions(unittest.TestCase):
         self.assertEqual([r["index"] for r in out], [2, 5])
         self.assertEqual(seen, {5: b"FIVE", 2: b"TWOO"})
         self.assertEqual([r["body_s_off"] for r in out], ["0x50", "0x40"])
+
+    def test_inline_texture_fallback_requires_nonzero_raw_offset(self) -> None:
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from PIL import Image
+        from modkit.frontends.gt6.mdl3_gt6 import extract_gt6_textures_from_packs
+
+        def _body(raw_doff: int) -> bytes:
+            body = bytearray(0x100)
+            body[0:4] = b"MDL3"
+            struct.pack_into(">I", body, 0x38, 0x40)
+            body[0x40:0x44] = b"TXS3"
+            struct.pack_into(">H", body, 0x56, 1)  # n_tex_dir
+            struct.pack_into(">I", body, 0x5C, 0x20)  # relative table offset -> 0x60
+            struct.pack_into(">IIIHHH", body, 0x60, raw_doff, 4, 0x860100, 2, 2, 1)
+            body[0x80:0x84] = b"DATA"
+            return bytes(body)
+
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "modkit.frontends.gt6.mdl3_gt6.Mdl3ModelSet"
+        ) as mock_ms:
+            mock_ms.return_value.p_txs3 = 0x40
+            with patch("modkit.frontends.gt6.mdl3_gt6.decode_txs3_entry") as decode:
+                out = extract_gt6_textures_from_packs(_body(0), (), Path(tmp))
+                self.assertEqual(out, [])
+                decode.assert_not_called()
+
+            with patch(
+                "modkit.frontends.gt6.mdl3_gt6.decode_txs3_entry",
+                return_value=Image.new("RGBA", (2, 2)),
+            ) as decode:
+                out = extract_gt6_textures_from_packs(_body(0x80), (), Path(tmp))
+                self.assertEqual([r["index"] for r in out], [0])
+                self.assertEqual(out[0]["inline_off"], "0x80")
+                decode.assert_called_once()
 
     def test_meter_convert_accepts_multi_quad_and_0x85_0xbe(self) -> None:
         from types import SimpleNamespace
@@ -1000,17 +1038,24 @@ class TestGt6V3StaticAuditFixes(unittest.TestCase):
         struct.pack_into("<I", base_steer, 24, 3000)
         base_steer[344:] = tail
         steer_ed = _Ed(456, [bytes(base_steer) for _ in range(105)])
-        side_ed = _Ed(40)
+        side_payload = bytes(range(1, 17))
+        side_row = bytearray(40)
+        side_row[24:] = side_payload
+        side_ed = _Ed(40, [bytes(side_row)])
         parts = bytearray(112)
         cats = bytearray(248)
         struct.pack_into("<I", parts, 32, 0xFFFFFFFF)
+        struct.pack_into("<I", cats, 52, 0xFFFFFFFF)
         struct.pack_into("<I", cats, 64, 0xFFFFFFFF)
         st_raw = {"Label": "test_st", "ID": 150, "steerlimit": 20, "steerlimitMin": 20, "steerlimitMax": 20}
         for mode in ("pad", "steer", "dirt"):
             for axis in ("x", "y"):
                 for k in range(1, 7):
                     st_raw[f"{mode}graph{axis}{k}"] = k * 10
-        res = stock_import.source_controls({"label": "sample", "phys": {"gt6_raw": {"STEER": st_raw}}}, steer_ed, side_ed, parts, cats)
+        res = stock_import.source_controls(
+            {"label": "sample", "phys": {"gt6_raw": {"STEER": st_raw}}, "stock_tires": [["x", "y"]]},
+            steer_ed, side_ed, parts, cats,
+        )
         self.assertEqual(res["source"], "test_st")
         self.assertEqual(res["source_id"], 150)
         new_row = steer_ed.rows[-1]
@@ -1018,6 +1063,9 @@ class TestGt6V3StaticAuditFixes(unittest.TestCase):
         self.assertEqual(vals[-3:], (20.0, 20.0, 20.0))
         self.assertEqual(vals[:6], (10.0, 20.0, 30.0, 40.0, 50.0, 60.0))
         self.assertEqual(new_row[344:], tail)
+        self.assertEqual(len(side_ed.rows), 2)
+        self.assertEqual(side_ed.rows[-1][24:], side_payload)
+        self.assertEqual(struct.unpack_from("<I", cats, 52)[0], struct.unpack_from("<I", side_ed.rows[-1], 0)[0])
 
         def _row_named(rid, name):
             b = bytearray(32)
@@ -1039,6 +1087,56 @@ class TestGt6V3StaticAuditFixes(unittest.TestCase):
         pl_f1, _ = stock_import.stock_lists(spec_f1, p_ed, c_ed, tires, ctrls, clutches)
         self.assertEqual(struct.unpack_from("<II", pl_f1, 56), (20, 1))
         self.assertEqual(spec_f1["stock_tires"][0][2], "special_fallback")
+
+    def test_gt6_r_controls_and_missing_tire_markers(self) -> None:
+        from modkit.targets.gt7 import stock_import
+
+        class _Ed:
+            def __init__(self, row_size, rows=None):
+                self.row_size = row_size
+                self.rows = list(rows or [])
+
+            def u32(self, buf, off):
+                return struct.unpack_from("<I", buf, off)[0]
+
+            def max_u32(self, _off=0):
+                return max((self.u32(r, 0) for r in self.rows), default=100)
+
+            def get_str(self, buf, off):
+                return buf[off : off + 24].split(b"\x00", 1)[0].decode("ascii", "ignore")
+
+            def set_u32(self, buf, off, val):
+                struct.pack_into("<I", buf, off, val)
+
+            def set_str(self, buf, off, val):
+                buf[off : off + 24] = val.encode("ascii").ljust(24, b"\x00")
+
+        def row(rid, name):
+            buf = bytearray(32)
+            struct.pack_into("<I", buf, 0, rid)
+            buf[8 : 8 + len(name)] = name.encode("ascii")
+            return bytes(buf)
+
+        parts, cats = bytearray(112), bytearray(248)
+        spec = {"phys": {"gt6_raw": {
+            "BRAKECONTROLLER": {"Label": "r"},
+            "CLUTCH": {"Label": "r"},
+            "STOCK_TIRES": {"front": "gthd_trial_s1", "rear": ""},
+        }}}
+        pl, cat = stock_import.stock_lists(
+            spec, _Ed(112, [bytes(112)]), _Ed(248),
+            _Ed(32, [row(10, "SPORTS_01_HARD"), row(20, "RACING_01_HARD")]),
+            _Ed(32, [row(1, "n"), row(2, "r")]), _Ed(32, [row(3, "n"), row(4, "r")]),
+        )
+        self.assertEqual(struct.unpack_from("<I", pl, 28)[0], 2)
+        self.assertEqual(struct.unpack_from("<I", pl, 80)[0], 4)
+        self.assertEqual(struct.unpack_from("<I", cat, 60)[0], 2)
+        self.assertEqual(struct.unpack_from("<I", cat, 56)[0], 0xFFFFFFFF)
+        self.assertEqual(struct.unpack_from("<I", cat, 192)[0], 4)
+        self.assertEqual(spec["stock_tires"], [
+            ["gthd_trial_s1", "SPORTS_01_HARD"],
+            ["gt6_default", "RACING_01_HARD", "missing"],
+        ])
 
     def test_window_surface_matches_gt6_win_out(self) -> None:
         from modkit.targets.gt7 import mdl4_compiler

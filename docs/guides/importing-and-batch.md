@@ -10,6 +10,17 @@ commands below remain GT5-centred and do not generically consume GT6 IR yet.
 See [GT6 reference](../reference/gt6.md) and
 [source-generation parity](source-generation-parity.md).
 
+## Verify any preview
+
+`modkit verify-preview <out-dir>` reads back an assembled plaintext GT7 preview
+using its manifest, without requiring the six-car reference pack. It checks the
+PVFS index/volume hashes, inserted-slot uniqueness and resolution, inserted
+model geometry, race lamp state when recorded, and the per-vehicle table graph
+(CarCodeList, parts/categories, engine/gear/chassis/suspension, wheel, palette,
+performance, turbine, and active-wing links). `modkit six` remains the legacy
+GT5 six-car pack workflow; its table checks now delegate to the same
+generation-neutral admission code.
+
 ## GT5 import prerequisites
 
 GT5 import uses local state and a user-supplied external tool; it is **not** a

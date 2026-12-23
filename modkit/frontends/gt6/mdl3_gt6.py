@@ -659,6 +659,11 @@ def extract_gt6_textures_from_packs(
     for e in entries:
         if e.index in decoded_ids:
             continue
+        # parse_txs3_entries() rebases a relative offset into the MDL3 buffer.
+        # A raw header offset of zero means the payload is absent/external; it
+        # must not be mistaken for an inline payload at p_txs3 (the header).
+        if e.raw_data_off <= 0:
+            continue
         if e.data_off <= 0 or e.data_size <= 0 or e.data_off + e.data_size > len(body_bytes):
             continue
         if e.width <= 0 or e.height <= 0 or e.width > 4096 or e.height > 4096:

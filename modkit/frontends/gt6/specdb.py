@@ -23,9 +23,12 @@ DEFAULT_PART_TABLE_MAP: dict[str, str] = {
     "GEAR": "GEAR",
     "DRIVETRAIN": "DRIVETRAIN",
     "BRAKE": "BRAKE",
+    "BRAKECONTROLLER": "BRAKECONTROLLER",
     "LSD": "LSD",
     "MUFFLER": "MUFFLER",
     "CLUTCH": "CLUTCH",
+    "ASCC": "ASCC",
+    "TCSC": "TCSC",
     "STEER": "STEER",
     "TURBINEKIT": "TURBINEKIT",
 }
@@ -89,7 +92,12 @@ class Gt6SpecDb:
                     "name_ja": r["NameJpn"] or "",
                     "is_default": bool(int(r["Flag"] or 0) & 1),
                     "color_chip_int": int(r["ColorChip"] or 0),
-                    "color_chip_hex": f"#{int(r['ColorChip'] or 0) & 0xFFFFFF:06X}",
+                    # GT6 ColorChip is packed little-endian RGB (R in the low byte).
+                    "color_chip_hex": "#{:02X}{:02X}{:02X}".format(
+                        int(r["ColorChip"] or 0) & 0xFF,
+                        (int(r["ColorChip"] or 0) >> 8) & 0xFF,
+                        (int(r["ColorChip"] or 0) >> 16) & 0xFF,
+                    ),
                     "car_color_id": r["CarColorID"],
                     "all_paint_id": r["AllPaintID"],
                 }

@@ -1,0 +1,260 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 DarkLink (https://github.com/DarkLink/)
+"""Generation-neutral admission checks for assembled GT7 tables and previews.
+
+The six-car flow originally owned both the six-car baseline policy and the
+per-vehicle table verification. Keep the reusable graph checks here so a
+single vehicle, an extra source generation, or a merged preview can run the
+same final readback without depending on the six-car reference pack.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Callable
+
+from modkit.formats.gt7 import dmsb_writer as writer
+from modkit.formats.gt7 import mdl4 as gt7_mdl4
+from modkit.formats.gt7 import vfs as pvfs
+
+
+UNSET = 0xFFFFFFFF
+
+
+def _table(editor: Callable[[str], Any], name: str):
+    try:
+        return editor(name)
+    except (KeyError, TypeError):
+        return None
+
+
+def _by_id(ed, offset: int = 0) -> dict[int, Any]:
+    return {ed.u32(row, offset): row for row in ed.rows}
+
+
+def _by_str(ed, offset: int = 8) -> dict[str, Any]:
+    return {ed.get_str(row, offset): row for row in ed.rows}
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any]]) -> dict[str, int]:
+    """Verify per-car identity and cross-table links in final GPB/DMSB tables.
+
+    ``editor(name)`` returns a DmsbEditor-like object for a table basename
+    without the ``.dmsb`` suffix. ``cars`` is the manifest ``cars`` mapping
+    (label -> at least ``car_id`` and ``model_code``). Returns a small report
+    with the number of cars checked. Raises ``ValueError`` on the first
+    broken link; all table structure assumptions are explicit rather than
+    inferred from row contents.
+    """
+    required = ("CarCodeList", "MODEL_INFO", "VARIATION_CARLIST", "PerformanceInfo",
+                "NormalWHEEL", "ENGINE", "EngineList", "EnginePartsList",
+                "PartsList", "PartsCategoryList")
+    tables = {name: _table(editor, name) for name in required}
+    missing = [name for name, ed in tables.items() if ed is None]
+    if missing:
+        raise ValueError("Missing required tables: " + ", ".join(missing))
+    cc = tables["CarCodeList"]
+    mi = tables["MODEL_INFO"]
+    vc = tables["VARIATION_CARLIST"]
+    pi = tables["PerformanceInfo"]
+    nw = tables["NormalWHEEL"]
+    eng = tables["ENGINE"]
+    el = tables["EngineList"]
+    epl = tables["EnginePartsList"]
+    pl = tables["PartsList"]
+    pcl = tables["PartsCategoryList"]
+    gear = _table(editor, "GEAR")
+    var = _table(editor, "VARIATION")
+    su = _table(editor, "SUSPENSION")
+    tk = _table(editor, "TURBINEKIT")
+    aw = _table(editor, "ACTIVEWING")
+    steer = _table(editor, "STEER")
+    custom = _table(editor, "CARCUSTOM_INFO")
+
+    ids = [cc.u32(row, 0) for row in cc.rows]
+    _require(len(ids) == len(set(ids)), "Duplicate vehicle IDs in CarCodeList")
+    cc_by_label = _by_str(cc, 8)
+    mi_by_code = _by_str(mi, 8)
+    nw_by_label = _by_str(nw, 8)
+    vc_by_label = _by_str(vc, 8)
+    el_by_id = _by_id(el)
+    epl_by_id = _by_id(epl)
+    pl_by_id = _by_id(pl)
+    pcl_by_id = _by_id(pcl)
+    eng_by_id = _by_id(eng)
+    gear_ids = set() if gear is None else {gear.u32(row, 0) for row in gear.rows}
+    pi_by_label: dict[str, list[Any]] = {}
+    for row in pi.rows:
+        pi_by_label.setdefault(pi.get_str(row, 0x18), []).append(row)
+
+    var_ids = set() if var is None else {var.u32(row, 0) for row in var.rows}
+    su_by_id = {} if su is None else _by_id(su)
+    tk_ids = set() if tk is None else {tk.u32(row, 0) for row in tk.rows}
+    aw_ids = set() if aw is None else {aw.u32(row, 0) for row in aw.rows}
+    steer_ids = set() if steer is None else {steer.u32(row, 0) for row in steer.rows}
+    custom_ids = set() if custom is None else {custom.u32(row, 0) for row in custom.rows}
+
+    for label, spec in cars.items():
+        car_id = int(spec["car_id"])
+        model_code = str(spec["model_code"])
+        row = cc_by_label.get(label)
+        _require(row is not None and cc.u32(row, 0) == car_id, f"{label}: missing/mismatched CarCodeList")
+        el_id, pcl_id = cc.u32(row, 0x10), cc.u32(row, 0x14)
+        _require(el_id in el_by_id, f"{label}: CarCodeList->EngineList {el_id} missing")
+        _require(pcl_id in pcl_by_id, f"{label}: CarCodeList->PartsCategoryList {pcl_id} missing")
+        _require(el_id in pl_by_id, f"{label}: CarCodeList->PartsList {el_id} missing")
+        erow, prow, crow = el_by_id[el_id], pl_by_id[el_id], pcl_by_id[pcl_id]
+        engine_id = el.u32(erow, 0x10)
+        ch_id = el.u32(erow, 0x14)
+        _require(engine_id in eng_by_id, f"{label}: EngineList->ENGINE {engine_id} missing")
+        _require(el.u32(erow, 0x14) == ch_id, f"{label}: EngineList chassis mismatch")
+        _require(pl.u32(prow, 0x24) == ch_id, f"{label}: PartsList chassis mismatch")
+        gear_id = pl.u32(prow, 0x2C)
+        _require(gear is None or gear_id in gear_ids, f"{label}: PartsList->GEAR {gear_id} missing")
+        _require(epl.u32(crow, 0x48) == ch_id, f"{label}: PartsCategoryList chassis mismatch")
+        _require(pl.u32(prow, 0x24) == pcl.u32(crow, 0x48), f"{label}: chassis link mismatch")
+        epl_id = pcl.u32(crow, 0x4C)
+        _require(epl_id in epl_by_id, f"{label}: EnginePartsList {epl_id} missing")
+        epl_row = epl_by_id[epl_id]
+        _require(epl.u32(epl_row, 0x10) == el_id, f"{label}: EnginePartsList->EngineList mismatch")
+        _require(epl.u32(epl_row, 0x14) == engine_id, f"{label}: EnginePartsList->ENGINE mismatch")
+        _require(epl.u32(epl_row, 0x18) == pl.u32(prow, 0x24), f"{label}: EnginePartsList->chassis mismatch")
+        _require(pcl.u32(crow, 0x60) == gear_id, f"{label}: PartsCategoryList gear mismatch")
+
+        erow_eng = eng_by_id[engine_id]
+        if eng.row_size >= 0x12:
+            eng_label = eng.get_str(erow_eng, 0x10)
+            if eng_label:
+                _require(eng_label == label, f"{label}: ENGINE label mismatch {eng_label!r}")
+        sound = (spec.get("engine_refs") or {}).get("sound_bank_id")
+        if sound is not None and eng.row_size >= 0x248:
+            _require(eng.u32(erow_eng, 0x244) == int(sound), f"{label}: sound bank mismatch")
+
+        wrow = nw_by_label.get(label)
+        _require(wrow is not None, f"{label}: missing NormalWHEEL")
+        _require(nw.u32(wrow, 0x10) == car_id, f"{label}: NormalWHEEL car id mismatch")
+        _require(nw.u32(wrow, 0x14) == int(model_code), f"{label}: NormalWHEEL model code mismatch")
+        if nw.row_size >= 0x60:
+            _require(nw.get_str(wrow, 0x58) == label, f"{label}: NormalWHEEL label +0x58 mismatch")
+
+        mrow = mi_by_code.get(model_code)
+        _require(mrow is not None and mi.u32(mrow, 0x10) == car_id, f"{label}: MODEL_INFO mismatch")
+        if custom is not None and mi.row_size >= 472:
+            for off in (*range(160, 368, 4), *range(432, 472, 4)):
+                ref = mi.u32(mrow, off)
+                if ref not in (0, UNSET):
+                    _require(ref in custom_ids, f"{label}: MODEL_INFO->CARCUSTOM_INFO {ref} missing")
+
+        vrow = vc_by_label.get(label)
+        _require(vrow is not None and vc.u32(vrow, 0) == car_id, f"{label}: VARIATION_CARLIST mismatch")
+        if var is not None:
+            for off in range(0x1C, min(vc.row_size, 0x21C), 4):
+                vid = vc.u32(vrow, off)
+                if vid not in (0, UNSET):
+                    _require(vid in var_ids, f"{label}: VARIATION_CARLIST color id {vid} missing")
+        _require(any(pi.u32(r, 0x10) == car_id for r in pi_by_label.get(label, ())),
+                 f"{label}: PerformanceInfo link missing")
+
+        control = spec.get("controls") or {}
+        sid = control.get("steering_id")
+        if sid is not None:
+            _require(steer is None or int(sid) in steer_ids, f"{label}: STEER id {sid} missing")
+            if pl.row_size >= 0x24 and pcl.row_size >= 0x44:
+                _require(pl.u32(prow, 0x20) == int(sid), f"{label}: PartsList steer mismatch")
+                _require(pcl.u32(crow, 0x40) == int(sid), f"{label}: PartsCategoryList steer mismatch")
+
+        if su is not None and pl.row_size >= 0x34 and pcl.row_size >= 0x78:
+            sus_id = pl.u32(prow, 0x30)
+            if sus_id != UNSET:
+                _require(sus_id in su_by_id, f"{label}: PartsList->SUSPENSION {sus_id} missing")
+                sus_row = su_by_id[sus_id]
+                category = su.u32(sus_row, 0x18)
+                _require(9000 <= category <= 9004, f"{label}: SUSPENSION category {category} out of range")
+                slot = 0x74 + 4 * (category - 9000)
+                _require(pcl.u32(crow, slot) == sus_id, f"{label}: PartsCategoryList suspension slot mismatch")
+
+        if pl.row_size >= 0x6C and pcl.row_size >= 0xF4:
+            aw_pl, aw_pcl = pl.u32(prow, 0x68), pcl.u32(crow, 0xF0)
+            _require(aw_pl == aw_pcl, f"{label}: ACTIVEWING double link mismatch")
+            if aw_pl != UNSET:
+                _require(aw is not None and aw_pl in aw_ids, f"{label}: ACTIVEWING {aw_pl} missing")
+
+        if el.row_size >= 0x2C and epl.row_size >= 0x74:
+            turbo = el.u32(erow, 0x28)
+            if turbo != UNSET:
+                _require(tk is not None and turbo in tk_ids, f"{label}: EngineList->TURBINEKIT {turbo} missing")
+                trow = next((r for r in tk.rows if tk.u32(r, 0) == turbo), None)
+                _require(trow is not None, f"{label}: TURBINEKIT {turbo} missing")
+                category = tk.u32(trow, 0x18) - 17000
+                _require(0 <= category <= 3, f"{label}: TURBINEKIT category {category} out of range")
+                _require(epl.u32(epl_row, 0x64 + 4 * category) == turbo,
+                         f"{label}: EnginePartsList turbine link mismatch")
+    return {"cars": len(cars), "tables": len(required)}
+
+
+def verify_preview(out: Path | str, *, manifest: Path | str | None = None,
+                   expected_inserted: dict[str, Any] | None = None,
+                   geometry: bool = True) -> dict[str, Any]:
+    """Read back a plaintext PVFS preview and verify hashes, payloads, and links.
+
+    This is intentionally independent of the six-car reference pack. It checks
+    the manifest's PVFS index/volume hashes, inserted VFS slots, inserted model
+    geometry, race lamp state when recorded, and the assembled table graph.
+    """
+    out = Path(out)
+    meta_path = Path(manifest) if manifest is not None else out / "deploy_manifest.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+    pvfs_meta = meta.get("pvfs") or {}
+    index_rel = pvfs_meta.get("index")
+    _require(bool(index_rel), "Manifest has no plaintext PVFS index")
+    index_path = out / index_rel
+    _require(index_path.is_file(), f"Missing PVFS index {index_path}")
+    _require(_sha256(index_path) == pvfs_meta.get("index_sha256"), "PVFS index hash mismatch")
+    for rel, digest in (pvfs_meta.get("volume_sha256") or {}).items():
+        vol = index_path.parent / rel
+        _require(vol.is_file() and _sha256(vol) == digest, f"PVFS volume hash mismatch: {rel}")
+    vfs = pvfs.GT7Vfs.open(index_path)
+    slots = meta.get("inserted_vfs_slots") or {}
+    _require(len(set(slots.values())) == len(slots), "Duplicate inserted VFS slots")
+    if expected_inserted is not None:
+        _require(set(slots) == set(expected_inserted), "Inserted VFS slot set mismatch")
+    for path in slots:
+        _require(vfs.lookup(path) is not None, f"Missing inserted path: {path}")
+    if geometry:
+        from modkit.targets.gt7.audit_overlay import geometry as geometry_audit
+        for path in slots:
+            if path.endswith(("/body", "/wheel", "/interior")):
+                geometry_audit(vfs.read_node(vfs.lookup(path)[2]))
+        from modkit.targets.gt7.surface_audit import lamps
+        for label, car in (meta.get("cars") or {}).items():
+            stats = car.get("race_body") or {}
+            if stats.get("light_states") is not None:
+                raw = vfs.read_node(vfs.lookup(car["vfs_dir"] + "/race/body")[2])
+                lamps(gt7_mdl4.parse_mdl4(raw, None), stats, race=True)
+    from modkit.targets.gt7.compile_gt7 import GPB_VFS_PATH
+    gpb = vfs.read_node(vfs.lookup(GPB_VFS_PATH)[2])
+    _, entries = writer.parse_gpb4_full(gpb)
+    tables = {name.split("/")[-1][:-5]: data for name, data in entries if name.endswith(".dmsb")}
+    editors = {name: writer.DmsbEditor(data, name + ".dmsb") for name, data in tables.items()}
+
+    def editor(name: str):
+        return editors[name]
+
+    report = verify_car_links(editor, meta.get("cars") or {})
+    report.update(inserted=len(slots), index=str(index_path))
+    return report
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()

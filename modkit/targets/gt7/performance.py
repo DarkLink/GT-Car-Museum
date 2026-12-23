@@ -17,6 +17,11 @@ TIRES = (0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13)
 POSITIVE = (0, 1, 2, 3, 4, 9, 11, 13, 14, 15, 16, 17)
 
 
+def _is_imported_label(label: str) -> bool:
+    """True for target labels belonging to an imported source generation."""
+    return '__gt5' in label or '__gt6' in label
+
+
 def _base(table):
     return {table.get_str(r, 16): r for r in table.rows if table.get_str(r, 8).endswith('_a')}
 
@@ -176,7 +181,8 @@ def apply(specs, chassis, engine, drive, brake, suspension, performance):
     if [t.row_size for t in tables[2:]] != [152, 88, 1000] or performance.row_size != 200:
         raise ValueError('Unsupported performance layout')
     # The retail schema uses the same exact floating-point constant in every row.
-    constants = {bytes(r[112:120]) for r in performance.rows if not performance.get_str(r, 24).endswith(('__gt5', '__gt6'))}
+    constants = {bytes(r[112:120]) for r in performance.rows
+                 if not _is_imported_label(performance.get_str(r, 24))}
     if len(constants) != 1:
         raise ValueError('Ambiguous performance test constant')
     constant, = constants
@@ -192,7 +198,7 @@ def apply(specs, chassis, engine, drive, brake, suspension, performance):
     labels = [s['label'] for s in specs]
     stock, samples = [], []
     for k in sorted(rows):
-        if k in labels or '__gt5' in k or features[k] is None or len(tires[k]) != len(TIRES):
+        if k in labels or _is_imported_label(k) or features[k] is None or len(tires[k]) != len(TIRES):
             continue
         y = np.array([struct.unpack_from('<21d', tires[k][i], 32) for i in TIRES])
         # Exclude incomplete tests, e.g. cars too slow for some measured speeds.

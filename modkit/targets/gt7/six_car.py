@@ -2,9 +2,12 @@
 # Copyright (C) 2026 DarkLink (https://github.com/DarkLink/)
 """Stage a six-car plaintext PVFS preview alongside a baseline checkpoint.
 
-The public path outputs plaintext payloads, PVFS preview archives, a structured
-localization_patch.json, and a shop catalog. Encrypted overlays and RT05
-editing remain outside the public tree.
+This module is the legacy GT5 six-car pack workflow: it owns the packed
+reference-pack policy, baseline refresh rules, and six-car shop/localization
+checks. Reusable per-vehicle table admission lives in ``admission.py``; use
+``modkit verify-preview`` to read back arbitrary or merged previews without
+the six-car reference pack. Encrypted overlays and RT05 editing remain outside
+the public tree.
 """
 
 from __future__ import annotations
@@ -358,23 +361,9 @@ def verify(run, out, *, pack=None, cfg=None, runtime_pack_path=None,
         ed = editor(k)
         return {ed.get_str(r, field): r for r in ed.rows}
 
+    from modkit.targets.gt7 import admission
+    admission.verify_car_links(editor, meta['cars'])
     cc = editor('CarCodeList')
-    ids = [cc.u32(r, 0) for r in cc.rows]
-    if len(ids) != len(set(ids)):
-        raise ValueError('Duplicate vehicle IDs')
-    cars, wheels, engines = by_label('CarCodeList'), by_label('NormalWHEEL'), by_label('ENGINE', 16)
-    models = by_label('MODEL_INFO')
-    variants = by_label('VARIATION_CARLIST')
-    perf = editor('PerformanceInfo')
-    for label, spec in meta['cars'].items():
-        if (cc.u32(models[spec['model_code']], 16) != spec['car_id']
-                or cc.u32(variants[label], 0) != spec['car_id']
-                or not any(perf.u32(r, 16) == spec['car_id'] and perf.get_str(r, 24) == label for r in perf.rows)):
-            raise ValueError('Model, palette or performance link: ' + label)
-        if (cc.u32(cars[label], 0) != spec['car_id']
-                or cc.u32(wheels[label], 20) != int(spec['model_code'])
-                or cc.u32(engines[label], 0x244) != spec['engine_refs']['sound_bank_id']):
-            raise ValueError(label)
     brand = meta.get('lotus_manufacturer')
     if brand:
         for k, id_key in [('TUNER', 'tuner_id'), ('EuropeBrand', 'europe_brand_id')]:

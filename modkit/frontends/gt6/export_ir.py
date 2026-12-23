@@ -110,6 +110,41 @@ def _find_audio_files(source_dir: Path) -> list[Path]:
     return hits
 
 
+def _write_audio_aliases(audio_dir: Path, audio_files: list[Path]) -> dict[str, str]:
+    """Map source-named GT6 sound files to the canonical IR names.
+
+    The target audio compiler expects ``engine.esgx``, ``exhaust.esgx`` and
+    ``start.sgd``. GT6 source names carry the bank id and variant
+    (``carsound__normal0__58025.esgx``). Pick only unambiguous variants using
+    the same policy as the GT5 exporter; leave ambiguous sets unaliased.
+    """
+    names = {p.name.lower(): p.name for p in audio_files}
+    aliases: dict[str, str] = {}
+
+    def pick(predicate) -> str | None:
+        matches = sorted(name for key, name in names.items() if predicate(key))
+        return matches[0] if len(matches) == 1 else None
+
+    engine = pick(lambda n: "__engine__" in n and n.endswith(".esgx")) or pick(lambda n: n == "engine.esgx")
+    if engine:
+        aliases["engine.esgx"] = engine
+    start = pick(lambda n: "__start__" in n and n.endswith(".sgd")) or pick(lambda n: n == "start.sgd")
+    if start:
+        aliases["start.sgd"] = start
+    normals = sorted(name for key, name in names.items()
+                     if "__normal" in key and key.endswith(".esgx"))
+    turbos = sorted(name for key, name in names.items()
+                    if "__turbo" in key and key.endswith(".esgx"))
+    normal0 = next((name for key, name in names.items() if "__normal0__" in key), None)
+    if normal0:
+        aliases["exhaust.esgx"] = normal0
+    elif len(normals) == 1:
+        aliases["exhaust.esgx"] = normals[0]
+    elif not normals and len(turbos) == 1:
+        aliases["exhaust.esgx"] = turbos[0]
+    return aliases
+
+
 def _safe_read_lamp_controls(mdl_bytes: bytes) -> dict[str, Any]:
     if not mdl_bytes.startswith(b"MDL3"):
         return {}
@@ -317,15 +352,19 @@ def export_car_ir_from_dir(
     materials_doc["parts"] = geom_stats
     (geom_dir / "materials.json").write_text(json.dumps(materials_doc, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    # 6. Audio (lossless copy)
+    # 6. Audio (lossless copy plus canonical target aliases)
     audio_files = _find_audio_files(src_dir)
     audio_summary: list[str] = []
+    audio_aliases: dict[str, str] = {}
     if audio_files:
         audio_dir.mkdir(parents=True, exist_ok=True)
         for af in audio_files:
             dst = audio_dir / af.name
             shutil.copy2(af, dst)
             audio_summary.append(f"audio/{af.name}")
+        audio_aliases = _write_audio_aliases(audio_dir, audio_files)
+        for target, origin in audio_aliases.items():
+            shutil.copy2(audio_dir / origin, audio_dir / target)
 
     # 7. Media (thumbnails)
     media_stats: dict[str, Any] = {}
@@ -376,6 +415,7 @@ def export_car_ir_from_dir(
         "cockpit": materials_doc["cockpit"],
         "lamp_control_count": len(materials_doc["lamp_controls"]),
         "audio_files": audio_summary,
+        "audio_aliases": audio_aliases,
         "media_summary": media_stats,
         "file_sha256": checksums,
     }
