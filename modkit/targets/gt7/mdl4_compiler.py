@@ -961,6 +961,7 @@ _HIDDEN_MAX = (0.08, 0.32, 0.65)
 def _collapse_mesh_ranges(
     buf: bytearray, mesh_tbl: int, mesh_idx: int, *,
     patch_fvfs: Optional[List[gt7_mdl4.FvfFormat]] = None,
+    clear_patches: bool = False,
 ) -> None:
     base = mesh_tbl + mesh_idx * 0x80
     u14 = struct.unpack_from('<I', buf, base + 0x38)[0]
@@ -973,6 +974,10 @@ def _collapse_mesh_ranges(
         ranges = struct.iter_unpack('<4I', buf[p4:p4 + n_ranges * 16])
         if any(flags or patches for flags, _, _, patches in ranges):
             _scale_mesh_in_place_to_bbox(buf, mesh_tbl, mesh_idx, patch_fvfs, _HIDDEN_MIN, _HIDDEN_MAX)
+        _collapse_mesh_ranges_r2(buf, mesh_tbl, mesh_idx)
+    elif clear_patches:
+        if not p4 or p4 + n_ranges * 16 > len(buf):
+            raise ValueError(f'Invalid retired mesh ranges at {mesh_idx}')
         _collapse_mesh_ranges_r2(buf, mesh_tbl, mesh_idx)
     elif p4:
         # Preserve the original Round #10 encoding for reference builds.
@@ -2283,6 +2288,52 @@ def _source_hulls(root):
     return result
 
 
+def set_shadow_plane_y(raw: bytes, y_level: float, hq: bool) -> bytes:
+    """Move the ground shadow plane (HQ slot 171 / race slot 123) to a body-local Y."""
+    buf = bytearray(raw)
+    mdl = gt7_mdl4.parse_mdl4(raw, None)
+    slot = 171 if hq else 123
+    if slot >= mdl._mesh_cnt:
+        return raw
+    base = mdl._mesh_tbl + slot * 0x80
+    fvf_idx = struct.unpack_from('<I', buf, base + 8)[0]
+    p0 = struct.unpack_from('<Q', buf, base + 0x58)[0]
+    p3 = struct.unpack_from('<Q', buf, base + 0x70)[0]
+    if p3 == 0:
+        return raw
+    nv, _, _ni, _unk, _vsz, _isz, voff, _ioff = struct.unpack_from('<IIIIIIQQ', buf, p3)
+    if nv == 0 or voff == 0:
+        return raw
+    fvf = mdl.fvfs[fvf_idx]
+    pos_attr = next((a for a in fvf.attrs if a.name == 'position'), None)
+    if pos_attr is None or pos_attr.offset != 0 or pos_attr.dtype not in (6, 7) or pos_attr.stream != 0:
+        raise ValueError(f'Shadow plane slot {slot} FVF[{fvf_idx}] incompatible for Y update')
+    stride = fvf.stride1
+    end = voff + nv * stride
+    if end > len(buf):
+        raise ValueError(f'Shadow plane slot {slot} VB out of bounds: 0x{end:x} > 0x{len(buf):x}')
+    vb_view = np.frombuffer(memoryview(buf)[voff:end], dtype=np.uint8).reshape(nv, stride)
+    if pos_attr.dtype == 6:
+        pos = vb_view[:, :12].copy().view(np.float32).reshape(nv, 3)
+        pos[:, 1] = float(y_level)
+        vb_view[:, :12] = pos.view(np.uint8).reshape(nv, 12)
+    else:
+        pos = vb_view[:, :6].copy().view(np.float16).astype(np.float32).reshape(nv, 3)
+        pos[:, 1] = float(y_level)
+        vb_view[:, :6] = pos.astype(np.float16).view(np.uint8).reshape(nv, 6)
+    del vb_view
+    if p0 != 0 and p0 + 96 <= len(buf):
+        x0, y0, z0 = [float(v) for v in pos.min(axis=0)]
+        x1, y1, z1 = [float(v) for v in pos.max(axis=0)]
+        corners = [
+            (x1, y1, z0), (x0, y1, z0), (x0, y1, z1), (x1, y1, z1),
+            (x1, y0, z0), (x0, y0, z0), (x0, y0, z1), (x1, y0, z1),
+        ]
+        for ci, (cx, cy, cz) in enumerate(corners):
+            struct.pack_into('<3f', buf, p0 + ci * 12, cx, cy, cz)
+    return bytes(buf)
+
+
 def build_body_proxies(raw, stats, hq, *, root=None):
     """Generate closed auxiliary hulls, keeping CPU and GPU allocations separate."""
     buf = bytearray(raw)
@@ -2290,16 +2341,23 @@ def build_body_proxies(raw, stats, hq, *, root=None):
     low, high = np.array(stats['bbox_min']), np.array(stats['bbox_max'])
     if not np.all(high > low):
         raise ValueError('Empty source exterior')
-    # The roof envelope includes aerials. A proxy extending into the open
-    # cockpit can occlude the windshield. Keep it below the wheel centre.
-    ceiling = stats.get('proxy_ceiling')
-    if hq and ceiling is not None and stats.get('cabin_floor'):
-        ceiling = min(ceiling,stats['cabin_floor'])
-        stats['proxy_ceiling'] = ceiling
-    if ceiling is not None:
-        if not 0 < ceiling < high[1]:
-            raise ValueError('Invalid proxy ceiling')
-        high[1] = ceiling / .59
+    proxy_box = stats.get('proxy_box')
+    if proxy_box is not None:
+        p_lo = np.asarray(proxy_box[0], dtype=float)
+        p_hi = np.asarray(proxy_box[1], dtype=float)
+        if not np.all(p_hi > p_lo):
+            raise ValueError('Invalid proxy_box')
+    else:
+        # The roof envelope includes aerials. A proxy extending into the open
+        # cockpit can occlude the windshield. Keep it below the wheel centre.
+        ceiling = stats.get('proxy_ceiling')
+        if hq and ceiling is not None and stats.get('cabin_floor'):
+            ceiling = min(ceiling,stats['cabin_floor'])
+            stats['proxy_ceiling'] = ceiling
+        if ceiling is not None:
+            if not 0 < ceiling < high[1]:
+                raise ValueError('Invalid proxy ceiling')
+            high[1] = ceiling / .59
     slots = (165, 190, 191, 192, 193) if hq else (131, 132, 134)
     hulls = _source_hulls(root) if root and hq else {}
     for slot in slots:
@@ -2324,10 +2382,14 @@ def build_body_proxies(raw, stats, hq, *, root=None):
         pos.append((0, 0, 1))
         unit = np.asarray(pos)
         # Distinct nested passes avoid coincident triangles.
-        extent = (high-low)*(.65 if hq else .55)/2
-        center = (high+low)/2
-        center[1] = high[1]*.39
-        extent[1] = high[1]*.20
+        if proxy_box is not None:
+            center = (p_lo + p_hi) / 2
+            extent = (p_hi - p_lo) / 2
+        else:
+            extent = (high-low)*(.65 if hq else .55)/2
+            center = (high+low)/2
+            center[1] = high[1]*.39
+            extent[1] = high[1]*.20
         points = (center + unit*extent*(1-slots.index(slot)*.05)).astype('<f4')
         idx = np.asarray(tris, '<u2').ravel()
         mesh = mdl._mesh_tbl + 128*slot

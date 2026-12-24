@@ -134,6 +134,7 @@ def _calibrate(label, phys, rows, stock, features):
         struct.pack_into('<d', dt, off, round(float(value), 3))
 
     result = {'class_samples': len(group), 'mr_samples': len(mr)}
+    single_front = phys['chassis'].get('topology') == 'single_front'
     for i, axle in enumerate(('front', 'rear')):
         # Quarter-car approximation. Use the estimated unsprung mass per wheel.
         share = phys['chassis']['front_weight_pct'] / 100
@@ -144,13 +145,15 @@ def _calibrate(label, phys, rows, stock, features):
         # lightweight veteran cars such as the 265-290 kg GT4 carriages its
         # extrapolated unsprung mass can exceed the whole axle corner, leaving
         # a non-physical negative sprung mass. Keep the estimated value when
-        # it is physical; otherwise cap it at 35% of the corner mass and record
-        # the clamp explicitly instead of hiding it.
-        if unsprung > corner_mass * 0.35:
-            clamped = round(corner_mass * 0.35, 3)
+        # it is physical; otherwise cap it at 35% of the corner mass (or 15%
+        # for lightweight single-front spoked carriages) and record the clamp.
+        cap_ratio = 0.15 if (single_front and corner_mass < 100.0) else 0.35
+        if unsprung > corner_mass * cap_ratio:
+            clamped = round(corner_mass * cap_ratio, 3)
             result.setdefault('unsprung_mass_clamps', []).append({
                 'axle': axle, 'estimated_kg': round(unsprung, 3),
-                'written_kg': clamped, 'corner_mass_kg': round(corner_mass, 3)})
+                'written_kg': clamped, 'corner_mass_kg': round(corner_mass, 3),
+                'cap_ratio': cap_ratio})
             unsprung = clamped
             struct.pack_into('<d', su, unsprung_off, unsprung)
         mass = corner_mass - unsprung
@@ -164,6 +167,19 @@ def _calibrate(label, phys, rows, stock, features):
         if not 1 <= freq[0] <= freq[2] <= freq[1] <= 6.9:
             raise ValueError(f'Unsupported frequency for {label}: {freq}')
         struct.pack_into('<3d', su, 0x3A8 + 32*i, *freq)
+        bumpstop_adjusted = None
+        if single_front and i == 0 and _d(su, 0xA8) >= 300.0:
+            old_brmarg = _d(su, 0xE0)
+            old_brtouch = _d(su, 0xF0)
+            new_brmarg = max(old_brmarg, 80.0)
+            new_brtouch = min(old_brtouch, 112.0)
+            if new_brmarg != old_brmarg or new_brtouch != old_brtouch:
+                struct.pack_into('<d', su, 0xE0, new_brmarg)
+                struct.pack_into('<d', su, 0xF0, new_brtouch)
+                bumpstop_adjusted = {
+                    'brmargin_from': old_brmarg, 'brmargin_to': new_brmarg,
+                    'brtouch_from': old_brtouch, 'brtouch_to': new_brtouch,
+                }
         # Map the selected notch, not the raw GT5 force endpoints.
         bar = src[f'{axle}_anti_roll_bar']
         count = bar['levels']
@@ -174,6 +190,12 @@ def _calibrate(label, phys, rows, stock, features):
             raise ValueError(f'Invalid anti-roll bar for {label}')
         step = 1 + math.floor(0.5 + 9 * (setting-1)/(count-1)) if adj else 1
         struct.pack_into('<d', su, start+24, step)
+        bar_zero_preserved = False
+        if (not adj and count == 1
+                and bar['bands'][0]['min_raw'] == 0
+                and bar['bands'][0]['max_raw'] == 0):
+            struct.pack_into('<2d', su, start+8, 0.0, 0.0)
+            bar_zero_preserved = True
         ratios = []
         for j in range(2):
             off = 0x320 + 64*i + 32*j
@@ -189,6 +211,10 @@ def _calibrate(label, phys, rows, stock, features):
             ratios.append(default)
         result[axle] = {'frequency_hz': freq, 'damper_ratios': ratios, 'bar_step': step,
                         'sprung_kg_per_corner': round(mass, 2)}
+        if bar_zero_preserved:
+            result[axle]['bar_zero_preserved'] = True
+        if bumpstop_adjusted is not None:
+            result[axle]['bumpstop_adjusted'] = bumpstop_adjusted
     return result
 
 

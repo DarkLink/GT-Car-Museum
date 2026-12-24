@@ -86,6 +86,17 @@ CARS = {
 
 
 class TestAdmissionGraph(unittest.TestCase):
+    def test_installed_limits_readback(self):
+        tables = valid_tables()
+        cars = {k: dict(v, gt4_limr={"written": [18, 24]}) for k, v in CARS.items()}
+        row = tables["SUSPENSION"].rows[0]
+        struct.pack_into("<2d", row, 0x100, 18, 24)
+        admission.verify_car_links(tables.__getitem__, cars)
+        for front, rear in ((0, 24), (18, 25), (24, 18)):
+            struct.pack_into("<2d", row, 0x100, front, rear)
+            with self.assertRaisesRegex(ValueError, "limr readback"):
+                admission.verify_car_links(tables.__getitem__, cars)
+
     def test_valid_graph_passes(self) -> None:
         tables = valid_tables()
         report = admission.verify_car_links(tables.__getitem__, CARS)

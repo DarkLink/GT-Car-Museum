@@ -266,8 +266,33 @@ def make_wheel(editor, spec, widths):
     editor.set_u32(row, 0x54, 0x101)
     editor.set_u32(row, 0x1DC, 0xFFFFFFFF)
     editor.set_u32(row, 0x25C, 1)
-    write_wheel_sizes(row, axles)
+    written_axles = []
     for i, (rim, aspect, width, diameter) in enumerate(axles):
+        if rim > 25.0:
+            # GT7's loader truncates rim_in * 10 to uint8_t (mod 256) when flag
+            # bit 0 at +0x34/+0x38 is 0. Enable explicit outer diameter in mm
+            # (matching native flag=1 rows) and clamp stored rim inches to 25.0
+            # with aspect 0.0 so the internal sidewall stays physical.
+            editor.set_u32(row, 0x34 + 4 * i, 1)
+            struct.pack_into('<f', row, 0x3C + 4 * i, float(diameter))
+            spec.setdefault('wheel_rim_clamps', []).append({
+                'axle': i,
+                'source_rim_in': rim,
+                'written_rim_in': 25.0,
+                'explicit_diameter_mm': diameter,
+            })
+            written_axles.append((25.0, 0.0, width, diameter))
+        else:
+            written_axles.append((rim, aspect, width, diameter))
+    write_wheel_sizes(row, written_axles)
+    is_gt4 = False
+    phys_path = Path(spec['ir_dir']) / 'physics.json'
+    if phys_path.is_file():
+        is_gt4 = 'gt4_raw' in json.loads(phys_path.read_text(encoding='utf-8'))
+    elif 'phys' in spec:
+        is_gt4 = 'gt4_raw' in spec['phys']
+    spec['tire_shape_ids'] = [0, 0] if is_gt4 else [24, 24]
+    for i, (rim, aspect, width, diameter) in enumerate(written_axles):
         k = i * 4
         for off in (0x44, 0x4C):
             editor.set_u32(row, off + k, int(rim))
@@ -288,8 +313,10 @@ def make_wheel(editor, spec, widths):
             struct.pack_into('<f', row, off + 16 + k, width)
             struct.pack_into('<f', row, off + 32 + k, diameter)
         editor.set_str(row, 0x1B0 + i * 8, '')
-        # Shared GT7 tire appearance. No sponsor lettering or car-specific marks.
-        editor.set_u32(row, 0x68 + k, 24)
+        # Shared GT7 tire appearance. GT4 ships complete rim+tire meshes in
+        # hq/wheel & race/wheel, so set tire_shape=0 to skip GT7's procedural
+        # /tire/hq overlay that otherwise wraps oversized sidewalls on spoked rims.
+        editor.set_u32(row, 0x68 + k, 0 if is_gt4 else 24)
         editor.set_u32(row, 0x80 + 8 * i, 70)
     spec['tire_d'] = axles[0][3] / 1000
     spec['stock_axles'] = axles
@@ -464,6 +491,17 @@ def _vehicle_kind(phys) -> int:
     return bytes.fromhex(phys['raw_tables_hex']['generic_car'])[41]
 
 
+SINGLE_FRONT_PHYSICS_TREAD_MM = 120.0
+
+
+def effective_tread_front_mm(ch: dict) -> float:
+    """Return non-singular front physics track for GT7 4-wheel runtime."""
+    tread = float(ch['tread_front_mm'])
+    if ch.get('topology') == 'single_front' and tread == 0.0:
+        return SINGLE_FRONT_PHYSICS_TREAD_MM
+    return tread
+
+
 def model_base(editor, catalog, phys, native_classes):
     kind = _vehicle_kind(phys)
     if editor.row_size != 496 or kind not in (0, 1, 2):
@@ -479,7 +517,7 @@ def model_base(editor, catalog, phys, native_classes):
     ratios = [editor.f64(r, 56)/(editor.f64(r, 24)*editor.f64(r, 32)) for r in samples
               if min(editor.f64(r, i) for i in (24, 32, 56)) > 0]
     editor.set_f64(row, 56, median(ratios)*ch['width_mm']*ch['height_mm']/1e6)
-    struct.pack_into('<2d', row, 144, ch['tread_front_mm'], ch['tread_rear_mm'])
+    struct.pack_into('<2d', row, 144, effective_tread_front_mm(ch), ch['tread_rear_mm'])
     return row
 
 
@@ -726,13 +764,37 @@ def source_controls(spec, steer, side, parts, categories):
     return dict(source=labels[key], source_id=key, steering_id=sid)
 
 
-def _stock_mode(editor, category, read):
-    rows = (r for r in editor.rows if editor.u32(r, 24) == category
+def _factory_rows(editor, category):
+    return (r for r in editor.rows if editor.u32(r, 24) == category
             and editor.get_str(r, 8).endswith('_a') and not any(t in editor.get_str(r, 16) for t in ('__gt5', '__gt6', '__gt4')))
+
+
+def _stock_mode(editor, category, read):
+    rows = _factory_rows(editor, category)
     counts = Counter(read(r) for r in rows)
     if not counts or sum(counts.values()) < 20:
         raise ValueError(f'Insufficient factory defaults in {editor.name}')
     return counts.most_common(1)[0][0]
+
+
+def _gt4_limits(editor, category, raw):
+    """Project paired fixed-suspension zeros to the nearest observed GT7 bounds.
+
+    Experimental compatibility policy. Zero semantics in the source are unknown.
+    Never use a previously imported row as a target reference.
+    """
+    source = [raw.get(k) for k in ('limrF', 'limrR')]
+    if not all(type(x) is int and 0 <= x <= 255 for x in source):
+        raise ValueError('Missing or invalid GT4 limr fields')
+    if all(source):
+        return dict(source=source, written=source.copy(), policy='direct')
+    if source != [0, 0] or category != 9000 or raw.get('ActiveSuspensionType') != 0:
+        raise ValueError('Unresolved GT4 zero limr layout')
+    pairs = [struct.unpack_from('<2d', r, 0x100) for r in _factory_rows(editor, category)]
+    if len(pairs) < 20 or not all(0 < n < float('inf') for pair in pairs for n in pair):
+        raise ValueError('Cannot establish positive GT7 limr bounds')
+    return dict(source=source, written=list(map(min, zip(*pairs))),
+                policy='experimental_factory_lower_bounds', samples=len(pairs))
 
 
 def suspension_row(editor, phys):
@@ -751,6 +813,9 @@ def suspension_row(editor, phys):
             su_raw = phys['gt6_raw'].get('SUSPENSION') or {}
         else:
             su_raw = (phys['gt4_raw'].get('parts') or {}).get('SUSPENSION') or {}
+            limits = _gt4_limits(editor, category, su_raw)
+            phys['gt4_limr'] = limits
+            su_raw = dict(su_raw, limrF=limits['written'][0], limrR=limits['written'][1])
         for pos, key, scale in (
             (0xe0, 'brmarginF', 1.0),
             (0xe8, 'brmarginR', 1.0),

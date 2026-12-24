@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import struct
 from pathlib import Path
 from typing import Any, Callable
 
@@ -182,6 +184,8 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
 
         if su is not None and pl.row_size >= 0x34 and pcl.row_size >= 0x78:
             sus_id = pl.u32(prow, 0x30)
+            if "gt4_limr" in spec:
+                _require(sus_id != UNSET, f"{label}: missing GT4 suspension")
             if sus_id != UNSET:
                 _require(sus_id in su_by_id, f"{label}: PartsList->SUSPENSION {sus_id} missing")
                 sus_row = su_by_id[sus_id]
@@ -189,6 +193,11 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
                 _require(9000 <= category <= 9004, f"{label}: SUSPENSION category {category} out of range")
                 slot = 0x74 + 4 * (category - 9000)
                 _require(pcl.u32(crow, slot) == sus_id, f"{label}: PartsCategoryList suspension slot mismatch")
+                if "gt4_limr" in spec:
+                    actual = [su.f64(sus_row, i) for i in (0x100, 0x108)]
+                    _require(actual == spec["gt4_limr"]["written"]
+                             and all(0 < x < float("inf") for x in actual),
+                             f"{label}: GT4 limr readback mismatch")
                 sus_type = su.u32(sus_row, 0x318) if su.row_size >= 0x31C else 0
                 _require(0 <= sus_type < 12, f"{label}: ActiveSuspensionType {sus_type} outside engine table")
                 suspension_types[str(sus_type)] = suspension_types.get(str(sus_type), 0) + 1
@@ -245,6 +254,42 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
             "missing_turbines": sorted(set(missing_turbines))}
 
 
+def verify_camera_tables(data: bytes) -> None:
+    """Validate CAR5 camera poses and lens values, including the extended table."""
+    _require(len(data) >= 0x18 and data[:4] == b'CAR5', "Invalid CAR5 header")
+    main, = struct.unpack_from('<Q', data, 0x10)
+    _require(0 < main <= len(data) - 0x1B8, "Invalid CAR5 main table")
+    for field, stride in ((0x78, 32), (0x1A8, 40)):
+        count, start = struct.unpack_from('<I4xQ', data, main + field)
+        if stride == 40 and count == start == 0:
+            continue
+        _require(count == 34 and 0 < start <= len(data) - count * stride,
+                 f"Invalid CAR5 camera table with stride {stride}")
+        for i in range(count):
+            row = struct.unpack_from('<7f', data, start + i * stride)
+            _require(all(map(math.isfinite, row)), f"Non-finite CAR5 camera {i} (stride {stride})")
+
+
+def verify_retired_wheel_ranges(data: bytes, *, race: bool) -> None:
+    """Unused HQ wheel slots may still be visited by the subdivision pass."""
+    _require(len(data) >= 0xF0 and data[:4] == b'4LDM', "Invalid wheel header")
+    cpu, = struct.unpack_from('<I', data, 8)
+    count, = struct.unpack_from('<I', data, 0x34)
+    table, = struct.unpack_from('<Q', data, 0xE8)
+    _require(0 < table < table + 128 * count <= cpu <= len(data), "Invalid wheel table")
+    for slot in range(count):
+        mesh = table + 128 * slot
+        a, b = struct.unpack_from('<HH', data, mesh + 56)
+        start, = struct.unpack_from('<Q', data, mesh + 120)
+        stop = start + 16 * max(a + b, 1)
+        _require(0 < start < stop <= cpu, f"Invalid wheel range {slot}")
+        for flags, first, size, patches in struct.iter_unpack('<4I', data[start:stop]):
+            if size == 0:
+                # Legacy race programs retain type tags with zero patch count.
+                _require(not first and not patches and (race or not flags),
+                         f"Retired wheel range still active at slot {slot}")
+
+
 def verify_preview(out: Path | str, *, manifest: Path | str | None = None,
                    expected_inserted: dict[str, Any] | None = None,
                    geometry: bool = True) -> dict[str, Any]:
@@ -271,13 +316,27 @@ def verify_preview(out: Path | str, *, manifest: Path | str | None = None,
     _require(len(set(slots.values())) == len(slots), "Duplicate inserted VFS slots")
     if expected_inserted is not None:
         _require(set(slots) == set(expected_inserted), "Inserted VFS slot set mismatch")
-    for path in slots:
-        _require(vfs.lookup(path) is not None, f"Missing inserted path: {path}")
+    for path, slot in slots.items():
+        hit = vfs.lookup(path)
+        _require(hit is not None, f"Missing inserted path: {path}")
+        _require(vfs.index.slot(hit.path) == slot, f"Inserted slot mismatch: {path}")
+        _require(hit.node.uncompressed_size > 0, f"Empty inserted resource: {path}")
+        if path.startswith('car/') and path.endswith('/info'):
+            try:
+                verify_camera_tables(vfs.read_node(hit.node))
+            except ValueError as exc:
+                raise ValueError(f"{path}: {exc}") from exc
     if geometry:
         from modkit.targets.gt7.audit_overlay import geometry as geometry_audit
         for path in slots:
             if path.endswith(("/body", "/wheel", "/interior")):
-                geometry_audit(vfs.read_node(vfs.lookup(path)[2]))
+                data = vfs.read_node(vfs.lookup(path)[2])
+                geometry_audit(data)
+                if path.endswith('/wheel'):
+                    try:
+                        verify_retired_wheel_ranges(data, race=path.endswith('/race/wheel'))
+                    except ValueError as exc:
+                        raise ValueError(f"{path}: {exc}") from exc
         from modkit.targets.gt7.surface_audit import lamps
         from modkit.targets.gt7.cockpit import pose_mismatch
         for label, car in (meta.get("cars") or {}).items():

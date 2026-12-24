@@ -21,13 +21,15 @@ from PIL import Image
 
 from modkit.formats.gt7 import mdl4 as gt7_mdl4
 from modkit.frontends.gt4.assembly import Assembly, local_rims
-from modkit.targets.gt7 import mdl4_builder, mdl4_compiler as compiler, single_vehicle, wheel_surfaces
+from modkit.targets.gt7 import mdl4_builder, mdl4_compiler as compiler, single_vehicle, stock_import, wheel_surfaces
 from modkit.targets.gt7.source_surfaces import InteriorAtlas
 from modkit.targets.gt7.static_models import StaticAtlas, compile_snapshot, readback
 
 WHEEL_SLOTS = {
-    False: ((1, 0, 27), (7, 6, 28), (13, 12, 29), (18, 17, 30)),
-    True: ((8, 3, 9), (16, 11, 17), (24, 20, 25), (32, 28, 33)),
+    # Omit untextured mat-10 mirror-chrome slots (HQ 0/6/12/17, Race 9/17/25/33)
+    # that share identical coordinates with the textured rim+tire draws and Z-fight.
+    False: ((1, 27), (7, 28), (13, 29), (18, 30)),
+    True: ((8, 3), (16, 11), (24, 20), (32, 28)),
 }
 
 
@@ -134,18 +136,30 @@ class WheelAtlas:
                     rel = pos - np.asarray(mount["position"], dtype=float)
                     rel[:, 0] = rel[:, 0] * sign + mount["tire_width"] / 2
                     nrm[:, 0] *= sign
+                    # Undo the mirrored assembly transform on both normals and
+                    # triangle winding, as for rims in local_rims().
+                    idx = prim["idx"]
+                    if sign < 0:
+                        idx = idx.reshape(-1, 3)[:, [0, 2, 1]].ravel()
                     self.pieces[corner].append(
-                        (key, (rel.astype("<f4"), nrm.astype("<f4"), prim["uv"], prim["idx"])))
+                        (key, (rel.astype("<f4"), nrm.astype("<f4"), prim["uv"], idx)))
         if not all(self.pieces[c] for c in self.pieces):
             raise ValueError("Incomplete GT4 wheel corners")
         self.image = self.charts.finish()
         self.rects = self.charts.rects
+        single_front = len(self.mounts) == 3 and 0 in self.mounts and 1 not in self.mounts
+        front_shift_x = stock_import.SINGLE_FRONT_PHYSICS_TREAD_MM / 2000.0 if single_front else 0.0
         self.corners = {}
         for corner, pieces in self.pieces.items():
             mapped = [self.charts.map(key, geom) for key, geom in pieces]
             offsets = np.cumsum([0] + [len(g[0]) for g in mapped[:-1]])
+            pos = np.concatenate([g[0] for g in mapped]).astype("<f4")
+            if corner == 0 and front_shift_x:
+                # Compensate the non-zero front physics track so the single
+                # front wheel still renders dead-center at world X = 0.
+                pos[:, 0] += np.float32(front_shift_x)
             self.corners[corner] = (
-                np.concatenate([g[0] for g in mapped]).astype("<f4"),
+                pos,
                 np.concatenate([g[1] for g in mapped]).astype("<f4"),
                 np.concatenate([g[2] for g in mapped]).astype("<f4"),
                 np.concatenate([g[3] + np.uint32(off) for g, off in zip(mapped, offsets)]).astype("<u4"),
@@ -182,18 +196,13 @@ def compile_wheel_model(template: bytes, rim_path: Path, tire_path: Path, mounts
             compiler._patch_mesh_entry_with_buffers(
                 out, model._mesh_tbl, slot, model.fvfs, *atlas.corners[live[slot]])
         else:
-            compiler._collapse_mesh_ranges(out, model._mesh_tbl, slot)
+            compiler._collapse_mesh_ranges(out, model._mesh_tbl, slot, clear_patches=True)
     out.extend(bytes(-len(out) % 256))
     struct.pack_into("<I", out, 12, len(out) - struct.unpack_from("<I", out, 8)[0])
     start = mdl4_builder.extract_shader_runtime(template)["old_gpu_code_start"]
-    if len(atlas.corners) == 4:
-        raw, cleanup = compiler.retire_wheel_geometry(template, bytes(out), start)
-    else:
-        # Single-front cars have nine live draws; the front-right group stays
-        # collapsed. The runtime still loads the same 12-slot model layout.
-        raw, cleanup = compiler._retire_wheel_buffers(template, bytes(out), start)
-        if sorted(cleanup["live"]) != sorted(live):
-            raise ValueError("Wrong single-front wheel slots")
+    raw, cleanup = compiler._retire_wheel_buffers(template, bytes(out), start)
+    if sorted(cleanup["live"]) != sorted(live):
+        raise ValueError("Unexpected GT4 live wheel slots")
     stats = dict(geometry_cleanup=cleanup,
                  triangles=sum(len(g[3]) // 3 for g in atlas.corners.values()),
                  corners={str(c): len(g[3]) // 3 for c, g in atlas.corners.items()},
@@ -221,6 +230,19 @@ def compile_body_model(template: bytes, glb: Path, suffix: str, resource: str, a
     return data, stats
 
 
+def _camera_row(mount, index):
+    pose = (*mount["position"], *mount["rotation"])
+    bits = mount["parameter_bits"]
+    # GT4 unused optional views encode a null transform and +infinity.
+    # GT7 has zeroed inactive camera rows in both copies of the table.
+    if index >= 18 and not any(pose) and bits == 0x7F800000:
+        return (0.0,) * 7
+    zoom = struct.unpack("<f", struct.pack("<I", bits))[0]
+    if len(pose) != 6 or not all(math.isfinite(v) for v in (*pose, zoom)):
+        raise ValueError(f"GT4 camera {index} is not finite")
+    return (*pose, zoom)
+
+
 def build_car5_info(template: bytes, car: dict, bounds, axles) -> bytes:
     """Create CAR5 info from GT4 camera mounts, cockpit detail and axle data."""
     if car.get("detail") is None or len(car["controls"]["cameras"]["mounts"]) != 25:
@@ -238,20 +260,15 @@ def build_car5_info(template: bytes, car: dict, bounds, axles) -> bytes:
         struct.pack_into("<f", buf, axle_off + i * 16 + 8, float(z))
     struct.pack_into("<2f", buf, main + 0xA8, 2 * axles[0]["radius"], 2 * axles[1]["radius"])
     cam_count, cam_off = struct.unpack_from("<I4xQ", buf, main + 0x78)
-    if cam_count < 34:
+    if cam_count != 34 or not 0 < cam_off <= len(buf) - 32 * cam_count:
         raise ValueError("Unexpected GT7 camera table")
-    rows = {}
-    for i, mount in enumerate(car["controls"]["cameras"]["mounts"]):
-        zoom = struct.unpack("<f", struct.pack("<I", mount["parameter_bits"]))[0]
-        rows[i] = (*mount["position"], *mount["rotation"], zoom)
+    rows = {i: _camera_row(mount, i)
+            for i, mount in enumerate(car["controls"]["cameras"]["mounts"])
+            if i not in (2, 12, 13)}
     # GT4 unused mounts 2/12/13: GT7 uses index 2 as an extra chase slot.
     rows[2] = rows[1]
     rows[12] = (0.0,) * 7
     rows[13] = (0.0,) * 7
-    for i in range(25):
-        values = rows[i]
-        if i not in (12, 13) and not all(math.isfinite(v) for v in values[:6]):
-            raise ValueError(f"GT4 camera {i} is not finite")
     rows[26] = rows[0]
     rows[27] = (rows[0][0], rows[0][1], rows[0][2], rows[0][3], rows[0][4] + 180.0, rows[0][5], rows[0][6])
     rows[28] = rows[3]
@@ -267,7 +284,7 @@ def build_car5_info(template: bytes, car: dict, bounds, axles) -> bytes:
             struct.pack_into("<7f", buf, cam_off + i * 32, *(float(v) for v in row))
     mirror_count, mirror_off = struct.unpack_from("<I4xQ", buf, main + 0x1A8)
     if mirror_count:
-        if mirror_count != cam_count:
+        if mirror_count != cam_count or not 0 < mirror_off <= len(buf) - 40 * mirror_count:
             raise ValueError("Unexpected GT7 mirror camera table")
         for i, row in rows.items():
             struct.pack_into("<7f", buf, mirror_off + i * 40, *(float(v) for v in row))
@@ -327,7 +344,7 @@ def compile_tier(root: Path, physics: dict, tier: str, runtime: dict, output: Pa
         raise ValueError("Only menu/lod GT4 tiers are compiled")
     output.mkdir(parents=True, exist_ok=True)
     body_glb, rim_glb, tire_glb = output / "body.glb", output / "rims.glb", output / "tires.glb"
-    assembly = Assembly(root, physics, tier).build(body_glb, rim_path=rim_glb)
+    assembly = Assembly(root, physics, tier).build(body_glb, rim_path=rim_glb, lift_body=False)
     body_suffix = "hq/body" if tier == "menu" else "race/body"
     wheel_suffix = "hq/wheel" if tier == "menu" else "race/wheel"
     body, bstats = compile_body_model(runtime[body_suffix], body_glb, body_suffix,
@@ -342,7 +359,8 @@ def compile_tier(root: Path, physics: dict, tier: str, runtime: dict, output: Pa
                   wheel=dict(stats=wstats, sha256=__import__("hashlib").sha256(wheel).hexdigest()))
     if tier == "menu":
         low, high = glb_bounds((body_glb, rim_glb, tire_glb))
-        bounds = [*low, *high]
+        body_low, body_high = glb_bounds((body_glb,))
+        bounds = [low[0], body_low[1], low[2], high[0], body_high[1], high[2]]
         source = (root / "source/car/menu" / physics["model_code"]).read_bytes()
         from modkit.frontends.gt4.car4 import read_car4
         car = read_car4(source)

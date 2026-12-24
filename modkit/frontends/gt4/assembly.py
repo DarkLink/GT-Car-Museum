@@ -155,6 +155,7 @@ class Assembly:
         role = self.programs[part]["role"]
         texdir = self.root / "textures" / self.tier / role
         primitives = []
+        seen_body_centroids = set()
         for draw, number, mat, tex, streams, idx in packets:
             matrix = draw.matrix if placement is None else placement @ draw.matrix
             attrs, idx = transform(matrix, streams, idx)
@@ -183,6 +184,30 @@ class Assembly:
                     self.counts["cutout_triangle_delta"] += (len(idx) - len(before)) // 3
                     if draw.alpha_test is None or draw.alpha_function is None:
                         self.counts["cutouts_unspecified_state"] += 1
+            if role == "body":
+                if draw.alpha_test is True and not cut:
+                    with Image.open(png) as image:
+                        rgba = np.asarray(image.convert("RGBA"))
+                    zero_frac = float((rgba[:, :, 3] == 0).mean())
+                    rgb_max = int(rgba[:, :, :3].max())
+                    if zero_frac >= 0.40 and rgb_max <= 8:
+                        self.deferred.append(dict(part=part, shape=draw.shape, packet=number,
+                                                  reason="unclipped_black_alpha_mask",
+                                                  triangles=len(idx) // 3))
+                        self.counts["unclipped_black_alpha_masks"] += 1
+                        continue
+                tris = idx.reshape(-1, 3)
+                tri_cents = (
+                    set(map(tuple, np.round(attrs["POSITION"][tris].mean(axis=1) * 1000.0).astype(np.int64)))
+                    if len(tris) else set()
+                )
+                if tri_cents and len(tri_cents & seen_body_centroids) / len(tri_cents) >= 0.90:
+                    self.deferred.append(dict(part=part, shape=draw.shape, packet=number,
+                                              reason="duplicate_multipass",
+                                              triangles=len(idx) // 3))
+                    self.counts["duplicate_multipass_packets"] += 1
+                    continue
+                seen_body_centroids.update(tri_cents)
             mid = self.scene.material(mat, tex, "local", draw.slot, png)
             prim = dict(material=mid, indices=self.scene.accessor(idx),
                         attributes={k: self.scene.accessor(v, k == "POSITION") for k, v in attrs.items()},
@@ -197,8 +222,9 @@ class Assembly:
         self.programs[part]["triangles"] = sum(self.scene.doc["accessors"][p["indices"]]["count"] // 3
                                                 for p in primitives)
 
-    def build(self, output, *, rim_path=None):
-        body, wheels = self.packets("body", 0, translation(0, self.axles[0]["ride"], 0), "body")
+    def build(self, output, *, rim_path=None, lift_body: bool = True):
+        initial = translation(0, self.axles[0]["ride"], 0) if lift_body else np.eye(4)
+        body, wheels = self.packets("body", 0, initial, "body")
         self.emit("body", body)
         layout = wheel_layout(wheels, self.chassis["topology"])
         if rim_path is not None:

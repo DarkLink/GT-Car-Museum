@@ -329,6 +329,8 @@ def finish_loose_body(source, data, stats, start, resource, *, hq, runtime, nati
         if native and root is not None:
             stats['proxy_ceiling'] = min(row[3] for row in wheel_specs(root)) / 2000.
         data = compiler.build_body_proxies(data, stats, hq, root=root)
+        if stats.get('ground_shadow_y') is not None:
+            data = compiler.set_shadow_plane_y(data, float(stats['ground_shadow_y']), hq=hq)
     data, stats['geometry_cleanup'] = compiler.retire_body_geometry(
         source, data, start, hq=hq, repack=native and not hq)
     # install_factory_rows reclaims the original p150 target spans.

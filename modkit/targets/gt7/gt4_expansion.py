@@ -440,7 +440,8 @@ class Gt4TargetExpansion(six_car.Expansion):
         info = (ir_dir / 'models/menu/info').read_bytes()
         race_body = (ir_dir / 'models/lod/body.mdl4').read_bytes()
         race_wheel = (ir_dir / 'models/lod/wheel.mdl4').read_bytes()
-        meter = b''
+        # An absent optional display must have no VFS entry. Keep the
+        # reserved suffix in model-code allocation for stable path selection.
         thumb_png = ir_dir / 'media/thumbnail_gt7_1200x776.png'
         thumb_jpg = gt._encode_jpeg_1200x776(str(thumb_png))
         tmpl_thumb = self.base_vfs.read_node(self.base_vfs.lookup('car/0328/0001/thumbnail/73_00.img')[2])
@@ -451,7 +452,6 @@ class Gt4TargetExpansion(six_car.Expansion):
             (f'{directory}/race/body', race_body),
             (f'{directory}/race/wheel', race_wheel),
             (f'{directory}/info', info),
-            (f'{directory}/meter', meter),
             (f'{directory}/thumbnail/used_00.jpg', thumb_jpg),
             (f'{directory}/thumbnail/73_00.img', thumb_73),
         ])
@@ -468,7 +468,7 @@ class Gt4TargetExpansion(six_car.Expansion):
             'race_wheel': dict(man_models['lod']['wheel']['stats'], output_size=len(race_wheel),
                                sha256=hashlib.sha256(race_wheel).hexdigest()),
             'info': {'output_size': len(info), 'sha256': hashlib.sha256(info).hexdigest()},
-            'meter': {'output_size': len(meter)},
+            'meter': {'output_size': 0, 'omitted': True},
             'suffix_mode': 'core',
             'engine_refs': spec.get('engine_refs'),
             'stock_axles': spec.get('stock_axles'),
@@ -477,6 +477,7 @@ class Gt4TargetExpansion(six_car.Expansion):
             'wheel_width_fallbacks': spec.get('wheel_width_fallbacks', []),
             'gt4_brand': spec.get('gt4_brand'),
             'gt4_topology': manifest.get('topology'),
+            'gt4_limr': spec['phys']['gt4_limr'],
             'gt4_vehicle_category': spec['phys'].get('vehicle_category'),
             'gt4_shift_fallback': spec['phys']['gear'].get('shift_pattern_fallback'),
             'gt4_unresolved': manifest.get('unresolved', []),

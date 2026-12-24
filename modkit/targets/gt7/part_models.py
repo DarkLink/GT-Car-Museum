@@ -51,7 +51,7 @@ def wheel_probe(template, folder, assembly, suffix, resource, localize):
             compiler._patch_mesh_entry_with_buffers(out, model._mesh_tbl, slot, model.fvfs,
                                                     *corners[live[slot]])
         else:
-            compiler._collapse_mesh_ranges(out, model._mesh_tbl, slot)
+            compiler._collapse_mesh_ranges(out, model._mesh_tbl, slot, clear_patches=True)
     out.extend(bytes(-len(out) % 256))
     struct.pack_into("<I", out, 12, len(out) - struct.unpack_from("<I", out, 8)[0])
     start = mdl4_builder.extract_shader_runtime(template)["old_gpu_code_start"]

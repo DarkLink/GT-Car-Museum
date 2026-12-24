@@ -318,7 +318,7 @@ def write_chassis_dimensions(ed, row, phys_ch):
     ed.set_f64(row, 0x050, float(phys_ch['length_mm']))
     ed.set_f64(row, 0x058, float(phys_ch['height_mm']))
     ed.set_f64(row, 0x060, float(phys_ch['mass_kg']))
-    ed.set_f64(row, 0x0E0, float(phys_ch['tread_front_mm']))
+    ed.set_f64(row, 0x0E0, stock_import.effective_tread_front_mm(phys_ch))
     ed.set_f64(row, 0x0E8, float(phys_ch['tread_rear_mm']))
     ed.set_f64(row, 0x110, float(phys_ch['width_mm']))
     ed.set_f64(row, 0x118, float(phys_ch['width_mm']))

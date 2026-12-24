@@ -89,7 +89,25 @@ def compile_snapshot(source, glb, suffix, resource, axles):
     data, stats = single_vehicle.compile_loose_body(source, inputs, atlas, hq)
     if stats["total_tris"] != atlas.source_triangles or stats["total_verts"] > 65535:
         raise ValueError("Static assembly requires one complete 16-bit draw")
-    stats["proxy_ceiling"] = min(front["radius"], rear["radius"])
+    stats["ground_shadow_y"] = -(front["ride"] + 0.015)
+    if front["ride"] >= 0.25:
+        verts = atlas.triangles.reshape(-1, 3)
+        lo_y = float(verts[:, 1].min())
+        height = float(verts[:, 1].max()) - lo_y
+        core = verts[
+            (np.abs(verts[:, 0]) <= 0.25)
+            & (verts[:, 1] >= lo_y + 0.35 * height)
+            & (verts[:, 1] <= lo_y + 0.65 * height)
+        ]
+        if len(core) == 0:
+            core = verts
+        cx, cy, cz = [float(v) for v in np.median(core, axis=0)]
+        stats["proxy_box"] = (
+            [cx - 0.04, cy - 0.02, cz - 0.04],
+            [cx + 0.04, cy + 0.02, cz + 0.04],
+        )
+    else:
+        stats["proxy_ceiling"] = min(front["radius"], rear["radius"])
     stats["derived_normals"] = atlas.derived
     stats["paint_style"] = "embedded diffuse snapshot"
     data = single_vehicle.finish_loose_body(source, data, stats, start, resource, hq=hq,
