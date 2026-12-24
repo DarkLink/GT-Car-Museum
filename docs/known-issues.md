@@ -19,11 +19,13 @@ read as a claim that every feature passed on a single final build.
   fixed-wheel whole-inch diameters above 1000 mm, a single-front slot layout,
   category-100 fallback, low-gear fallback and shared source audio. Source
   body lamps/brake lighting, cockpit interior/meter, full palette texture
-  selection, single-front and oversized-wheel in-game behavior, some
-  tire/gear/4WD field mappings, and public batch/registry integration remain
-  unresolved. Inspection bundles still set `admissible=false`; the pilot is
-  not part of the verified v0.1.0 baseline and has not been verified in-game
-  by the public test suite.
+  selection, single-front and oversized-wheel in-game behavior, and some
+  tire/gear/4WD field mappings remain unresolved. Target IR is admitted through
+  the shared `load_vehicle`/registry/`compile_gt7`/merge/admission path
+  (`modkit gt4`, `modkit merge-previews`, `registry build --gt4-ir-root`), while
+  the legacy `batch` object cache remains GT5-centred. Inspection bundles still
+  set `admissible=false`; the pilot is not part of the verified v0.1.0 baseline
+  and has not been verified in-game by the public test suite.
 - **Plaintext outputs and public PVFS**: public `PVFS` is a new plaintext
   container; it is not the retail encrypted VFS and cannot be mounted in-game.
   The public tree cannot produce a game-loadable encrypted overlay or edit

@@ -131,6 +131,22 @@ class TestAdmissionGraph(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CARCUSTOM_INFO 19001001 missing"):
             admission.verify_car_links(tables.__getitem__, CARS)
 
+    def test_side_brake_link_must_match_car_label(self) -> None:
+        tables = valid_tables()
+        tables["PartsCategoryList"] = _table("PartsCategoryList", 248, [
+            {0: 200, 8: "pcl_test", 0x34: 900, 0x40: 600, 0x48: 400, 0x4C: 101,
+             0x60: 500, 0x74: 700, 0x78: UNSET, 0x7C: UNSET, 0x80: UNSET,
+             0x84: UNSET, 0xF0: UNSET},
+        ])
+        tables["SIDE_BRAKE"] = _table("SIDE_BRAKE", 40, [{0: 900, 16: "test_car__gt6"}])
+        self.assertEqual(admission.verify_car_links(tables.__getitem__, CARS)["cars"], 1)
+        tables["SIDE_BRAKE"] = _table("SIDE_BRAKE", 40, [{0: 900, 16: "other_car__gt5"}])
+        with self.assertRaisesRegex(ValueError, "SIDE_BRAKE 900 label mismatch"):
+            admission.verify_car_links(tables.__getitem__, CARS)
+        tables["SIDE_BRAKE"] = _table("SIDE_BRAKE", 40, [])
+        with self.assertRaisesRegex(ValueError, "SIDE_BRAKE 900 missing"):
+            admission.verify_car_links(tables.__getitem__, CARS)
+
 
 if __name__ == "__main__":
     unittest.main()

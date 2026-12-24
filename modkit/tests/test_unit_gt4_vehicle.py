@@ -4,15 +4,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import tempfile
 import unittest
 
 from modkit.frontends.gt4.vehicle import _rgb_from_word, _variants
+from modkit.registry.build_registry import allocate_gt4_targets
 from modkit.targets.gt7.gt4_vehicle import wheel_slot_map
 from modkit.targets.gt7.stock_import import wheel_specs
-from modkit.targets.gt7.vehicle_input import chassis_offsets
+from modkit.targets.gt7.vehicle_input import chassis_offsets, load_vehicle
 
 
 class TestGt4TargetVehicle(unittest.TestCase):
@@ -86,3 +88,101 @@ class TestGt4TargetVehicle(unittest.TestCase):
         self.assertEqual(len(wheel_slot_map({0, 1, 2, 3}, race=False)), 12)
         with self.assertRaises(ValueError):
             wheel_slot_map({0, 1}, race=False)
+
+
+def _make_target_ir(root: Path, *, label: str = "test_car", slug: str = "isuzu") -> dict:
+    payloads = {
+        "physics.json": dict(
+            car_id=1, orig_label=label, model_code="test0001", year=1968, price_cr=1200,
+            maker_id=5, maker_code=None, engine={"sound_id": 55201}, chassis={"mass_kg": 900}),
+        "localization.json": dict(names={"american": {"Name": "Test Car"},
+                                        "japanese": {"Name": "テストカー"}}),
+        "source_inventory.json": dict(orig_label=label, model_code="test0001", files={}),
+        "variations.json": dict(count=1, default_status="unresolved_var_order_assumed",
+                                items=[dict(var_index=1, is_default=True, name_en="Blue")]),
+        "brand.json": dict(slug=slug, display_names={"en": "Test Brand"}),
+        "audio/engine.engn": b"ENGN_ENGINE",
+        "audio/exhaust.engn": b"ENGN_EXHAUST",
+        "media/brand_logo.png": b"PNG_LOGO",
+        "media/thumbnail_gt7_1200x776.png": b"PNG_THUMB",
+        "models/menu/body.mdl4": b"MDL4_BODY",
+        "models/menu/wheel.mdl4": b"MDL4_WHEEL",
+        "models/menu/info": b"CAR5",
+        "models/lod/body.mdl4": b"MDL4_RACE_BODY",
+        "models/lod/wheel.mdl4": b"MDL4_RACE_WHEEL",
+    }
+    root.mkdir(parents=True, exist_ok=True)
+    hashes = {}
+    for rel, value in payloads.items():
+        data = value if isinstance(value, bytes) else json.dumps(value).encode()
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        hashes[rel] = hashlib.sha256(data).hexdigest()
+    manifest = {
+        "ir_version": "gt4-target-1", "source_gen": "gt4", "source_build": "GT4_US2560",
+        "museum_uid": f"gt4:{label}", "orig_car_id": 1, "orig_label": label,
+        "orig_model_code": "test0001", "export_status": "target-import", "admissible": True,
+        "source_manifest_sha256": "0" * 64, "brand": {"slug": slug, "display_names": {"en": "Test Brand"}},
+        "audio_files": ["sound/engine/55201", "sound/normal0/55201"],
+        "audio_sources": {
+            "engine": {"source": "sound/engine/55201", "format": "ENGN", "sha256": hashes["audio/engine.engn"]},
+            "exhaust": {"source": "sound/normal0/55201", "format": "ENGN", "sha256": hashes["audio/exhaust.engn"]},
+        },
+        "models": {
+            "menu": {"body": {}, "wheel": {}, "bounds": [0, 0, 0, 1, 1, 1]},
+            "lod": {"body": {}, "wheel": {}},
+        },
+        "variations": {"count": 1, "default_status": "unresolved_var_order_assumed"},
+        "unresolved": [],
+        "file_sha256": hashes,
+    }
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return manifest
+
+
+class TestGt4TargetAdmission(unittest.TestCase):
+    def test_registry_allocation_and_load_vehicle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            _make_target_ir(base / "test_car")
+            records = allocate_gt4_targets(
+                [base], allocated_ids={1, 2}, allocated_labels=set(),
+                allocated_mcs=set(), gt7_brands_norm={"isuzu"})
+            self.assertEqual(len(records), 1)
+            record = records[0]
+            self.assertEqual(record["target_car_id"], 20000)
+            self.assertEqual(record["target_car_label"], "test_car__gt4")
+            self.assertEqual(record["target_model_code"], "94000001")
+            allocation = {record["museum_uid"]: {
+                **{k: record[k] for k in (
+                    "orig_car_id", "orig_label", "orig_model_code", "target_car_id",
+                    "target_car_label", "target_model_code", "quality_tier",
+                    "variant_category")},
+                "maker_code": "isuzu",
+            }}
+            spec = load_vehicle(base / "test_car", allocation, gen="gt4")
+            self.assertEqual(spec["label"], "test_car__gt4")
+            self.assertEqual(spec["car_id"], 20000)
+            self.assertEqual(spec["model_code"], "94000001")
+            self.assertEqual(spec["default_color"], 1)
+            with self.assertRaisesRegex(ValueError, "identity"):
+                load_vehicle(base / "test_car", allocation, gen="gt5")
+            with self.assertRaisesRegex(ValueError, "Missing registry allocation"):
+                load_vehicle(base / "test_car", {}, gen="gt4")
+            # Stale model bytes fail the hash ledger.
+            (base / "test_car/models/menu/body.mdl4").write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError, "stale IR file"):
+                load_vehicle(base / "test_car", allocation, gen="gt4")
+
+    def test_partial_inspection_bundle_stays_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "inspection_car"
+            root.mkdir()
+            (root / "manifest.json").write_text(json.dumps({
+                "ir_version": "gt4-inspection-1", "source_gen": "gt4",
+                "museum_uid": "gt4:inspection_car", "admissible": False,
+            }), encoding="utf-8")
+            for gen in ("gt4", "gt5", "gt6"):
+                with self.assertRaisesRegex(ValueError, "not admissible"):
+                    load_vehicle(root, {}, gen=gen)

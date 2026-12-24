@@ -151,19 +151,19 @@ generation prefix does not allocate a target vehicle or a VFS slot.
 
 | Area | Outcome | Evidence and remaining boundary |
 | --- | --- | --- |
-| Pipeline and final gates | Reuse | Shared `vehicle_input.load_vehicle` blocks GT4 before registry lookup and generic defaults. Tests cover explicit and mistaken generations. |
-| IR and identity | Explicit difference | Source-only schema, typed SQLite links, CARS cross-check, copied-file ledger and SHA-256 readback. No GT7 fields are fabricated. |
+| Pipeline and final gates | Reuse | `vehicle_input.load_vehicle(gen="gt4")` accepts only `gt4-target-1` with registry allocation and verified hashes; `gt4-inspection-1` stays non-admissible. `Gt4TargetExpansion` feeds `compile_gt7.build_preview`; `preview_merge` uses shared table-link checks and both paths end at `admission.verify_preview` (including side-brake row ownership). The legacy `batch` cache remains GT5-centred. |
+| IR and identity | Explicit difference | Source inspection remains separate; the target IR adds precompiled models, audio aliases and target variation words. `registry build --gt4-ir-root` allocates `gt4:` UIDs/labels (prefix `94`); every file hash, brand slug and audio source is checked. |
 | Geometry and LOD | Explicit difference | The archive retains branches and both attribute banks. A single static branch and first LOD per tier feed the shared body compiler. Runtime selection is unresolved. |
 | Vertex layouts | Reuse | `test_integration_gt4` exercises the shared GLB accessor, short draws and FVF packer on real bound layouts. Synthetic tests reject invalid indices. |
 | Materials and textures | Explicit difference | Embedded local images use shared atlas, BC7 and retirement code. Zero-alpha card coverage is an approximation. Pat0 defaults, external textures, modulation, sampler and blending behaviour remain unresolved. |
-| Audio | Unresolved | ENGINE sound numbers identify archived candidates. Bank activation, aliasing and target streams require proof. |
+| Audio | Explicit difference | ENGN engine/exhaust loops and an idle-derived startup are hash-verified by `_verify_gt4_audio` and compiled into a private GTES2 bank by `engine_audio`; cars with identical sound numbers share one bank under explicit owner checks. In-game bank behavior remains unverified. |
 | Wheels, brakes, transforms | Explicit difference | Static matrix stacks and callbacks distinguish independent wheels, a centered single front and a paired front mesh. Rim units, tire placement and neutral VM pose are provisional. Split MDL4 checks cover local rims and disabled slots. Runtime suspension, steering and brake control are unresolved. |
 | Cockpit, driver, cameras | Unresolved | CAR4 mounts, optional driver sets and open tiers are separate. Camera sentinels remain raw. Driver placement and visibility require evidence. |
 | Meter and STRB | Unresolved | No verified vehicle timeline, masks or display-slot mapping. |
 | Lamps and effects | Unresolved | Source counts, offsets and callback branches are retained. Active channels, curves, flare and particle mapping are unverified. |
-| Physics and DMSB rows | Unresolved | Stock links, tire references and raw torque points are recorded. CHASSIS, ENGINE, GEAR and NormalWHEEL numeric probes share field writers. No linked rows or allocation. |
-| Assembly and merge | Reuse | Loose static MDL4 uses shared HQ/race compilation, proxies, retirement, draw checks and on-disk readback. CAR5 bounds, axle Z and front diameter round-trip. Driver data, vehicle admission, table assembly, merges and final PVFS verification remain unresolved. |
-| Tests and docs | Reuse | Synthetic fixtures and opt-in real-source tests follow the public split. Counts include unresolved packets and missing references. |
+| Physics and DMSB rows | Reuse / Explicit difference | Shared `stock_import` builders emit linked rows from `gt4_raw`; category 100, low-gear family and narrow-tire width fallbacks carry explicit audit fields; target allocation comes from the registry. Source lamp/cockpit rows remain unresolved. |
+| Assembly and merge | Reuse | Shared row compiler, CAR5/model payload plumbing, `preview_merge` table/link remapping and final `admission.verify_preview` readback cover standalone and merged previews (including side-brake ownership repair). In-game behavior remains unverified. |
+| Tests and docs | Reuse | Synthetic fixtures cover target registration, loader/registry allocation, merge helpers and admission; opt-in real-source tests follow the public split. |
 
 ## Silent-default audit
 

@@ -112,6 +112,135 @@ def make_target_car_label(orig_label: str, gen: str = 'gt5') -> str:
     return f'{orig_label[:max_prefix]}_{h}{suffix}'
 
 
+GT4_TARGET_CAR_ID_BASE = 20000
+GT4_TARGET_VARIANT = 'target_import'
+GT4_TARGET_TIER = 'experimental'
+
+
+def iter_gt4_target_roots(ir_roots) -> List[Tuple[Path, dict]]:
+    """Yield ``(root, manifest)`` for explicit GT4 target IR roots."""
+    found: Dict[str, Tuple[Path, dict]] = {}
+    for raw in ir_roots or ():
+        base = Path(raw)
+        if not base.exists():
+            raise ValueError(f'GT4 target IR root not found: {base}')
+        if (base / 'manifest.json').is_file():
+            candidates = [base]
+        elif base.is_dir():
+            candidates = sorted(p.parent for p in base.glob('*/manifest.json'))
+        else:
+            candidates = []
+        for root in candidates:
+            try:
+                manifest = json.loads((root / 'manifest.json').read_text(encoding='utf-8'))
+            except (OSError, ValueError) as exc:
+                raise ValueError(f'Unreadable GT4 manifest: {root / "manifest.json"}') from exc
+            if manifest.get('source_gen') != 'gt4':
+                continue
+            if manifest.get('ir_version') != 'gt4-target-1':
+                if manifest.get('ir_version') == 'gt4-inspection-1':
+                    continue
+                raise ValueError(f'Unexpected GT4 IR schema in {root}: {manifest.get("ir_version")!r}')
+            key = root.resolve().as_posix()
+            if key not in found:
+                found[key] = (root.resolve(), manifest)
+    if ir_roots and not found:
+        raise ValueError('No admissible gt4-target-1 IR found in --gt4-ir-root')
+    return [found[key] for key in sorted(found)]
+
+
+def allocate_gt4_targets(ir_roots, *, allocated_ids: Set[int], allocated_labels: Set[str],
+                         allocated_mcs: Set[str], gt7_brands_norm: Set[str]) -> List[dict]:
+    """Validate GT4 target IRs and append deterministic allocations in place."""
+    from modkit.targets.gt7.vehicle_input import _load_gt4_target
+
+    specs = []
+    for root, manifest in iter_gt4_target_roots(ir_roots):
+        brand = manifest.get('brand') or {}
+        slug = str(brand.get('slug') or '').strip()
+        if not slug:
+            raise ValueError(f'GT4 target IR lacks brand slug: {root}')
+        uid = f'gt4:{root.name}'
+        provisional = {
+            'orig_car_id': manifest.get('orig_car_id'),
+            'orig_label': root.name,
+            'orig_model_code': manifest.get('orig_model_code'),
+            'target_car_id': 1,
+            'target_car_label': make_target_car_label(root.name, gen='gt4'),
+            'target_model_code': '94000001',
+            'quality_tier': GT4_TARGET_TIER,
+            'variant_category': GT4_TARGET_VARIANT,
+            'maker_code': slug,
+        }
+        spec = _load_gt4_target(root, manifest, {uid: provisional})
+        specs.append((spec, slug))
+
+    records: List[dict] = []
+    model_seq = 1
+    for spec, slug in sorted(specs, key=lambda pair: pair[0]['ir_key']):
+        root = Path(spec['ir_dir'])
+        manifest, phys, loc = spec['man'], spec['phys'], spec['loc']
+        orig_label = spec['ir_key']
+        uid = f'gt4:{orig_label}'
+        target_label = make_target_car_label(orig_label, gen='gt4')
+        if target_label in allocated_labels:
+            raise ValueError(f'GT4 target label collision: {target_label}')
+        target_id = GT4_TARGET_CAR_ID_BASE
+        while target_id in allocated_ids:
+            target_id += 1
+        while True:
+            target_mc = f"{GEN_PREFIX_MAP['gt4']}{model_seq:06d}"
+            model_seq += 1
+            if target_mc not in allocated_mcs:
+                break
+        allocated_ids.add(target_id)
+        allocated_labels.add(target_label)
+        allocated_mcs.add(target_mc)
+        names = loc.get('names', {})
+        en = ((names.get('american') or {}).get('Name')
+              or (names.get('british') or {}).get('Name') or orig_label)
+        zh = ((names.get('big5') or {}).get('Name')
+              or (names.get('american') or {}).get('Name') or orig_label)
+        ja = ((names.get('japanese') or {}).get('Name')
+              or (names.get('american') or {}).get('Name') or orig_label)
+        maker_norm = re.sub(r'[^a-z0-9]', '', slug.lower())
+        maker_in_gt7 = maker_norm in gt7_brands_norm
+        records.append({
+            'museum_uid': uid,
+            'source_gen': 'gt4',
+            'source_build': manifest.get('source_build', 'GT4'),
+            'orig_car_id': int(manifest['orig_car_id']),
+            'orig_label': orig_label,
+            'orig_model_code': str(manifest['orig_model_code']),
+            'canonical_vehicle_key': _canonicalize_label(orig_label, int(phys.get('year') or 0), slug),
+            'canonical_primary_uid': uid,
+            'is_internal_duplicate': False,
+            'variant_category': GT4_TARGET_VARIANT,
+            'quality_tier': GT4_TARGET_TIER,
+            'gt7_overlap_status': 'gt4_target',
+            'year': int(phys.get('year') or 0),
+            'price': int(phys.get('price_cr') or 0),
+            'maker_id': int(phys.get('maker_id') or 0),
+            'maker_code': slug,
+            'maker_in_gt7': maker_in_gt7,
+            'tuner_id': int(phys.get('maker_id') or 0),
+            'tuner_code': slug,
+            'name_en': str(en),
+            'name_zh_tw': str(zh),
+            'name_ja': str(ja),
+            'mass_kg': phys.get('chassis', {}).get('mass_kg'),
+            'hq_size_bytes': sum((root / name).stat().st_size for name in (
+                'models/menu/body.mdl4', 'models/menu/wheel.mdl4')),
+            'hq_source': 'gt4_target_ir',
+            'has_meter': False,
+            'has_thumb': True,
+            'target_car_id': target_id,
+            'target_car_label': target_label,
+            'target_model_code': target_mc,
+        })
+    return records
+
+
 def load_gt7_baseline(catalog_path: Path | None = None) -> List[dict]:
     if catalog_path is None:
         catalog_path = get_config().paths.catalog
@@ -127,6 +256,7 @@ def build_registry(
     gt7_catalog_path: Path | None = None,
     output_dir: Path | None = None,
     reference_pack: str | Path | None = None,
+    gt4_ir_roots: List[Path] | None = None,
 ) -> dict:
     cfg = get_config()
     if gt7_catalog_path is None:
@@ -241,6 +371,13 @@ def build_registry(
             }
         )
 
+    gt4_records: List[dict] = []
+    if gt4_ir_roots:
+        gt4_records = allocate_gt4_targets(
+            gt4_ir_roots, allocated_ids=allocated_ids, allocated_labels=allocated_labels,
+            allocated_mcs=allocated_mcs, gt7_brands_norm=gt7_brands_norm,
+        )
+
     # Write SQLite database
     db_path = output_dir / 'vehicles.sqlite'
     if db_path.exists():
@@ -309,12 +446,26 @@ def build_registry(
             'INSERT INTO source_builds VALUES (?, ?, ?, ?)',
             ('gt5', reader.build_info['title_id'], str(reader.build_info['pfs_ver']), len(gt5_records)),
         )
+        if gt4_records:
+            builds = sorted({r['source_build'] for r in gt4_records})
+            if len(builds) != 1:
+                raise ValueError(f'Mixed GT4 source builds in one registry: {builds}')
+            cur.execute(
+                'INSERT INTO source_builds VALUES (?, ?, ?, ?)',
+                ('gt4', builds[0], '1.01', len(gt4_records)),
+            )
 
         for mid, mcode in sorted(specdb.makers.items()):
             mnorm = re.sub(r'[^a-z0-9]', '', mcode.lower())
             cur.execute(
                 'INSERT INTO manufacturers VALUES (?, ?, ?, ?)',
                 ('gt5', mid, mcode, int(mnorm in gt7_brands_norm)),
+            )
+        for mid, mcode, maker_in_gt7 in sorted({
+                (r['maker_id'], r['maker_code'], int(r['maker_in_gt7'])) for r in gt4_records}):
+            cur.execute(
+                'INSERT OR IGNORE INTO manufacturers VALUES (?, ?, ?, ?)',
+                ('gt4', mid, mcode, maker_in_gt7),
             )
 
         # Insert GT7 baseline rows
@@ -342,8 +493,8 @@ def build_registry(
                 (uid, cid, lbl, mc),
             )
 
-        # Insert GT5 rows
-        for r in gt5_records:
+        # Insert GT5 and GT4 target rows
+        for r in (*gt5_records, *gt4_records):
             cur.execute(
                 'INSERT INTO vehicles VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (
@@ -378,7 +529,7 @@ def build_registry(
             'quality_tier': r['quality_tier'],
             'gt7_overlap_status': r['gt7_overlap_status'],
         }
-        for r in gt5_records
+        for r in (*gt5_records, *gt4_records)
     }
     (output_dir / 'id_allocations.json').write_text(json.dumps(alloc_map, indent=2, ensure_ascii=False), encoding='utf-8')
 
@@ -387,7 +538,7 @@ def build_registry(
     by_tier: Dict[str, int] = {}
     by_overlap: Dict[str, int] = {}
     missing_makers: Set[str] = set()
-    for r in gt5_records:
+    for r in (*gt5_records, *gt4_records):
         by_variant[r['variant_category']] = by_variant.get(r['variant_category'], 0) + 1
         by_tier[r['quality_tier']] = by_tier.get(r['quality_tier'], 0) + 1
         by_overlap[r['gt7_overlap_status']] = by_overlap.get(r['gt7_overlap_status'], 0) + 1
@@ -415,6 +566,11 @@ def build_registry(
             uid: alloc_map[uid] for uid in flagship_uids if uid in alloc_map
         },
     }
+    if gt4_records or gt4_ir_roots:
+        summary['gt4_target_count'] = len(gt4_records)
+        summary['gt4_targets'] = {
+            r['museum_uid']: alloc_map[r['museum_uid']] for r in gt4_records
+        }
     (output_dir / 'registry_summary.json').write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding='utf-8')
     return summary
 
@@ -428,9 +584,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument('--out', type=Path, help='registry output directory (default: registry.dir)')
     parser.add_argument('--catalog', type=Path, help='GT7 baseline catalog JSON (default: paths.catalog)')
     parser.add_argument('--reference-pack', help='optional local reference pack for flagship summaries')
+    parser.add_argument('--gt4-ir-root', type=Path, action='append', default=None,
+                        help='GT4 target IR root (gt4-target-1 directories) to allocate; repeatable')
     args = parser.parse_args(argv)
     summary = build_registry(gt7_catalog_path=args.catalog, output_dir=args.out,
-                             reference_pack=args.reference_pack)
+                             reference_pack=args.reference_pack, gt4_ir_roots=args.gt4_ir_root)
     print('Registry built successfully:')
     print(json.dumps(summary, indent=2, ensure_ascii=False))
 

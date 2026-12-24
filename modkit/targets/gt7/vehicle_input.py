@@ -3,21 +3,132 @@
 """Validated single vehicle input. Logical registry codes are not VFS allocations."""
 import hashlib
 import json
+import math
 from pathlib import Path
 
 from modkit.frontends.gt5.variation import default_variation
 from modkit.registry.build_registry import make_target_car_label
+
+GT4_TARGET_IR_VERSION = 'gt4-target-1'
+GT4_TARGET_REQUIRED = frozenset({
+    'physics.json', 'localization.json', 'source_inventory.json', 'variations.json',
+    'brand.json', 'audio/engine.engn', 'audio/exhaust.engn',
+    'media/brand_logo.png', 'media/thumbnail_gt7_1200x776.png',
+    'models/menu/body.mdl4', 'models/menu/wheel.mdl4', 'models/menu/info',
+    'models/lod/body.mdl4', 'models/lod/wheel.mdl4',
+})
 
 
 def read_json(path):
     return json.loads(path.read_text(encoding='utf-8'))
 
 
+def _load_gt4_target(root: Path, manifest: dict, registry: dict) -> dict:
+    """Validate an admissible ``gt4-target-1`` IR against its registry allocation.
+
+    GT4 inspection bundles (``gt4-inspection-1``) remain non-admissible; only
+    the target IR emitted by ``modkit.frontends.gt4.vehicle`` enters this path.
+    """
+    uid = f'gt4:{root.name}'
+    if (manifest.get('ir_version') != GT4_TARGET_IR_VERSION
+            or manifest.get('source_gen') != 'gt4'
+            or manifest.get('museum_uid') != uid
+            or manifest.get('admissible') is not True
+            or manifest.get('export_status') != 'target-import'):
+        raise ValueError('Unexpected GT4 target IR identity or schema')
+    allocation = registry.get(uid) if isinstance(registry, dict) else None
+    if not isinstance(allocation, dict):
+        raise ValueError(f'Missing registry allocation for {uid}')
+    required_alloc = ('target_car_id', 'target_car_label', 'target_model_code',
+                      'quality_tier', 'variant_category', 'maker_code',
+                      'orig_car_id', 'orig_label', 'orig_model_code')
+    missing_alloc = [k for k in required_alloc if allocation.get(k) in (None, '')]
+    if missing_alloc:
+        raise ValueError(f'{uid} incomplete registry allocation: {missing_alloc}')
+    for key in ('orig_car_id', 'orig_label', 'orig_model_code'):
+        if manifest.get(key) != allocation.get(key):
+            raise ValueError(f'{uid} registry mismatch at {key}')
+    if manifest.get('orig_label') != root.name:
+        raise ValueError('Unexpected vehicle label')
+    if allocation['target_car_label'] != make_target_car_label(root.name, gen='gt4'):
+        raise ValueError('Unexpected vehicle label')
+    for key in ('target_car_id', 'target_car_label', 'target_model_code'):
+        if key in manifest and manifest[key] != allocation[key]:
+            raise ValueError(f'{uid} registry mismatch at {key}')
+
+    hashes = manifest.get('file_sha256')
+    if not isinstance(hashes, dict) or not hashes:
+        raise ValueError(f'{uid} missing target IR file hashes')
+    missing_files = GT4_TARGET_REQUIRED - hashes.keys()
+    if missing_files:
+        raise ValueError(f'Unverified vehicle inputs {sorted(missing_files)}')
+    for name, expected in hashes.items():
+        path = (root / name).resolve()
+        if (not path.is_relative_to(root) or not path.is_file()
+                or hashlib.sha256(path.read_bytes()).hexdigest() != expected):
+            raise ValueError(f'{uid} stale IR file {name}')
+
+    phys, loc, inventory, colors, brand = [read_json(root / name)
+                                           for name in ('physics.json', 'localization.json',
+                                                        'source_inventory.json', 'variations.json',
+                                                        'brand.json')]
+    if (phys.get('car_id') != manifest['orig_car_id']
+            or phys.get('orig_label') != root.name
+            or phys.get('model_code') != manifest['orig_model_code']):
+        raise ValueError('GT4 source identity mismatch')
+    if (inventory.get('orig_label', inventory.get('car_label')) != root.name
+            or inventory.get('model_code', manifest['orig_model_code']) != manifest['orig_model_code']):
+        raise ValueError('GT4 source identity mismatch')
+    manifest_brand = manifest.get('brand') or {}
+    if (manifest_brand.get('slug') != allocation['maker_code']
+            or brand.get('slug') != allocation['maker_code']):
+        raise ValueError(f'{uid} brand identity mismatch')
+
+    from modkit.targets.gt7.engine_audio import _verify_gt4_audio
+    sound_id = (phys.get('engine') or {}).get('sound_id')
+    if not isinstance(sound_id, int):
+        raise ValueError(f'{uid} missing GT4 engine sound id')
+    _verify_gt4_audio(root, manifest, sound_id)
+
+    items = colors.get('items')
+    if not isinstance(items, list) or not items or len(items) != colors.get('count'):
+        raise ValueError('Invalid variation count')
+    marked = [v['var_index'] for v in items if v.get('is_default')]
+    default_color = marked[0] if marked else items[0]['var_index']
+
+    models = manifest.get('models') or {}
+    for tier in ('menu', 'lod'):
+        record = models.get(tier) or {}
+        for part in ('body', 'wheel'):
+            if not isinstance(record.get(part), dict):
+                raise ValueError(f'{uid} missing {tier}/{part} model metadata')
+    bounds = (models.get('menu') or {}).get('bounds')
+    if (not isinstance(bounds, (list, tuple)) or len(bounds) != 6
+            or not all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in bounds)):
+        raise ValueError(f'{uid} invalid menu bounds')
+    return dict(
+        ir_key=root.name, ir_dir=str(root), phys=phys, man=manifest, loc=loc,
+        car_id=int(allocation['target_car_id']), label=allocation['target_car_label'],
+        year=phys['year'], price=phys['price_cr'], default_color=default_color,
+        model_code=allocation['target_model_code'], maker_code=allocation['maker_code'],
+        quality_tier=allocation['quality_tier'], variant_category=allocation['variant_category'],
+        source_gen='gt4',
+    )
+
+
 def load_vehicle(root, registry, *, gen: str = 'gt5'):
     root = Path(root).resolve()
     manifest = read_json(root / 'manifest.json')
-    if gen == 'gt4' or manifest.get('source_gen') == 'gt4':
+    if manifest.get('source_gen') == 'gt4':
+        if manifest.get('ir_version') == 'gt4-inspection-1':
+            raise ValueError('Experimental GT4 source bundle is not admissible for GT7 vehicle compilation')
+        if manifest.get('ir_version') == GT4_TARGET_IR_VERSION:
+            if gen != 'gt4':
+                raise ValueError('Unexpected vehicle identity or schema')
+            return _load_gt4_target(root, manifest, registry)
         raise ValueError('Experimental GT4 source bundle is not admissible for GT7 vehicle compilation')
+    if gen == 'gt4':
+        raise ValueError('Unexpected vehicle identity or schema')
     uid = f'{gen}:{root.name}'
     allocation = registry[uid]
     if manifest['museum_uid'] != uid or manifest['ir_version'] != '1.0' or manifest['source_gen'] != gen:

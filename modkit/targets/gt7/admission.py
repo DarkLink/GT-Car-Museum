@@ -76,6 +76,7 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
     tk = _table(editor, "TURBINEKIT")
     aw = _table(editor, "ACTIVEWING")
     steer = _table(editor, "STEER")
+    side_brake = _table(editor, "SIDE_BRAKE")
     custom = _table(editor, "CARCUSTOM_INFO")
     tire = _table(editor, "TIRE")
     compound = _table(editor, "TIRECOMPOUND")
@@ -88,6 +89,7 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
     vc_by_label = _by_str(vc, 8)
     el_by_id = _by_id(el)
     epl_by_id = _by_id(epl)
+    side_by_id = {} if side_brake is None else _by_id(side_brake)
     pl_by_id = _by_id(pl)
     pcl_by_id = _by_id(pcl)
     eng_by_id = _by_id(eng)
@@ -190,6 +192,13 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
                 sus_type = su.u32(sus_row, 0x318) if su.row_size >= 0x31C else 0
                 _require(0 <= sus_type < 12, f"{label}: ActiveSuspensionType {sus_type} outside engine table")
                 suspension_types[str(sus_type)] = suspension_types.get(str(sus_type), 0) + 1
+
+        if side_brake is not None and pcl.row_size >= 0x38:
+            sb_id = pcl.u32(crow, 0x34)
+            if sb_id != UNSET:
+                _require(sb_id in side_by_id, f"{label}: PartsCategoryList->SIDE_BRAKE {sb_id} missing")
+                _require(side_brake.get_str(side_by_id[sb_id], 16) == label,
+                         f"{label}: SIDE_BRAKE {sb_id} label mismatch")
 
         if tire is not None and pl.row_size >= 0x48:
             for off, axle in ((56, 1), (64, 2)):

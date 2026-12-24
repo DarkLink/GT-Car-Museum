@@ -7,7 +7,7 @@
 独立的明文 `PVFS` 容器、配置、通用参考包加载器、测试与文档。“明文”指公开格式、输出以及 GT7/公开 `PVFS` 路径；GT5 归档导入属于下文所述
 的外部工具边界。
 
-实验性的 [GT4 前端](docs/reference/gt4.md)可以归档资源、组装静态 GLB，并提供一个实验性的四轮/单前轮目标导入试验（轮组、CAR5、ENGN 音频与目标表转换），包括 1886 Daimler 与 Benz 马车。GT4 公共整车准入与游戏内验证尚未纳入基线。
+实验性的 [GT4 前端](docs/reference/gt4.md)可以归档资源、组装静态 GLB，并提供一个实验性的四轮/单前轮目标导入试验（轮组、CAR5、ENGN 音频与目标表转换），包括 1886 Daimler 与 Benz 马车。目标 IR 已接入公共加载、registry、`compile_gt7` 扩展、预览合并与 admission 路径；游戏内验证尚未纳入基线。
 
 > 状态：v0.1.0 公开明文层迁移。许可证：GPL-2.0-only。版权：
 > Copyright (C) 2026 DarkLink (https://github.com/DarkLink/)。

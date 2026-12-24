@@ -168,3 +168,10 @@ rules = ["legacy-encrypted-vfs-api"]
 reason = "Public plaintext PVFS preview assembly calls the reviewed candidate's plaintext delta-volume builder with no key/encryption arguments; provenance and self-disclosed limitations are recorded in PROVENANCE.md."
 reviewer = "DarkLink"
 date = "2026-12-21"
+
+[[allow]]
+path = "modkit/targets/gt7/preview_merge.py"
+rules = ["legacy-encrypted-vfs-api"]
+reason = "Public plaintext PVFS preview merge rebuilds the base preview with the reviewed plaintext delta-volume builder and no key/encryption arguments."
+reviewer = "DarkLink"
+date = "2026-12-24"

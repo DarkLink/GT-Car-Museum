@@ -1680,6 +1680,8 @@ def build_preview(
         if expansion.rebuilt:
             manifest['rebuilt_models'] = expansion.rebuilt
         manifest['lotus_manufacturer'] = expansion.brand
+        if getattr(expansion, 'brands', None):
+            manifest['imported_manufacturers'] = expansion.brands
     manifest_path = out_dir / 'deploy_manifest.json'
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
     print(f"DONE! Plaintext PVFS preview: {index_path.name} ({index_path.stat().st_size:,} B), "

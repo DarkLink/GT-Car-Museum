@@ -51,11 +51,12 @@
 - [GT4 import](reference/gt4.md) covers source inventory, static poses,
   loose MDL4 readback and an experimental four-wheel/single-front target pilot
   (wheel rigs, CAR5 info, ENGN audio and translated rows), including the 1886
-  Daimler and Benz carriages as experimental fixed-wheel/single-front imports.
+  Daimler and Benz carriages. Target IR now passes the shared loader, registry
+  allocation, `compile_gt7` expansion, preview merge and admission gates.
   Next work includes source body lamps/brake states, cockpit/meter and palette
   texture selection, remaining tire/gear/4WD mappings, in-game validation of
-  single-front/oversized-wheel behavior, then unified public admission and
-  in-game verification.
+  single-front/oversized-wheel behavior, and extending the legacy `batch`
+  object cache to GT4 target IR.
 - Other games as **sources** → IR → GT7 target: source scope currently limited
   to GT generations; target scope currently limited to GT7. Additional targets
   require a TargetAdapter design and evidence.

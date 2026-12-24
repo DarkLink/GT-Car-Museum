@@ -62,8 +62,11 @@ docs. See the [GT6 reference](../reference/gt6.md) for the current scope.
 
 The [GT4 frontend](../reference/gt4.md) consumes extracted volume files and a
 matching read-only SQLite export. Inspection bundles can yield standalone
-static MDL4 snapshots. Target allocation, active-state conversion, vehicle
-admission and final vehicle readback remain open.
+static MDL4 snapshots; the experimental `gt4-target-1` IR now enters the shared
+`load_vehicle` / registry allocation / `compile_gt7` expansion / merge /
+`admission.verify_preview` path (`modkit gt4`, `modkit merge-previews`).
+Active-state lamps, cockpit/palette texture fidelity, in-game validation and
+the legacy GT5-centred `batch` cache remain open.
 
 ## Target adapter contract (planned)
 

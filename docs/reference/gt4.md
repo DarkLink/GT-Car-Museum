@@ -126,14 +126,15 @@ No generated probe can be admitted or deployed.
 
 ## Target import pilot
 
-`python -m modkit.frontends.gt4.vehicle` builds a separate `gt4-target-1`
+`python -m modkit gt4 export` (equivalently
+`python -m modkit.frontends.gt4.vehicle`) builds a separate `gt4-target-1`
 directory from an inspection bundle, the extracted GT4 tree, and an SQLite
-export. Supply `--bundle`, `--source-root`, `--specdb`, `--cars`, `--ir-root`,
-a runtime pack, `GTPS2ModelTool` for the source brand logo, and a local
-`--brand-json` for display metadata. The exporter accepts four-wheel
-`WheelLayout=0` cars (including paired-front geometry such as the Daimler
-Motor Carriage) and single-front `WheelLayout=2` cars with zero front tread
-(such as the Benz Patent Motor Wagen). Other topologies remain rejected.
+export. Supply `--bundle` (or `--bundle` root), `--source-root`, `--specdb`,
+`--cars`, `--ir-root`, a runtime pack, `GTPS2ModelTool` for the source brand
+logo, and a local `--brand-json` for display metadata. The exporter accepts
+four-wheel `WheelLayout=0` cars (including paired-front geometry such as the
+Daimler Motor Carriage) and single-front `WheelLayout=2` cars with zero front
+tread (such as the Benz Patent Motor Wagen). Other topologies remain rejected.
 
 The target pilot currently translates:
 
@@ -165,11 +166,13 @@ The target pilot currently translates:
   thumbnail and a decoded `piece/tuner_logo/<maker>.img` brand logo. The
   thumbnail prefers a visible `car_pict/0.png` and falls back to
   `car_mini/0.png` when the large source image has blank alpha (as on the two
-  1886 carriages); `thumbnail_source` records the chosen file. For a
-  manufacturer already present in GT7 (Mercedes-Benz), the workspace stage
-  reuses the native `TUNER` / `EuropeBrand` rows and logos instead of creating
-  a duplicate brand. The source has no long-form GT4 description, so the pilot
-  uses a derived one-line description and explicitly labels the car `[GT4]`.
+  1886 carriages); `thumbnail_source` records the chosen file. The public
+  adapter reuses an existing GT7 manufacturer (for example Mercedes-Benz)
+  automatically instead of creating a duplicate brand; a brand not present in
+  GT7 is created from `brand.json` plus the decoded source logo when explicit
+  `asiabrand` metadata is supplied. The source has no long-form GT4
+  description, so the pilot uses a derived one-line description and explicitly
+  labels the car `[GT4]`.
 
 Shared target branches accept `gt4_raw`: source FR/FF/4WD/MR/RR layouts,
 GT4 open differential types 102/110 as GT7 category 10000 type 0, existing
@@ -194,20 +197,41 @@ capped at 35% of corner mass and recorded in `unsprung_mass_clamps`; very slow
 cars use a relaxed response sanity floor. The resulting PP values for the
 1886 carriages are estimates only and must not be treated as verified.
 
-A pilot preview can be gated with `python -m modkit verify-preview <out-dir>`.
-Unlike GT5, GT4 is not yet wired into `load_vehicle`, the public batch or
-registry pipeline; a workspace wrapper stages it through
-`compile_gt7.build_preview` and merges the resulting tables/payloads. The
-pilot remains **experimental** and has not been verified in-game in the public
-tree.
+The public GT4 target pipeline is now wired through the shared loader,
+registry, compiler hooks and admission:
+
+```powershell
+# 1. Export target IR (above); 2. allocate logical IDs (optional --gt4-ir-root)
+python -m modkit registry build --out "<registry-dir>" --gt4-ir-root "<target-ir-root>"
+# 3. Build a standalone preview through compile_gt7.build_preview
+python -m modkit gt4 build --ir "<target-ir-root>" --out "<solo-preview>" `
+  --registry "<registry-dir>/id_allocations.json" `
+  --reference-pack "<pack>" --plaintext-archive "<plaintext.pvfs>" `
+  --runtime-pack "<runtime.pvfs/zip>" --previous-manifest "<baseline>/deploy_manifest.json"
+# 4. Merge named imported cars into an existing preview (optional)
+python -m modkit merge-previews --base "<base-preview>" --solo "<solo-preview>" `
+  --labels "<label>__gt4" --out "<merged-preview>"
+python -m modkit verify-preview "<merged-preview>"
+```
+
+`vehicle_input.load_vehicle(..., gen="gt4")` accepts only `gt4-target-1` IR
+with matching registry allocation and hash-verified files; `gt4-inspection-1`
+bundles remain non-admissible. `Gt4TargetExpansion` drives the shared
+`compile_gt7` row compiler, model/audio payload plumbing, localization and PVFS
+assembly; the public merge clones the same per-table links (including
+side-brake rows), repairs any manifest car whose side-brake slot points to
+another label, and gates the result through `admission.verify_preview` /
+`verify_car_links`. The pilot remains **experimental** and has not been
+verified in-game in the public tree.
 
 Unresolved for the pilot: body lamp channels and brake-light switching remain
 static, there is no source cockpit interior or meter, PP/driving values are
 offline estimates (especially for the 1886 carriages), single-front target
 slot/front-track mapping and fixed-wheel diameters above 1000 mm are
 experimental, category-100 and low-gear fallbacks are unproven in-game,
-source gear codes and 4WD `type4WD` values are not fully mapped, and public
-batch/registry integration is still pending.
+source gear codes and 4WD `type4WD` values are not fully mapped. The legacy
+`batch` object-cache command remains GT5-centred; the public GT4 target flow
+uses `gt4 build` + `merge-previews` with the shared compile/admission gates.
 
 ## Evidence and tests
 
