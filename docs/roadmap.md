@@ -53,6 +53,11 @@
   (wheel rigs, CAR5 info, ENGN audio and translated rows), including the 1886
   Daimler and Benz carriages. Target IR now passes the shared loader, registry
   allocation, `compile_gt7` expansion, preview merge and admission gates.
+  Offline stabilization covers textured-only wheel slots (8/6 live slots), body
+  alpha-mask and duplicate multi-pass filtering, `NormalWHEEL` >25.5" `uint8`
+  clamping with `tire_shape=(0, 0)`, and single-front target physics (`120 mm`
+  effective tread paired with `+0.060 m` visual offset, zero ARB, `15%`
+  unsprung mass cap, bumpstop alignment).
   Next work includes source body lamps/brake states, cockpit/meter and palette
   texture selection, remaining tire/gear/4WD mappings, in-game validation of
   single-front/oversized-wheel behavior, and extending the legacy `batch`

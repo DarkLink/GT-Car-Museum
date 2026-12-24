@@ -24,10 +24,12 @@
 
 The [GT4 frontend](../reference/gt4.md) was exercised on US retail v1.01 with
 a GT4_US2560 SQLite export. Static MDL4 readback and the experimental
-four-wheel/single-front target-import pilot (including the 1886 Daimler and
-Benz carriages) require a version-bound runtime pack. Other builds,
-single-layer discs, full public GT4 vehicle admission and in-game verification
-remain unverified. External tools are user-supplied.
+four-wheel/single-front target-import pilot (`gt4-target-1`, including the 1886
+Daimler and Benz carriages) require a version-bound runtime pack and now pass
+shared `load_vehicle`, registry allocation, `compile_gt7`, `merge-previews`, and
+`admission.verify_preview` offline readback. Other builds, single-layer discs,
+legacy `batch` object-cache integration, and in-game verification remain
+outside the verified baseline. External tools are user-supplied.
 
 ## Experimental GT6 inputs
 

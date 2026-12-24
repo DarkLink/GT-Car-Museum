@@ -1,4 +1,4 @@
-# GT4 source inspection
+# GT4 reference (experimental source)
 
 **Experimental source · US retail v1.01 · GT4_US2560 · offline evidence**
 
@@ -111,9 +111,10 @@ python -m modkit single "<inspection-root>/<label>" --static-source gt4 --split-
 Each tier writes body, rim and tire GLBs in assembly space. Only the body
 and rims become separate MDL4 files. Rim positions are relative to the outer
 tire edge with inward-positive X. Shared front callbacks require disconnected
-halves. A single front produces nine active draws in a four-corner program,
-with the second front disabled. This tests geometry only. The production
-wheel contract still requires twelve draws. Race blur uses the neutral pose.
+halves. A single front produces active draws only on the front-left and rear
+textured slot groups, with the front-right corner and untextured chrome
+template slots retired via `_retire_wheel_buffers()`. This tests geometry only.
+Race blur uses the neutral pose.
 CAR5 readback covers full menu bounds, axle Z and front diameter. Remaining
 template fields, including camera and driver data, are unverified.
 
@@ -140,17 +141,32 @@ The target pilot currently translates:
 
 - `menu` body/tire/rim source geometry to `hq/body` and `hq/wheel`, and `lod`
   geometry to `race/body` and `race/wheel`, using the shared GT7 loose-model
-  compiler and a 12-slot articulated wheel rig. The wheel atlas merges the
-  source rim and tire textures per corner. A single-front source car supplies
-  corners 0/2/3 and populates nine live draws: the full front wheel uses the
-  front-left slot group at zero front track, the front-right group is
-  collapsed, and the two rear groups are normal. This is a target-layout
-  adaptation, not a native GT7 three-wheeler contract.
+  compiler and textured articulated wheel slots only: 8 live slots for
+  four-wheel cars (`HQ (1,27)/(7,28)/(13,29)/(18,30)`,
+  `Race (8,3)/(16,11)/(24,20)/(32,28)`) and 6 live slots for single-front cars
+  (corners 0/2/3). Untextured chrome template slots (`HQ 0/6/12/17`,
+  `Race 9/17/25/33`) and unused corner slots are retired via
+  `_retire_wheel_buffers()`. Right-side wheel winding (corners 1 and 3) is
+  preserved, template proxy ellipsoids are removed, and bodies and shadow
+  planes are grounded without `+rideHeight` double lift. `Assembly.emit()`
+  applies body-only filtering for unclipped pure-black alpha masks
+  (`unclipped_black_alpha_mask`) and duplicate coplanar multi-pass packets
+  (`duplicate_multipass`, >=90% 1 mm quantized centroid overlap). The wheel
+  atlas merges the source rim and tire textures per corner. A single-front
+  source car shifts `corner 0` local X by `+0.060 m` to offset the target
+  `120.0 mm` physics front tread and keep the visual front wheel centered at
+  world `X = 0.000 m`. This is a target-layout adaptation, not a native GT7
+  three-wheeler contract.
 - Fixed-wheel GT4 cars store whole-inch rim codes below 50. The two 1886
   carriages use 34/45 inch (883.6/1173.0 mm overall) and 26/41 inch
   (740.4/1121.4 mm). Their float dimensions are preserved even when the rear
-  diameter exceeds the 1000 mm native GT7 range; `manifest.json` records the
-  axles and an unresolved warning instead of clamping the source wheel.
+  diameter exceeds the 1000 mm native GT7 range; `NormalWHEEL` clamps the
+  >25.5" `uint8` diameter bytes (`+0x28/+0x29`, 0.1" units) to `250` (`25.0"`)
+  with `flag=1` preserving the full float diameter, and sets `tire_shape`
+  (`+0x68/+0x6C`) to `(0, 0)` for `gt4_raw` cars so GT7 does not overlay
+  `/tire/hq` rubber over GT4 complete wheel meshes (GT5/GT6 remain `(24, 24)`).
+  `manifest.json` records the axles and an unresolved warning instead of
+  clamping the source wheel.
 - CAR5 `info` bounds, axle Z, tire diameter, steering pose and the 25 GT4
   camera mounts. Mounts 0–24 map to the same indices; slot 2 reuses the chase
   mount, and slots 26–29/33 are derived for cockpit/rear/mirror views because
@@ -191,11 +207,18 @@ its type and pattern (Daimler 2-speed and Benz 1-speed use the type-4
 tires with no native width candidate use `section_mm / 25.4` inches and record
 `wheel_width_fallbacks`.
 
-Target performance calibration is still an offline estimate. For vehicles
-below the ~700 kg road-car training range, the estimated unsprung mass is
-capped at 35% of corner mass and recorded in `unsprung_mass_clamps`; very slow
-cars use a relaxed response sanity floor. The resulting PP values for the
-1886 carriages are estimates only and must not be treated as verified.
+Target performance calibration is still an offline estimate. Source
+`physics.json` retains `tread_front_mm = 0` for single-front cars, while
+`effective_tread_front_mm()` writes `SINGLE_FRONT_PHYSICS_TREAD_MM = 120.0`
+into `CHASSIS +0x0E0` and `MODEL_INFO +0x90` (paired with the `+0.060 m`
+`WheelAtlas` `corner 0` offset above). Passive fixed suspension emits zero
+anti-roll bar values. For vehicles below the ~700 kg road-car training range,
+the estimated unsprung mass is capped at 35% of corner mass (or 15% for
+lightweight single-front carriages with `corner_mass < 100 kg`, alongside front
+bumpstop alignment `brmarg >= 80.0`, `brtouch <= 112.0`) and recorded in
+`unsprung_mass_clamps`; very slow cars use a relaxed response sanity floor.
+The resulting PP values for the 1886 carriages are estimates only and must not
+be treated as verified.
 
 The public GT4 target pipeline is now wired through the shared loader,
 registry, compiler hooks and admission:

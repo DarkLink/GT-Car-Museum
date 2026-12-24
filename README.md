@@ -186,7 +186,7 @@ Start at [docs/README.md](docs/README.md). Key entry points:
 
 - [Architecture overview](docs/architecture/overview.md) and [Vehicle IR](docs/architecture/vehicle-ir.md)
 - [Installation](docs/getting-started/installation.md), [Configuration](docs/getting-started/configuration.md), [Supported versions](docs/getting-started/supported-versions.md), [Quickstart](docs/getting-started/quickstart.md)
-- [Importing and batch](docs/guides/importing-and-batch.md), [Developing](docs/guides/developing.md), [Testing and parity](docs/guides/testing-and-parity.md)
+- [Importing and batch](docs/guides/importing-and-batch.md), [Developing](docs/guides/developing.md), [Testing and parity](docs/guides/testing-and-parity.md), [Source-generation parity](docs/guides/source-generation-parity.md), [Adding a source game](docs/guides/adding-a-source-game.md)
 - [GT7 reference](docs/reference/gt7.md), [GT5 reference](docs/reference/gt5.md), [GT6 reference](docs/reference/gt6.md), [GT4 reference](docs/reference/gt4.md)
 - [Runbook](docs/operations/runbook.md), [Deploy and rollback](docs/operations/deploy-and-rollback.md), [Troubleshooting](docs/operations/troubleshooting.md)
 - [Asset and legal policy](docs/contributing/asset-and-legal-policy.md), [Evidence and claims](docs/contributing/evidence-and-claims.md), [License FAQ](docs/contributing/license-faq.md)

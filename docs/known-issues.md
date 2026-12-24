@@ -17,7 +17,13 @@ read as a claim that every feature passed on a single final build.
   info, ENGN audio loops and translated target rows. The 1886 Daimler Motor
   Carriage (paired front) and Benz Patent Motor Wagen (single front) exercise
   fixed-wheel whole-inch diameters above 1000 mm, a single-front slot layout,
-  category-100 fallback, low-gear fallback and shared source audio. Source
+  category-100 fallback, low-gear fallback and shared source audio. Offline
+  stabilization deduplicates textured wheel slots (8/6 live slots, chrome
+  template slots retired), filters body unclipped pure-black alpha masks and
+  duplicate multi-pass packets, clamps `NormalWHEEL` >25.5" `uint8` diameters
+  to `250` with `flag=1` and sets `tire_shape=(0, 0)` for GT4 complete wheel
+  meshes, and maps single-front target tread to `120 mm` with a `+0.060 m`
+  visual offset on `corner 0`. Source
   body lamps/brake lighting, cockpit interior/meter, full palette texture
   selection, single-front and oversized-wheel in-game behavior, and some
   tire/gear/4WD field mappings remain unresolved. Target IR is admitted through

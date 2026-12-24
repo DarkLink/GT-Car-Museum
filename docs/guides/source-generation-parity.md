@@ -3,7 +3,9 @@
 `Status: development policy · Applies to: adding or extending a vehicle source generation`
 
 GT5 is the reference source implementation for the GT7 target. GT6 is the
-first additional source generation. GT4 has an experimental inspection frontend. A new
+first additional source generation. GT4 provides experimental source
+inspection and a `gt4-target-1` target-import pilot wired into the shared
+admission and merge gates. A new
 generation has genuinely different containers, model streams, databases, and
 naming. Those differences are expected. The failure this page prevents is
 losing an invariant that GT5 already established because the equivalent GT6
@@ -151,17 +153,17 @@ generation prefix does not allocate a target vehicle or a VFS slot.
 
 | Area | Outcome | Evidence and remaining boundary |
 | --- | --- | --- |
-| Pipeline and final gates | Reuse | `vehicle_input.load_vehicle(gen="gt4")` accepts only `gt4-target-1` with registry allocation and verified hashes; `gt4-inspection-1` stays non-admissible. `Gt4TargetExpansion` feeds `compile_gt7.build_preview`; `preview_merge` uses shared table-link checks and both paths end at `admission.verify_preview` (including side-brake row ownership). The legacy `batch` cache remains GT5-centred. |
+| Pipeline and final gates | Reuse | `vehicle_input.load_vehicle(gen="gt4")` accepts only `gt4-target-1` with registry allocation and verified hashes; `gt4-inspection-1` stays non-admissible. `Gt4TargetExpansion` feeds `compile_gt7.build_preview`; `preview_merge` uses shared table-link checks and both paths end at `admission.verify_preview` (verifying body/cockpit bind poses, finite camera arrays, retired wheel buffers, and side-brake row ownership). The legacy `batch` cache remains GT5-centred. |
 | IR and identity | Explicit difference | Source inspection remains separate; the target IR adds precompiled models, audio aliases and target variation words. `registry build --gt4-ir-root` allocates `gt4:` UIDs/labels (prefix `94`); every file hash, brand slug and audio source is checked. |
 | Geometry and LOD | Explicit difference | The archive retains branches and both attribute banks. A single static branch and first LOD per tier feed the shared body compiler. Runtime selection is unresolved. |
 | Vertex layouts | Reuse | `test_integration_gt4` exercises the shared GLB accessor, short draws and FVF packer on real bound layouts. Synthetic tests reject invalid indices. |
-| Materials and textures | Explicit difference | Embedded local images use shared atlas, BC7 and retirement code. Zero-alpha card coverage is an approximation. Pat0 defaults, external textures, modulation, sampler and blending behaviour remain unresolved. |
+| Materials and textures | Explicit difference | Embedded local images use shared atlas, BC7 and retirement code. Zero-alpha card coverage is an approximation. `Assembly.emit()` applies body-only filtering for unclipped pure-black alpha masks (`unclipped_black_alpha_mask`) and duplicate coplanar multi-pass packets (`duplicate_multipass`, >=90% 1 mm quantized centroid overlap). `NormalWHEEL` sets `tire_shape=(0, 0)` for `gt4_raw` complete wheel meshes so GT7 does not overlay `/tire/hq` rubber. Pat0 defaults, external textures, modulation, sampler and blending behaviour remain unresolved. |
 | Audio | Explicit difference | ENGN engine/exhaust loops and an idle-derived startup are hash-verified by `_verify_gt4_audio` and compiled into a private GTES2 bank by `engine_audio`; cars with identical sound numbers share one bank under explicit owner checks. In-game bank behavior remains unverified. |
-| Wheels, brakes, transforms | Explicit difference | Static matrix stacks and callbacks distinguish independent wheels, a centered single front and a paired front mesh. Rim units, tire placement and neutral VM pose are provisional. Retired wheel ranges clear all four words. Final readback checks HQ flags and patch counts in both tiers. Runtime suspension, steering and brake control are unresolved. |
+| Wheels, brakes, transforms | Explicit difference | Articulated wheel compilation emits only textured live slots (8 for four-wheel cars, 6 for single-front cars) and retires untextured chrome template slots plus unused corners via `_retire_wheel_buffers()`. Right-side wheel winding is preserved; template proxy ellipsoids are removed; bodies and shadow planes are grounded without `+rideHeight` double lift. `NormalWHEEL` clamps >25.5" `uint8` diameter bytes to `250` (`25.0"`) with `flag=1` preserving the full float diameter. Single-front `corner 0` local X shifts `+0.060 m` to pair with `SINGLE_FRONT_PHYSICS_TREAD_MM = 120.0`. Rim units, tire placement and neutral VM pose remain provisional; final readback checks HQ flags, retired buffers and patch counts in both tiers. Runtime suspension, steering and brake control are unresolved. |
 | Cockpit, driver, cameras | Unresolved | Raw CAR4 mounts remain archived. Empty optional views with a zero pose and positive infinity become inactive CAR5 rows. Both camera arrays require finite values. A missing display has no meter resource. Driver placement and visibility require evidence. |
 | Meter and STRB | Unresolved | No verified vehicle timeline, masks or display-slot mapping. |
 | Lamps and effects | Unresolved | Source counts, offsets and callback branches are retained. Active channels, curves, flare and particle mapping are unverified. |
-| Physics and DMSB rows | Reuse / Explicit difference | Shared `stock_import` builders emit linked rows from `gt4_raw`. Category 100, low-gear family and narrow-tire width fallbacks carry explicit audit fields. For passive fixed suspension only, paired zero limr fields use the native category lower bounds per axle as an experimental compatibility test. Positive limits pass through. Admission reads both values from the installed row. Source zero semantics, runtime motion and lamp/cockpit rows remain unresolved. Target allocation comes from the registry. |
+| Physics and DMSB rows | Reuse / Explicit difference | Shared `stock_import` builders emit linked rows from `gt4_raw`. Category 100, low-gear family and narrow-tire width fallbacks carry explicit audit fields. `effective_tread_front_mm()` writes `120.0 mm` target tread for single-front cars while keeping source `physics.json` at `0`. `NormalWHEEL` sets `tire_shape=(0, 0)` for `gt4_raw` rows (GT5/GT6 remain `(24, 24)`). Passive fixed suspension emits zero ARB and paired zero `limr` fields use native category lower bounds per axle as an experimental compatibility test; positive limits pass through. Lightweight single-front cars (`corner_mass < 100 kg`) cap unsprung mass at `15%` and align front bumpstops (`brmarg >= 80.0`, `brtouch <= 112.0`). Admission reads values back from installed rows. Source zero semantics, runtime motion and lamp/cockpit rows remain unresolved. Target allocation comes from the registry. |
 | Assembly and merge | Reuse | Shared row compiler, CAR5/model payload plumbing, `preview_merge` table/link remapping and final `admission.verify_preview` readback cover standalone and merged previews (including side-brake ownership repair). In-game behavior remains unverified. |
 | Tests and docs | Reuse | Synthetic fixtures cover target registration, loader/registry allocation, merge helpers and admission; opt-in real-source tests follow the public split. |
 
@@ -272,4 +274,5 @@ the explicit unresolved record or failure instead.
 - [Developing](developing.md)
 - [Evidence and claims](../contributing/evidence-and-claims.md)
 - [GT6 reference](../reference/gt6.md)
+- [GT4 reference](../reference/gt4.md)
 - [Known issues](../known-issues.md)

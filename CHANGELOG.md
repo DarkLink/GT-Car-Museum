@@ -3,6 +3,45 @@
 All notable changes to this project are documented here. The format follows
 Keep a Changelog; the project uses semantic versioning for its own source.
 
+## [Unreleased]
+
+### Added
+
+- Experimental GT6 frontend (`modkit/frontends/gt6/`), IR v1 export
+  (`modkit ir export --gen gt6`), `body_s`/tessellation/variable-bitwidth/DEC3N
+  decoders, split-interior metadata, STRB frame-label meters, active
+  wing/suspension helpers, steering/stock tire rows, and glass/decal/lamp
+  handling (synthetic tests only; not verified in-game).
+- Generation-neutral preview admission (`admission.verify_preview`,
+  `modkit verify-preview`) covering PVFS hashes, inserted slots, geometry,
+  body/cockpit bind poses, finite camera arrays, retired wheel buffers, and
+  cross-table/side-brake link ownership.
+- Experimental GT4 frontend (`modkit/frontends/gt4/`), static MDL4 compilation,
+  `gt4-target-1` target IR exporter, and shared target pipeline wiring
+  (`registry build --gt4-ir-root`, `modkit gt4 build|export`,
+  `modkit merge-previews`).
+- Cross-generation parity policy and matrix
+  (`docs/guides/source-generation-parity.md`) and expanded synthetic unit test
+  suite (235 tests).
+
+### Changed
+
+- Consolidated GT4 articulated wheel compilation to textured live slots only
+  (8 slots for four-wheel cars, 6 for single-front cars) by retiring untextured
+  chrome template slots and unused corners via `_retire_wheel_buffers()`, fixed
+  right-side wheel winding, removed template proxy ellipsoids, and grounded
+  shadow planes without `+rideHeight` double lift.
+- Added body-only filtering in `modkit/frontends/gt4/assembly.py` for unclipped
+  pure-black alpha masks and duplicate coplanar multi-pass packets.
+- Clamped `NormalWHEEL` >25.5" `uint8` diameter bytes to `250` (`25.0"`) with
+  `flag=1` preserving the full float diameter, and set `tire_shape=(0, 0)` for
+  GT4 complete wheel meshes (leaving GT5/GT6 at `(24, 24)`).
+- Stabilized GT4 single-front target physics with `effective_tread_front_mm()`
+  (`120.0 mm` target tread while preserving source `0`), matching `+0.060 m`
+  local X shift on `corner 0`, zero ARB for passive fixed suspension, a `15%`
+  unsprung mass cap for lightweight single-front cars, and aligned front
+  bumpstops.
+
 ## [0.1.0] - 2026-12-21
 
 ### Added

@@ -22,7 +22,7 @@ filled-in local configuration.
 | Run the pipeline | [importing and batch](guides/importing-and-batch.md), [developing](guides/developing.md), [runbook](operations/runbook.md) |
 | Add or extend a source generation | [adding a source game](guides/adding-a-source-game.md), [source-generation parity](guides/source-generation-parity.md) |
 | Understand formats | [GT7](reference/gt7.md), [GT5](reference/gt5.md), [GT6](reference/gt6.md), [GT4](reference/gt4.md) |
-| Verify behaviour | [testing and parity](guides/testing-and-parity.md), [evidence and claims](contributing/evidence-and-claims.md), [parity verification template](release/parity-verification.md) |
+| Verify behaviour | [testing and parity](guides/testing-and-parity.md), [game-side verification](guides/game-side-verification.md), [evidence and claims](contributing/evidence-and-claims.md), [parity verification template](release/parity-verification.md) |
 | Operate safely | [deploy and rollback](operations/deploy-and-rollback.md), [troubleshooting](operations/troubleshooting.md) |
 | See limits and plans | [known issues](known-issues.md), [roadmap](roadmap.md), [glossary](glossary.md) |
 | Prepare a release | [release checklist](release/release-checklist.md), [release notes](release/release-notes-v0.1.0.md) |
@@ -34,7 +34,7 @@ filled-in local configuration.
 | --- | --- | --- |
 | architecture/* | v0.1.0 | Public plaintext architecture; future contracts marked planned |
 | getting-started/* | v0.1.0 | Windows/Python 3.12.10 baseline; offline-friendly |
-| guides/* | v0.1.0 + experimental GT6 | Synthetic tests vs local integration; opt-in skips; source-generation parity contract |
+| guides/* | v0.1.0 + experimental GT6/GT4 | Synthetic tests vs local integration; opt-in skips; source-generation parity contract |
 | reference/* | v0.1.0 format baseline | High-level public format facts; no key/circumvention details |
 | operations/* | v0.1.0 | Public layer is read-only/temporary-copy oriented |
 | contributing/* | v0.1.0 | Asset, provenance, evidence, and licensing policy |

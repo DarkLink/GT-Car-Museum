@@ -1,6 +1,6 @@
 # Vehicle IR v1.0
 
-`Status: v0.1.0 · Applies to: source_gen=gt5 IR bundles (GT6 experimental deviations noted)`
+`Status: v0.1.0 · Applies to: source_gen=gt5 IR bundles (experimental GT6 and GT4 deviations noted)`
 
 The Vehicle IR is the source-to-target contract. v0.1.0 keeps the existing
 v1.0 layout byte-compatible while adding a documented path for future v1.1/v2
@@ -15,6 +15,15 @@ the shared `load_vehicle()` path, and GT5-only fields such as
 experimental until the parity work in
 [source-generation parity](../guides/source-generation-parity.md) is complete;
 see the [GT6 reference](../reference/gt6.md).
+
+**Experimental GT4 bundles.** GT4 uses two distinct bundle formats:
+`gt4-inspection-1` (`modkit ir export --gen gt4`) is a non-admissible source
+inspection archive (`admissible=false`), while `gt4-target-1`
+(`modkit gt4 export`) is an experimental target IR containing `gt4_raw`
+physics, precompiled models/audio, and `brand.json`. Only `gt4-target-1`
+with matching registry allocation and verified file hashes is admitted by
+`vehicle_input.load_vehicle(..., gen="gt4")`. See the
+[GT4 reference](../reference/gt4.md).
 
 ## Directory layout
 

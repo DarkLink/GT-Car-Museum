@@ -5,7 +5,9 @@
 The project direction is **source game → IR → target adapter**. GT7 is the only
 target; GT5 is the reference source implementation; GT6 frontend, IR export,
 and shared target branches are present as an experimental second source.
-GT4 has an experimental source inspection frontend. Read
+GT4 provides experimental source inspection, static MDL4 snapshots, and a
+`gt4-target-1` target-import pilot wired through the shared compile, merge, and
+admission pipeline. Read
 [source-generation parity](source-generation-parity.md) before changing or
 extending a source.
 

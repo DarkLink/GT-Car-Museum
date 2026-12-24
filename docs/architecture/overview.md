@@ -24,7 +24,11 @@ User-controlled local outputs (never committed)
 ```
 
 The target engine layer is intentionally limited to the GT7 public plaintext
-path in v0.1.0. GT4 supports [static model inspection](../reference/gt4.md).
+path in v0.1.0. GT4 provides experimental source inspection, static MDL4
+snapshots, and a `gt4-target-1` target-import pilot wired through the shared
+loader, registry, `compile_gt7` expansion, preview merge, and admission path
+(offline readback only; the legacy `batch` cache remains GT5-centred; see
+[GT4 reference](../reference/gt4.md)).
 GT6 frontend modules, IR export, and
 shared target branches are present as experimental work, but the shared batch/
 compile orchestration is still GT5-centred. Non-GT7 targets are planned only.
@@ -38,10 +42,10 @@ See [GT6 reference](../reference/gt6.md) and
 | Configuration | `modkit/config.py`, `workspace.py`, `paths.py` | Layered config, workspace layout, safe output resolution, plaintext input helpers |
 | Formats | `modkit/formats/gt7/{vfs,vfs_writer,dmsb,mdl4,txs3,dmsb_writer,bc7,catalog}.py` | Plaintext PVFS container, DMSB/GPB, MDL4, TXS3, BC7/swizzle helpers, minimal catalog extraction |
 | GT5 frontend | `modkit/frontends/gt5/*` | PDIPFS/GT.VOL read helpers (external GTToolsSharp), SpecDB, MDL3, CAR5 BE, TXS3, paint, variations, IR export |
-| GT4 frontend (experimental) | `modkit/frontends/gt4/*` | ISO volume copies, extracted tree inventory, SQLite links, CAR4/MDLS/VIF and static assemblies |
+| GT4 frontend (experimental) | `modkit/frontends/gt4/*` | ISO volume copies, extracted tree inventory, SQLite links, CAR4/MDLS/VIF, static assemblies, inspection (`export_ir.py`) and `gt4-target-1` target IR export (`vehicle.py`) |
 | GT6 frontend (experimental) | `modkit/frontends/gt6/*` | PDIPFS wrapper (external GTToolsSharp), read-only SQLite SpecDB, RT04 text, MDL3/body_s streams, texture extraction, IR export |
 | Registry | `modkit/registry/build_registry.py` | Cross-generation allocation ledger and SQLite/JSON summaries |
-| GT7 target | `modkit/targets/gt7/*` | Model/texture/audio compilation, thumbnails, DMSB edits, batch/volume assembly, single/six-car flows, audits |
+| GT7 target | `modkit/targets/gt7/*` | Model/texture/audio compilation, thumbnails, DMSB edits, batch/volume assembly, single/six-car flows, GT4 expansion/wheel compilation (`gt4_expansion.py`, `gt4_vehicle.py`), preview merge (`preview_merge.py`), admission and verification (`admission.py`, `verify_preview.py`), audits |
 | Packs | `modkit/packs.py` | Generic validation/loading of user-supplied local reference packs |
 | Operations | `modkit/overlay.py`, `parity.py`, `doctor.py`, `packs.py`, `generations.py` | Read-only overlay checks, normalization/compare, environment diagnosis, metadata |
 | CLI/tests | `modkit/cli.py`, `modkit/testing.py`, `modkit/tests/*` | `modkit` subcommands and unit/integration split |
@@ -80,7 +84,10 @@ mounting.
 
 **Experimental post-v0.1.0 work**
 
-- GT4 inspection export and loose static GT7 body compilation and readback.
+- GT4 inspection export, static GT7 MDL4 compilation, and the experimental
+  `gt4-target-1` target-import pilot wired through the shared loader, registry,
+  `compile_gt7` expansion, preview merge, and `admission.verify_preview` gates
+  (offline readback and synthetic tests only; in-game verification unconfirmed).
 - GT6 frontend/IR export and GT6 branches in shared target helpers
   (`modkit/frontends/gt6/`, stock rows, lamps, glass/decal routing, split
   cockpit, meter, active wing/suspension, steering/tires). Synthetic tests

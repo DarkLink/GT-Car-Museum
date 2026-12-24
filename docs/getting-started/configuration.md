@@ -32,6 +32,11 @@ the repository root (workspace-derived defaults resolve against
 | `gt5.vol_path` | `GTCM_GT5_VOL` | none | GT5 `GT.VOL` path |
 | `gt5.key_dir` | `GTCM_GT5_KEY_DIR` | none | Directory containing user `key.json`; external GTToolsSharp runs with this as cwd |
 | `gt5.cache_dir` | `GTCM_GT5_CACHE` | compat: `<root>/data/modkit/cache/gt5`; else `<data>/modkit/cache/gt5` | GT5 cache/index files |
+| `gt6.pdipfs_dir` | `GTCM_GT6_PDIPFS` | none | Extracted GT6 PDIPFS directory (experimental) |
+| `gt6.specdb_path` | `GTCM_GT6_SPECDB` | none | User-supplied decrypted GT6 SpecDB SQLite file (experimental) |
+| `gt6.rtext_dir` | `GTCM_GT6_RTEXT_DIR` | none | Extracted plaintext GT6 RT04 directory (experimental) |
+| `gt6.key_dir` | `GTCM_GT6_KEY_DIR` | none | Directory containing user `key.json` for external GTToolsSharp (experimental) |
+| `gt6.cache_dir` | `GTCM_GT6_CACHE` | compat: `<root>/data/modkit/cache/gt6`; else `<data>/modkit/cache/gt6` | GT6 cache directory (experimental) |
 | `gt7.plaintext_archive` | `GTCM_GT7_PLAINTEXT` | none | User-prepared plaintext `PVFS` input (`.pvfs` + `.raw`) |
 | `gt7.game_dir` | `GTCM_GT7_GAME` | none | Read-only game directory for metadata/binding |
 | `gt7.eboot` | `GTCM_GT7_EBOOT` | `<game_dir>/eboot.bin` | Executable path used only for hashing/binding |

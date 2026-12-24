@@ -11,13 +11,19 @@
 - `modkit/formats/gt7/` — plaintext PVFS (`vfs.py`, `vfs_writer.py`), DMSB/GPB
   (`dmsb.py`, `dmsb_writer.py`), MDL4 (`mdl4.py`), TXS3 (`txs3.py`), BC7 and
   swizzle helpers (`bc7.py`), minimal catalog extractor (`catalog.py`).
+- `modkit/frontends/gt4/` — experimental GT4 ISO volume copies, extracted
+  inventory, SQLite SpecDB, CAR4/MDLS/VIF, static assembly, inspection
+  (`export_ir.py`), and `gt4-target-1` target IR export (`vehicle.py`).
 - `modkit/frontends/gt5/` — SpecDB, PDIPFS/GT.VOL reader (external tool calls),
   MDL3, CAR5 BE, TXS3, factory paint, variations, source inventory, IR export.
 - `modkit/frontends/gt6/` — experimental GT6 PDIPFS wrapper, read-only SQLite
   SpecDB, RT04 text, MDL3/body_s streams, texture extraction, IR export.
 - `modkit/registry/build_registry.py` — allocation ledger and SQLite/JSON.
 - `modkit/targets/gt7/` — compile core (`compile_gt7.py`), batch/volume,
-  single/six-car flows, models/materials/audio/thumbnails/logos, audits.
+  single/six-car flows, GT4 expansion and wheel compilation
+  (`gt4_expansion.py`, `gt4_vehicle.py`), preview merge (`preview_merge.py`),
+  generation-neutral admission and readback (`admission.py`,
+  `verify_preview.py`), models/materials/audio/thumbnails/logos, audits.
 - `modkit/packs.py`, `overlay.py`, `parity.py`, `doctor.py`, `generations.py`.
 - `modkit/cli.py`, `testing.py` — dispatcher and test filtering.
 - `scripts/` — hygiene guard/allowlist/install hook, baseline capture,

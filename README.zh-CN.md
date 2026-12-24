@@ -110,7 +110,12 @@ python scripts/check_repo_hygiene.py --all
 python scripts/check_repo_hygiene.py --history
 ```
 
-文档索引：[docs/README.md](docs/README.md)。中文镜像：
+文档索引：[docs/README.md](docs/README.md)。关键参考：
+[跨代 parity](docs/guides/source-generation-parity.md) ·
+[添加源世代](docs/guides/adding-a-source-game.md) ·
+[GT4](docs/reference/gt4.md) · [GT5](docs/reference/gt5.md) ·
+[GT6](docs/reference/gt6.md) · [GT7](docs/reference/gt7.md)。
+中文镜像：
 [安装/快速开始](docs/zh-CN/getting-started/installation.md) ·
 [资产与法律政策](docs/zh-CN/contributing/asset-and-legal-policy.md) ·
 [已知问题](docs/zh-CN/known-issues.md)。许可证全文见 [LICENSE](LICENSE)，贡献规范见

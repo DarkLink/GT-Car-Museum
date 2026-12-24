@@ -10,6 +10,20 @@ commands below remain GT5-centred and do not generically consume GT6 IR yet.
 See [GT6 reference](../reference/gt6.md) and
 [source-generation parity](source-generation-parity.md).
 
+## GT4 (experimental)
+
+GT4 target previews use the shared loader, registry allocation, `compile_gt7`
+expansion, merge, and admission pipeline rather than the legacy GT5-centred
+`batch` object cache:
+
+- `modkit gt4 export` — emit `gt4-target-1` target IR bundles.
+- `modkit registry build --gt4-ir-root <target-ir-root>` — allocate `gt4:` IDs.
+- `modkit gt4 build` — compile a standalone plaintext preview.
+- `modkit merge-previews` — merge named imported vehicles into a base preview.
+- `modkit verify-preview` — read back and verify the resulting preview.
+
+See [GT4 reference](../reference/gt4.md) for required arguments and limits.
+
 ## Verify any preview
 
 `modkit verify-preview <out-dir>` reads back an assembled plaintext GT7 preview
