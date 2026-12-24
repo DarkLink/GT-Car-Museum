@@ -943,7 +943,8 @@ def build_preview(
         if not stock_records:
             base_mo = [r for r in ed_mo.rows if ed_mo.u32(r, 0x00) == base_ch_id][0]
         if source_specs:
-            base_ge = stock_import.transmission(ed_ge, spec['phys']['gear'])
+            base_ge = stock_import.transmission(ed_ge, spec['phys']['gear'],
+                                                gt4_raw=spec['phys'].get('gt4_raw'))
         else:
             base_ge_id = ed_pl.u32(base_pl, 0x2C)
             base_ge = next(r for r in ed_ge.rows if ed_ge.u32(r, 0x00) == base_ge_id)

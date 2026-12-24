@@ -246,7 +246,23 @@ class TestGt4GearTransmission(unittest.TestCase):
                     final_drive_min=5.92, final_drive_max=5.92, final_drive=5.92,
                     auto_set=False, gear_type=0, shift_pattern=None)
 
-    def test_low_speed_car_falls_back_to_native_family(self):
+    def test_gt4_short_fixed_preserves_combustion_type(self):
+        for count in (1, 2):
+            editor = _GearEditor([self._row(4, count, (0, 0, 4)), self._row(0, 3, (0, 0, 0))])
+            gear = dict(self._gear(count), shift_code=[0, 0, 0])
+            raw = dict(geartype=0, Nshift=count, gearflag=0, LowGearPos=0,
+                       ReverseGearPos=0, GearPattern=0)
+            row = transmission(editor, gear, gt4_raw={"parts": {"GEAR": raw}})
+            self.assertEqual(gear["gear_type"], 0)
+            self.assertNotIn("shift_pattern_fallback", gear)
+            self.assertEqual(row[208:220], bytes(12))
+            for key in ("gearflag", "geartype", "Nshift", "GearPattern"):
+                with self.assertRaisesRegex(ValueError, "short gearbox"):
+                    transmission(editor, gear, gt4_raw={"parts": {"GEAR": dict(raw, **{key: 3})}})
+            with self.assertRaisesRegex(ValueError, "unassigned gate"):
+                transmission(_GearEditor(editor.rows[:1]), gear, gt4_raw={"parts": {"GEAR": raw}})
+
+    def test_without_gt4_source_preserves_native_family_fallback(self):
         editor = _GearEditor([self._row(4, 1, (0, 0, 4)),
                               self._row(4, 2, (0, 0, 4)),
                               self._row(0, 4, (1, 0xFFFFFFFF, 1))])

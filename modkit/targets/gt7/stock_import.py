@@ -33,13 +33,28 @@ GT4_TUCKED_TIRE_MATERIAL_BASE = 9400
 GT4_TUCKED_TIRE_MODEL_ID = 23
 GT4_TUCKED_TIRE_MARGIN_MM = 12.0
 GT4_TUCKED_TIRE_WIDTH_DELTA = -0.92
+GT4_NEUTRAL_LIP_MM = 18
 
 
 def gt4_tucked_tire_lip_mm(rim_in: float, diameter_mm: float) -> int:
-    """Return radial lip/bead offset (mm) tucking GT7's procedural tire inside a GT4 tire."""
-    eff_rim_r = min(float(rim_in), 25.0) * 25.4 / 2.0
+    """Return the procedural profile lip, independent of the wheel bead."""
+    if rim_in > 25.0:
+        # The target moves a profile point laterally by -0.8*(lip-18) mm.
+        # Filling the gap to a clamped rim with lip alone produces a tire
+        # several times wider than its section. Keep the neutral profile
+        # inside the next radial control point on explicit-diameter wheels.
+        sidewall = (diameter_mm - 25.0 * 25.4) / 2.0
+        if not 0.92 * sidewall > GT4_NEUTRAL_LIP_MM:
+            raise ValueError('GT4 explicit diameter too small for tire profile')
+        return GT4_NEUTRAL_LIP_MM
+    eff_rim_r = float(rim_in) * 25.4 / 2.0
     outer_r = float(diameter_mm) / 2.0
     return max(0, int(round(outer_r - eff_rim_r - GT4_TUCKED_TIRE_MARGIN_MM)))
+
+
+def gt4_wheel_bead_mm(rim_in: float, diameter_mm: float) -> int:
+    """The clamped profile starts at the wheel's unshifted bead."""
+    return 0 if rim_in > 25.0 else gt4_tucked_tire_lip_mm(rim_in, diameter_mm)
 
 
 def gt4_tucked_tire_ids(rim_in: float, diameter_mm: float) -> tuple[int, int, int]:
@@ -501,6 +516,33 @@ def _class_defaults(row, samples, blocks):
         row[start:end] = counts.most_common(1)[0][0]
 
 
+def _passive_fixed_geometry(raw):
+    """GT4 fixed wheels without rebound limits, stroke camber or stabilizers."""
+    su = raw.get('parts', {}).get('SUSPENSION', {})
+    if raw.get('car', {}).get('NoChangeWheel') != 1:
+        return False
+    if su.get('ActiveSuspensionType') != 0:
+        return False
+    for axle in ('F', 'R'):
+        if any(su.get(k + axle) != 0 for k in
+               ('limr', 'strokecamber', 'stabilizerMIN', 'stabilizerMAX')):
+            return False
+        if (su.get('stabilizer' + axle + 'level') != 1
+                or not su.get('rideheightMIN' + axle)
+                or su['rideheightMIN' + axle] != su.get('rideheightMAX' + axle)):
+            return False
+    return True
+
+
+def _gt4_fixed_bumpstops(su):
+    """Paired margin and touch positions in the two suspension layouts."""
+    values = [su.get(key + axle) for key in ('brmargin', 'brtouch') for axle in 'FR']
+    if (not all(type(v) is int and v >= 0 for v in values)
+            or any(m >= t for m, t in zip(values[:2], values[2:]))):
+        raise ValueError('Invalid GT4 fixed bumpstop positions')
+    return values
+
+
 def chassis_base(editor, spec, native_classes):
     phys = spec['phys']
     if 'gt6_raw' in phys or 'gt4_raw' in phys:
@@ -532,6 +574,12 @@ def chassis_base(editor, spec, native_classes):
         struct.pack_into('<II', row, 24, 4000, int(gt6_ch.get('cartype') or 0))
         editor.set_u32(row, 0x88, int(tire_width_rate or 0))
         editor.set_u32(row, 0xA4, int(gas_capacity or 80))
+        if gen == 'GT4' and _passive_fixed_geometry(raw):
+            # Type zero selects the target's basic suspension path. A class
+            # preset adds unrelated roll/pitch curves and steering axis tilt.
+            # Leave the source steering curve, toe, camber and track alone.
+            row[0x194:0x1cc] = bytes(0x38)
+            spec['gt4_basic_kinematics'] = True
         for offset in (144, 152):
             vals = [editor.f64(r, offset) for r in samples]
             editor.set_f64(row, offset, median(vals) if vals else 0.0)
@@ -673,7 +721,7 @@ def _native_gear_rows(editor, count, gear_type=None):
     return rows
 
 
-def transmission(editor, gear):
+def transmission(editor, gear, *, gt4_raw=None):
     """Build a fresh GEAR row. Ratios, speeds and labels are written by the compiler."""
     if editor.row_size != 304:
         raise ValueError('Unexpected gearbox layout')
@@ -682,11 +730,26 @@ def transmission(editor, gear):
         return row
     count = gear['gear_count']
     source_type = gear.get('gear_type')
+    if gt4_raw is not None and count in (1, 2) and source_type == 0:
+        # GT7 accepts 1..11 ratios independently of transmission type. Type
+        # 4 can select electric range instead of fuel even with a petrol tank.
+        # Only the unassigned selector is resolved for these short gearsets.
+        raw = gt4_raw['parts']['GEAR']
+        gate = [raw.get(k) for k in ('LowGearPos', 'ReverseGearPos', 'GearPattern')]
+        if (raw.get('geartype') != 0 or raw.get('Nshift') != count
+                or raw.get('gearflag') != 0 or gate != [0, 0, 0]
+                or gear.get('shift_code') != gate or gear.get('shift_pattern') is not None):
+            raise ValueError('Unresolved GT4 short gearbox selector')
+        # A zero gate is present on stock GT7 type-0 rows. Do not infer the
+        # drivetrain family from the number of forward ratios.
+        if not any(editor.u32(r, 24) == 8000 and editor.u32(r, 28) == 0
+                   and r[208:220] == bytes(12) for r in editor.rows):
+            raise ValueError('Missing GT7 type-0 unassigned gate')
+        return row
     patterns = Counter(bytes(r[208:220]) for r in _native_gear_rows(editor, count, 0))
     fallback = False
     if not patterns:
-        # GT4's 1- and 2-speed veteran cars (and some automatics) have no
-        # native type-0 manual gate row in GT7. Use the complete native row
+        # Some automatics have no native type-0 gate row. Use the complete native row
         # family with the same gear count, including its type, and record the
         # substitution rather than inventing a gate tuple.
         family = _native_gear_rows(editor, count)
@@ -914,6 +977,10 @@ def suspension_row(editor, phys):
             su_raw = (phys['gt4_raw'].get('parts') or {}).get('SUSPENSION') or {}
             limits = _gt4_limits(editor, category, su_raw)
             phys['gt4_limr'] = limits
+            if _passive_fixed_geometry(phys['gt4_raw']):
+                stops = _gt4_fixed_bumpstops(su_raw)
+                phys['gt4_fixed_bumpstops'] = stops
+                struct.pack_into('<2d', row, 0xf0, *stops[2:])
             su_raw = dict(su_raw, limrF=limits['written'][0], limrR=limits['written'][1])
         for pos, key, scale in (
             (0xe0, 'brmarginF', 1.0),

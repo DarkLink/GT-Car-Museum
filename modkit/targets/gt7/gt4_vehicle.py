@@ -438,7 +438,7 @@ def compile_tier(root: Path, physics: dict, tier: str, runtime: dict, output: Pa
     body, bstats = compile_body_model(runtime[body_suffix], body_glb, body_suffix,
                                       f"{root.name}/{tier}/{body_suffix}", assembly["axles"])
     axles = stock_import.gt4_wheel_specs_from_physics(physics)
-    bead_offset_mm = tuple(float(stock_import.gt4_tucked_tire_lip_mm(r, d)) for r, _, _, d in axles)
+    bead_offset_mm = tuple(float(stock_import.gt4_wheel_bead_mm(r, d)) for r, _, _, d in axles)
     wheel, wstats = compile_wheel_model(runtime[wheel_suffix], rim_glb, tire_glb,
                                         assembly["mounts"], wheel_suffix,
                                         f"{root.name}/{tier}/{wheel_suffix}",

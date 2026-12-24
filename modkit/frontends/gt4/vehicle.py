@@ -252,9 +252,13 @@ def export_target(bundle: Path, source_root: Path, db: Path, label: str, out: Pa
                 "no native GT7 equivalent class is proven")
         if topology == "single_front":
             unresolved.append(
-                "Single front wheel is represented by the GT7 front-left wheel slot at "
-                "zero front track; the front-right wheel slot is intentionally empty "
-                "and front physics uses two co-located contact points (experimental)")
+                "Single front wheel is centered using the front-left wheel slot. "
+                "GT7 still simulates two contacts on a narrow front track and may "
+                "draw both procedural tires. Handling remains experimental.")
+        if physics["gear"]["gear_count"] in (1, 2) and not physics["gear"]["auto_set"]:
+            unresolved.append(
+                "Short fixed gearbox: in-game selector display, fuel gauge and "
+                "owned-car performance calculation require validation")
         if model_axles and any(a["radius"] * 2000 > 1000 for a in model_axles):
             unresolved.append(
                 "GT4 fixed-wheel tire diameter exceeds the 1000 mm native GT7 range "

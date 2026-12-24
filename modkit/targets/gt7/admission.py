@@ -45,6 +45,41 @@ def _require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
+def _verify_gt4_motion(label, spec, chassis, gear):
+    _require(chassis is not None and len(chassis) == 464, f"{label}: missing GT4 chassis")
+    if spec.get("gt4_basic_kinematics"):
+        _require(chassis[0x194:0x1CC] == bytes(0x38), f"{label}: GT4 kinematics readback mismatch")
+    fixed = spec.get("gt4_fixed_short_gear")
+    if fixed:
+        _require(struct.unpack_from("<I", chassis, 0xA4)[0] > 0, f"{label}: empty stock fuel tank")
+        count = fixed["gear_count"]
+        _require(gear is not None and len(gear) == 304 and count in (1, 2)
+                 and struct.unpack_from("<3I", gear, 0x18) == (8000, 0, count)
+                 and gear[0xD0:0xDC] == bytes(12), f"{label}: GT4 short gearbox mismatch")
+        ratios = (*fixed["ratios"], *([0.0] * (11 - count)), fixed["reverse_ratio"],
+                  fixed["final_drive_min"], fixed["final_drive_max"], fixed["final_drive"])
+        _require(struct.unpack_from("<15d", gear, 0x28) == ratios,
+                 f"{label}: GT4 fixed ratios mismatch")
+
+
+def _verify_gt4_tire(label, spec, axle, wheel, material):
+    from modkit.targets.gt7 import stock_import
+    rim, _, width, diameter = spec["stock_axles"][axle]
+    if rim > 25:
+        mode = struct.unpack_from("<I", wheel, 0x34 + 4 * axle)[0]
+        outer = struct.unpack_from("<f", wheel, 0x3C + 4 * axle)[0]
+        size = struct.unpack_from("<3f", wheel, 0x1C + 12 * axle)
+        _require(mode == 1 and math.isclose(outer, diameter, abs_tol=1e-3)
+                 and size == (25.0, 0.0, width), f"{label}: GT4 explicit diameter mismatch")
+    _require(material is not None and len(material) >= 0x2C, f"{label}: missing GT4 tire material")
+    lip, delta = struct.unpack_from("<2f", material, 0x18)
+    expected = stock_import.gt4_tucked_tire_lip_mm(rim, diameter)
+    _require(lip == expected == spec["gt4_tire_lips_mm"][axle]
+             and math.isclose(delta, stock_import.GT4_TUCKED_TIRE_WIDTH_DELTA, abs_tol=1e-6)
+             and all(struct.unpack_from("<I", material, off)[0] == stock_import.GT4_TUCKED_TIRE_MODEL_ID
+                     for off in (4, 16)), f"{label}: GT4 tire profile mismatch")
+
+
 def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any]]) -> dict[str, int]:
     """Verify per-car identity and cross-table links in final GPB/DMSB tables.
 
@@ -73,6 +108,7 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
     pl = tables["PartsList"]
     pcl = tables["PartsCategoryList"]
     gear = _table(editor, "GEAR")
+    chassis = _table(editor, "CHASSIS")
     var = _table(editor, "VARIATION")
     su = _table(editor, "SUSPENSION")
     tk = _table(editor, "TURBINEKIT")
@@ -97,7 +133,8 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
     pl_by_id = _by_id(pl)
     pcl_by_id = _by_id(pcl)
     eng_by_id = _by_id(eng)
-    gear_ids = set() if gear is None else {gear.u32(row, 0) for row in gear.rows}
+    gear_by_id = {} if gear is None else _by_id(gear)
+    chassis_by_id = {} if chassis is None else _by_id(chassis)
     pi_by_label: dict[str, list[Any]] = {}
     for row in pi.rows:
         pi_by_label.setdefault(pi.get_str(row, 0x18), []).append(row)
@@ -112,7 +149,7 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
     tire_by_id = {} if tire is None else _by_id(tire)
     compound_ids = set() if compound is None else {compound.u32(row, 0) for row in compound.rows}
     tire_set_by_id = {} if tire_set is None else _by_id(tire_set)
-    tire_material_ids = set() if tire_material is None else {tire_material.u32(row, 0) for row in tire_material.rows}
+    tire_material_by_id = {} if tire_material is None else _by_id(tire_material)
 
     wing_types: dict[str, int] = {}
     suspension_types: dict[str, int] = {}
@@ -133,7 +170,7 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
         _require(el.u32(erow, 0x14) == ch_id, f"{label}: EngineList chassis mismatch")
         _require(pl.u32(prow, 0x24) == ch_id, f"{label}: PartsList chassis mismatch")
         gear_id = pl.u32(prow, 0x2C)
-        _require(gear is None or gear_id in gear_ids, f"{label}: PartsList->GEAR {gear_id} missing")
+        _require(gear is None or gear_id in gear_by_id, f"{label}: PartsList->GEAR {gear_id} missing")
         _require(epl.u32(crow, 0x48) == ch_id, f"{label}: PartsCategoryList chassis mismatch")
         _require(pl.u32(prow, 0x24) == pcl.u32(crow, 0x48), f"{label}: chassis link mismatch")
         epl_id = pcl.u32(crow, 0x4C)
@@ -143,6 +180,8 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
         _require(epl.u32(epl_row, 0x14) == engine_id, f"{label}: EnginePartsList->ENGINE mismatch")
         _require(epl.u32(epl_row, 0x18) == pl.u32(prow, 0x24), f"{label}: EnginePartsList->chassis mismatch")
         _require(pcl.u32(crow, 0x60) == gear_id, f"{label}: PartsCategoryList gear mismatch")
+        if spec.get("gt4_basic_kinematics") or spec.get("gt4_fixed_short_gear"):
+            _verify_gt4_motion(label, spec, chassis_by_id.get(ch_id), gear_by_id.get(gear_id))
 
         erow_eng = eng_by_id[engine_id]
         if eng.row_size >= 0x12:
@@ -159,8 +198,13 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
         _require(nw.u32(wrow, 0x14) == int(model_code), f"{label}: NormalWHEEL model code mismatch")
         if nw.row_size >= 0x60:
             _require(nw.get_str(wrow, 0x58) == label, f"{label}: NormalWHEEL label +0x58 mismatch")
+        gt4_profile = "gt4_tire_lips_mm" in spec
+        if gt4_profile:
+            _require(tire_set is not None and tire_material is not None and nw.row_size >= 0x70
+                     and len(spec.get("stock_axles") or []) == len(spec["gt4_tire_lips_mm"]) == 2,
+                     f"{label}: incomplete GT4 tire profile")
         if tire_set is not None and nw.row_size >= 0x70:
-            for off in (0x68, 0x6C):
+            for axle, off in enumerate((0x68, 0x6C)):
                 ts_id = nw.u32(wrow, off)
                 _require(ts_id in tire_set_by_id,
                          f"{label}: NormalWHEEL tire_shape +0x{off:X}={ts_id} missing from TIRE_SET")
@@ -168,8 +212,10 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
                     ts_row = tire_set_by_id[ts_id]
                     for moff in (0x20, 0x24, 0x28, 0x2C, 0x30, 0x34):
                         tm_id = tire_set.u32(ts_row, moff)
-                        _require(tm_id == 0 or tm_id in tire_material_ids,
+                        _require(tm_id == 0 or tm_id in tire_material_by_id,
                                  f"{label}: TIRE_SET {ts_id} -> TIRE_MATERIAL {tm_id} missing")
+                        if gt4_profile:
+                            _verify_gt4_tire(label, spec, axle, wrow, tire_material_by_id.get(tm_id) if tm_id else None)
 
         mrow = mi_by_code.get(model_code)
         _require(mrow is not None and mi.u32(mrow, 0x10) == car_id, f"{label}: MODEL_INFO mismatch")
@@ -197,10 +243,11 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
                 _require(pl.u32(prow, 0x20) == int(sid), f"{label}: PartsList steer mismatch")
                 _require(pcl.u32(crow, 0x40) == int(sid), f"{label}: PartsCategoryList steer mismatch")
 
+        if "gt4_limr" in spec or spec.get("gt4_fixed_bumpstops") is not None:
+            _require(su is not None and pl.row_size >= 0x34 and pcl.row_size >= 0x78
+                     and pl.u32(prow, 0x30) != UNSET, f"{label}: missing GT4 suspension")
         if su is not None and pl.row_size >= 0x34 and pcl.row_size >= 0x78:
             sus_id = pl.u32(prow, 0x30)
-            if "gt4_limr" in spec:
-                _require(sus_id != UNSET, f"{label}: missing GT4 suspension")
             if sus_id != UNSET:
                 _require(sus_id in su_by_id, f"{label}: PartsList->SUSPENSION {sus_id} missing")
                 sus_row = su_by_id[sus_id]
@@ -208,6 +255,9 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
                 _require(9000 <= category <= 9004, f"{label}: SUSPENSION category {category} out of range")
                 slot = 0x74 + 4 * (category - 9000)
                 _require(pcl.u32(crow, slot) == sus_id, f"{label}: PartsCategoryList suspension slot mismatch")
+                if spec.get("gt4_fixed_bumpstops") is not None:
+                    actual = list(struct.unpack_from("<4d", sus_row, 0xE0))
+                    _require(actual == spec["gt4_fixed_bumpstops"], f"{label}: GT4 bumpstop readback mismatch")
                 if "gt4_limr" in spec:
                     actual = [su.f64(sus_row, i) for i in (0x100, 0x108)]
                     _require(actual == spec["gt4_limr"]["written"]
@@ -363,21 +413,29 @@ def verify_preview(out: Path | str, *, manifest: Path | str | None = None,
                 _require(tire_mdl._mesh_cnt == 0, f"{path}: custom tire 4LDM must have _mesh_cnt == 0, got {tire_mdl._mesh_cnt}")
         from modkit.targets.gt7.surface_audit import lamps
         from modkit.targets.gt7.cockpit import pose_mismatch
-        from modkit.targets.gt7 import gt4_vehicle
+        from modkit.targets.gt7 import gt4_vehicle, stock_import
         for label, car in (meta.get("cars") or {}).items():
             stats = car.get("race_body") or {}
             if stats.get("light_states") is not None:
                 raw = vfs.read_node(vfs.lookup(car["vfs_dir"] + "/race/body")[2])
                 lamps(gt7_mdl4.parse_mdl4(raw, None), stats, race=True)
             vfs_dir = car.get("vfs_dir")
+            expected_bead = None
+            if "gt4_tire_lips_mm" in car:
+                _require(bool(vfs_dir), f"{label}: missing GT4 wheel directory")
+                expected_bead = tuple(stock_import.gt4_wheel_bead_mm(r, d)
+                                      for r, _, _, d in car["stock_axles"])
             if not vfs_dir:
                 continue
-            if car.get("hq_mode") == "gt4_import" or car.get("gt4_brand"):
+            if expected_bead is not None or car.get("hq_mode") == "gt4_import" or car.get("gt4_brand"):
                 for wsuffix in ("hq/wheel", "race/wheel"):
                     whit = vfs.lookup(vfs_dir + "/" + wsuffix)
                     if whit is None:
+                        _require(expected_bead is None, f"{label}: missing {wsuffix}")
                         continue
                     bead = gt4_vehicle.read_wheel_bead_offset(vfs.read_node(whit[2]))
+                    _require(expected_bead is None or bead == expected_bead,
+                             f"{label}: {wsuffix} beadOffset mismatch: {bead}")
                     _require(all(math.isfinite(v) and 0.0 <= v <= 500.0 for v in bead),
                              f"{label}: {wsuffix} beadOffset out of range: {bead}")
             cabin_hit = vfs.lookup(vfs_dir + "/interior")

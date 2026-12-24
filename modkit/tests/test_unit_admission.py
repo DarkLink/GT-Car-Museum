@@ -86,12 +86,65 @@ CARS = {
 
 
 class TestAdmissionGraph(unittest.TestCase):
+    def test_installed_fixed_gear_and_kinematics(self):
+        tables = valid_tables()
+        fixed = dict(gear_count=1, ratios=[1.5], reverse_ratio=3.0, final_drive_min=5.0,
+                     final_drive_max=5.0, final_drive=5.0)
+        cars = {k: dict(v, gt4_fixed_short_gear=fixed, gt4_basic_kinematics=True) for k, v in CARS.items()}
+        gear, ch = (tables[t].rows[0] for t in ("GEAR", "CHASSIS"))
+        struct.pack_into("<3I", gear, 0x18, 8000, 0, 1)
+        struct.pack_into("<d", gear, 0x28, 1.5)
+        struct.pack_into("<4d", gear, 0x80, 3, 5, 5, 5)
+        struct.pack_into("<I", ch, 0xA4, 80)
+        admission.verify_car_links(tables.__getitem__, cars)
+        for target, off, why in ((gear, 0x1C, "short gearbox"), (gear, 0xD8, "short gearbox"),
+                                 (gear, 0x20, "short gearbox"), (gear, 0x28, "fixed ratios"),
+                                 (ch, 0x194, "kinematics"), (ch, 0x1A8, "kinematics"),
+                                 (ch, 0xA4, "fuel tank")):
+            before = target[off]
+            target[off] = 0 if before else 4
+            with self.assertRaisesRegex(ValueError, why):
+                admission.verify_car_links(tables.__getitem__, cars)
+            target[off] = before
+
+    def test_installed_explicit_profile_checks_both_axles_and_all_compounds(self):
+        tables = valid_tables()
+        cars = {k: dict(v, gt4_tire_lips_mm=[18, 18], stock_axles=[[30, 40, 50, 802]] * 2)
+                for k, v in CARS.items()}
+        tables["NormalWHEEL"] = _table("NormalWHEEL", 616, [{
+            0: 800, 8: "test_car__gt6", 0x10: 19001, 0x14: 96000001, 0x58: "test_car__gt6",
+            0x34: 1, 0x38: 1, 0x68: 958, 0x6C: 958,
+        }])
+        tables["TIRE_SET"] = _table("TIRE_SET", 64, [{0: 958, **{o: 9418 for o in range(32, 56, 4)}}])
+        tables["TIRE_MATERIAL"] = _table("TIRE_MATERIAL", 96, [{0: 9418, 4: 23, 16: 23}])
+        wheel, ts, tm = (tables[t].rows[0] for t in ("NormalWHEEL", "TIRE_SET", "TIRE_MATERIAL"))
+        struct.pack_into("<6f", wheel, 0x1C, 25, 0, 50, 25, 0, 50)
+        struct.pack_into("<2f", wheel, 0x3C, 802, 802)
+        struct.pack_into("<2f", tm, 0x18, 18, -0.92)
+        admission.verify_car_links(tables.__getitem__, cars)
+        for target, off, fmt, value in ((wheel, 0x38, "I", 0), (wheel, 0x3C, "f", 635),
+                                        (tm, 0x18, "f", 231), (tm, 0x1C, "f", -1),
+                                        (tm, 0x10, "I", 0), (ts, 0x34, "I", 0)):
+            original = target[off:off+4]
+            struct.pack_into("<" + fmt, target, off, value)
+            with self.assertRaisesRegex(ValueError, "GT4"):
+                admission.verify_car_links(tables.__getitem__, cars)
+            target[off:off+4] = original
+
     def test_installed_limits_readback(self):
         tables = valid_tables()
         cars = {k: dict(v, gt4_limr={"written": [18, 24]}) for k, v in CARS.items()}
         row = tables["SUSPENSION"].rows[0]
         struct.pack_into("<2d", row, 0x100, 18, 24)
+        stops = [45, 50, 78, 82]
+        for spec in cars.values():
+            spec["gt4_fixed_bumpstops"] = stops
+        struct.pack_into("<4d", row, 0xE0, *stops)
         admission.verify_car_links(tables.__getitem__, cars)
+        struct.pack_into("<d", row, 0xF8, 99)
+        with self.assertRaisesRegex(ValueError, "bumpstop readback"):
+            admission.verify_car_links(tables.__getitem__, cars)
+        struct.pack_into("<d", row, 0xF8, stops[-1])
         for front, rear in ((0, 24), (18, 25), (24, 18)):
             struct.pack_into("<2d", row, 0x100, front, rear)
             with self.assertRaisesRegex(ValueError, "limr readback"):

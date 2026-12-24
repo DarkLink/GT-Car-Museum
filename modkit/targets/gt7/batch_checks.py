@@ -19,7 +19,7 @@ from modkit.frontends.gt5 import export_ir
 def check(ed, classes, label, phys):
     stock.vehicle_type(ed['CarType'], phys)
     stock.combustion_engine(ed['ENGINE'], phys['engine'])
-    stock.transmission(ed['GEAR'], phys['gear'])
+    stock.transmission(ed['GEAR'], phys['gear'], gt4_raw=phys.get('gt4_raw'))
     su = stock.suspension_row(ed['SUSPENSION'], phys)
     gt._apply_gt5_springs(label, phys['suspension'], su)
     gt._apply_gt5_dampers(label, phys['suspension'], su)

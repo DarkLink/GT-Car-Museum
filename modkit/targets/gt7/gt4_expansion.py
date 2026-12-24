@@ -464,6 +464,10 @@ class Gt4TargetExpansion(six_car.Expansion):
             (f'{directory}/thumbnail/73_00.img', thumb_73),
         ])
         man_models = manifest['models']
+        gear = spec['phys']['gear']
+        source_gear = spec['phys']['gt4_raw']['parts']['GEAR']
+        short_fixed = (source_gear.get('geartype') == 0 and source_gear.get('Nshift') in (1, 2)
+                       and not gear['auto_set'])
         reports[label] = {
             'car_id': spec['car_id'], 'model_code': mc, 'vfs_dir': directory,
             'hq_mode': 'gt4_import',
@@ -486,6 +490,10 @@ class Gt4TargetExpansion(six_car.Expansion):
             'gt4_brand': spec.get('gt4_brand'),
             'gt4_topology': manifest.get('topology'),
             'gt4_limr': spec['phys']['gt4_limr'],
+            'gt4_basic_kinematics': spec.get('gt4_basic_kinematics', False),
+            'gt4_fixed_bumpstops': spec['phys'].get('gt4_fixed_bumpstops'),
+            'gt4_fixed_short_gear': gear if short_fixed else None,
+            'gt4_tire_lips_mm': spec['gt4_tire_lips_mm'],
             'gt4_vehicle_category': spec['phys'].get('vehicle_category'),
             'gt4_shift_fallback': spec['phys']['gear'].get('shift_pattern_fallback'),
             'gt4_unresolved': manifest.get('unresolved', []),

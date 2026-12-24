@@ -153,20 +153,23 @@ The target pilot currently translates:
   (`unclipped_black_alpha_mask`) and duplicate coplanar multi-pass packets
   (`duplicate_multipass`, >=90% 1 mm quantized centroid overlap). The wheel
   atlas merges the source rim and tire textures per corner. A single-front
-  source car shifts `corner 0` local X by `+0.060 m` to offset the target
-  `120.0 mm` physics front tread and keep the visual front wheel centered at
-  world `X = 0.000 m`. This is a target-layout adaptation, not a native GT7
-  three-wheeler contract.
+  source car shifts `corner 0` local X by `+0.010 m` to compensate for the
+  front-left mount on a `20 mm` physics track. GT7 still simulates two
+  front contacts and may draw two procedural tires when steering.
 - Fixed-wheel GT4 cars store whole-inch rim codes below 50. The two 1886
   carriages use 34/45 inch (883.6/1173.0 mm overall) and 26/41 inch
   (740.4/1121.4 mm). Their float dimensions are preserved even when the rear
-  diameter exceeds the 1000 mm native GT7 range; `NormalWHEEL` clamps the
-  >25.5" `uint8` diameter bytes (`+0x28/+0x29`, 0.1" units) to `250` (`25.0"`)
-  with `flag=1` preserving the full float diameter, and sets `tire_shape`
-  (`+0x68/+0x6C`) to `(0, 0)` for `gt4_raw` cars so GT7 does not overlay
-  `/tire/hq` rubber over GT4 complete wheel meshes (GT5/GT6 remain `(24, 24)`).
-  `manifest.json` records the axles and an unresolved warning instead of
-  clamping the source wheel.
+  diameter exceeds the 1000 mm native GT7 range. For rims over 25 inches,
+  `NormalWHEEL` uses a 25-inch target rim and the original section width.
+  Flags at `+0x34/+0x38` select explicit outer diameters at `+0x3c/+0x40`.
+  GT4 wheel meshes include rubber. Both tire shape links must still resolve
+  to a native tire material for the target wheel assembly to load.
+  Procedural lip changes radius and lateral position together. On clamped
+  rims a lip of 18 mm cancels the lateral term `-0.8 * (lip - 18)` and
+  the wheel `beadOffset` stays zero. This leaves an artificial inner
+  sidewall. Ordinary GT4 wheels retain the existing inset calculation.
+  Admission checks both model tiers, the axle sizes and all six material
+  links per tire set. GT5/GT6 keep their stock tire shapes.
 - CAR5 `info` bounds, axle Z, tire diameter, steering pose and the 25 GT4
   camera mounts. Mounts 0–24 map to the same indices; slot 2 reuses the chase
   mount, and slots 26–29/33 are derived for cockpit/rear/mirror views because
@@ -198,27 +201,27 @@ native tire mapping (`gt4_cm` → `COMFORT_02_MEDIUM`, `gt4_st` →
 wheels/engine/chassis/gearbox rows. GT4 categories 0/1/2 map to GT7
 road/race/tuned classes; category 100 (special/classic/novelty, including the
 1886 carriages) maps to road class with an explicit `vehicle_category`
-fallback audit. A GT4 gear gate code is not a GT7 shift-pattern triplet; the
-pilot uses the most common native pattern for the gear count and records the
-unmapped source code. If no native type-0 pattern exists for a 1- or 2-speed
-car, it uses the complete native row family with the same count, including
-its type and pattern (Daimler 2-speed and Benz 1-speed use the type-4
-`(0,0,4)` family), and records `shift_pattern_fallback`. Narrow veteran-car
+fallback audit. Source gate codes remain archived. Fixed type-0 gearboxes
+with one or two forward ratios and all selector fields zero preserve
+type 0 with an unassigned gate. An explicit selector on that source form
+requires further mapping. Matching only the ratio count could select
+type 4 and change the fuel readout path. Both gauge behavior and the
+in-game gear indicator still require a road test. Other gearboxes retain
+the shared pattern selection rules. Narrow veteran-car
 tires with no native width candidate use `section_mm / 25.4` inches and record
 `wheel_width_fallbacks`.
 
 Target performance calibration is still an offline estimate. Source
 `physics.json` retains `tread_front_mm = 0` for single-front cars, while
-`effective_tread_front_mm()` writes `SINGLE_FRONT_PHYSICS_TREAD_MM = 120.0`
-into `CHASSIS +0x0E0` and `MODEL_INFO +0x90` (paired with the `+0.060 m`
-`WheelAtlas` `corner 0` offset above). Passive fixed suspension emits zero
-anti-roll bar values. For vehicles below the ~700 kg road-car training range,
-the estimated unsprung mass is capped at 35% of corner mass (or 15% for
-lightweight single-front carriages with `corner_mass < 100 kg`, alongside front
-bumpstop alignment `brmarg >= 80.0`, `brtouch <= 112.0`) and recorded in
-`unsprung_mass_clamps`; very slow cars use a relaxed response sanity floor.
-The resulting PP values for the 1886 carriages are estimates only and must not
-be treated as verified.
+`effective_tread_front_mm()` writes `20.0 mm` into `CHASSIS +0x0E0` and
+`MODEL_INFO +0x90`. The unsprung mass estimate has a shared upper bound of
+35% of the simulated corner mass. Fixed-wheel cars with passive suspension,
+fixed ride height, no stroke camber, zero stabilizers and paired zero
+`limr` use basic target kinematics without a class caster or kingpin preset.
+They preserve both source `brmargin` and `brtouch` pairs. Zero rebound
+limits still use positive target class lower bounds experimentally.
+The fitted shop PP is limited by the training range. Garage recalculation
+and stability of the four-contact approximation remain unverified.
 
 The public GT4 target pipeline is now wired through the shared loader,
 registry, compiler hooks and admission:
@@ -251,7 +254,7 @@ Unresolved for the pilot: body lamp channels and brake-light switching remain
 static, there is no source cockpit interior or meter, PP/driving values are
 offline estimates (especially for the 1886 carriages), single-front target
 slot/front-track mapping and fixed-wheel diameters above 1000 mm are
-experimental, category-100 and low-gear fallbacks are unproven in-game,
+experimental, category-100 and short gearbox handling are unproven in-game,
 source gear codes and 4WD `type4WD` values are not fully mapped. The legacy
 `batch` object-cache command remains GT5-centred; the public GT4 target flow
 uses `gt4 build` + `merge-previews` with the shared compile/admission gates.

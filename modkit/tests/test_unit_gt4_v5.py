@@ -87,14 +87,16 @@ class TestGt4V5Fixes(unittest.TestCase):
         # Isuzu 14" / 586.6 mm, Daimler 34"/45" clamped 25" / 883.6 & 1173.0 mm, Benz 26"/41" clamped 25" / 740.4 & 1121.4 mm
         self.assertEqual(stock_import.gt4_tucked_tire_lip_mm(14.0, 586.6), 104)
         self.assertEqual(stock_import.gt4_tucked_tire_ids(14.0, 586.6), (104, 1044, 9504))
-        self.assertEqual(stock_import.gt4_tucked_tire_lip_mm(34.0, 883.6), 112)
-        self.assertEqual(stock_import.gt4_tucked_tire_ids(34.0, 883.6), (112, 1052, 9512))
-        self.assertEqual(stock_import.gt4_tucked_tire_lip_mm(45.0, 1173.0), 257)
-        self.assertEqual(stock_import.gt4_tucked_tire_ids(45.0, 1173.0), (257, 1197, 9657))
-        self.assertEqual(stock_import.gt4_tucked_tire_lip_mm(26.0, 740.4), 41)
-        self.assertEqual(stock_import.gt4_tucked_tire_ids(26.0, 740.4), (41, 981, 9441))
-        self.assertEqual(stock_import.gt4_tucked_tire_lip_mm(41.0, 1121.4), 231)
-        self.assertEqual(stock_import.gt4_tucked_tire_ids(41.0, 1121.4), (231, 1171, 9631))
+        self.assertEqual(stock_import.gt4_wheel_bead_mm(14.0, 586.6), 104)
+        for rim, diameter in ((34, 883.6), (45, 1173.0), (26, 740.4), (41, 1121.4)):
+            lip, ts, tm = stock_import.gt4_tucked_tire_ids(rim, diameter)
+            self.assertEqual((lip, ts, tm), (18, 958, 9418))
+            bead = stock_import.gt4_wheel_bead_mm(rim, diameter)
+            self.assertEqual(bead, 0)
+            offsets = [5 + bead, 0.7 * lip, lip - 1, lip, 0.92 * (diameter - 635) / 2]
+            self.assertTrue(all(a < b for a, b in zip(offsets, offsets[1:])))
+        with self.assertRaisesRegex(ValueError, "too small"):
+            stock_import.gt4_tucked_tire_lip_mm(26, 670)
 
     def test_make_wheel_sets_tucked_tire_set_only_for_gt4(self):
         ed = _table("NormalWHEEL", 616, [{0: 1, 8: "dummy"}])
@@ -223,6 +225,30 @@ class TestGt4V5Fixes(unittest.TestCase):
             self.assertEqual(neg_skip, 5)
             self.assertEqual(pos_skip, 0)
 
+    def test_fixed_geometry_requires_passive_source_on_both_axles(self):
+        ch = _table("CHASSIS", 464, [{0: i, 16: "road", 24: 4000, 0x194: 25} for i in (1, 2)])
+        for row in ch.rows:
+            ch.set_f64(row, 0x1A8, 10.0)
+        su = {"ActiveSuspensionType": 0}
+        for axle in "FR":
+            for name in ("limr", "strokecamber", "stabilizerMIN", "stabilizerMAX"):
+                su[name + axle] = 0
+            su["stabilizer" + axle + "level"] = 1
+            su["rideheightMIN" + axle] = su["rideheightMAX" + axle] = 200
+        for changes in ({}, {"strokecamberR": 1}, {"ActiveSuspensionType": 1},
+                        {"rideheightMAXF": 220}, {"limrF": None}, {"stabilizerRlevel": 2}):
+            raw = {"car": {"NoChangeWheel": 1}, "parts": {"SUSPENSION": dict(su, **changes)}}
+            spec = {"phys": {"gt4_raw": raw}}
+            row = stock_import.chassis_base(ch, spec, {0: {"road"}})
+            self.assertEqual(spec.get("gt4_basic_kinematics", False), not changes)
+            self.assertEqual(ch.u32(row, 0x194), 25 if changes else 0)
+            self.assertEqual(ch.f64(row, 0x1A8), 10.0 if changes else 0)
+        raw["car"]["NoChangeWheel"] = 0
+        raw["parts"]["SUSPENSION"] = su
+        self.assertFalse(stock_import._passive_fixed_geometry(raw))
+        row = stock_import.chassis_base(ch, {"phys": {"gt6_raw": {}}}, {0: {"road"}})
+        self.assertEqual(ch.u32(row, 0x194), 25)
+
     def test_effective_tread_front_and_single_front_calibration(self):
         ch_single = {
             "topology": "single_front", "length_mm": 2700, "height_mm": 1450,
@@ -282,11 +308,22 @@ class TestGt4V5Fixes(unittest.TestCase):
             },
         }
         res = performance._calibrate("single_front", phys, rows, labels, features)
-        self.assertAlmostEqual(su.f64(su.rows[-1], 0x2C8), round(265.0 * 0.40 / 2 * 0.15, 3), places=3)
-        self.assertAlmostEqual(su.f64(su.rows[-1], 0x2D0), round(265.0 * 0.60 / 2 * 0.15, 3), places=3)
-        self.assertEqual(su.f64(su.rows[-1], 0xE0), 80.0)
-        self.assertEqual(su.f64(su.rows[-1], 0xF0), 112.0)
-        self.assertIn("bumpstop_adjusted", res["front"])
+        self.assertAlmostEqual(su.f64(su.rows[-1], 0x2C8), 265.0 * 0.40 / 2 * 0.35, places=3)
+        self.assertAlmostEqual(su.f64(su.rows[-1], 0x2D0), 265.0 * 0.60 / 2 * 0.35, places=3)
+        self.assertEqual(su.f64(su.rows[-1], 0xE0), 73.0)
+        self.assertEqual(su.f64(su.rows[-1], 0xF0), 120.0)
+        self.assertNotIn("bumpstop_adjusted", res["front"])
+
+        raw = dict(brmarginF=73, brmarginR=70, brtouchF=110, brtouchR=105)
+        stops = stock_import._gt4_fixed_bumpstops(raw)
+        self.assertEqual(stops, [73, 70, 110, 105])
+        for changes in ({"brtouchR": None}, {"brtouchF": 73}, {"brmarginR": -1}):
+            with self.assertRaisesRegex(ValueError, "bumpstop"):
+                stock_import._gt4_fixed_bumpstops(dict(raw, **changes))
+        struct.pack_into("<4d", su.rows[-1], 0xE0, *stops)
+        phys["gt4_fixed_bumpstops"] = stops
+        performance._calibrate("single_front", phys, rows, labels, features)
+        self.assertEqual(list(struct.unpack_from("<4d", su.rows[-1], 0xE0)), stops)
 
 
 if __name__ == "__main__":
