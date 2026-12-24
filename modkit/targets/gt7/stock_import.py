@@ -34,22 +34,37 @@ GT4_TUCKED_TIRE_MODEL_ID = 23
 GT4_TUCKED_TIRE_MARGIN_MM = 12.0
 GT4_TUCKED_TIRE_WIDTH_DELTA = -0.92
 GT4_NEUTRAL_LIP_MM = 18
+# GT7's procedural tire uses a byte-sized rim radius (max 25.5 in). GT4's
+# 26-45 in spoked wheels cannot express their true rim there, so the clamped
+# 25 in rim leaves a 124-300 mm procedural sidewall covering the source wheel.
+# Keep NormalWHEEL and physics untouched; collapse the render-only profile
+# (sidewall/shoulder fractions near zero) so the procedural ring shrinks from
+# 45% of the wheel radius to a ~5 mm-tall hoop at the 25 in bead radius.
+# Small positive values avoid 0/0 in the target's slope/arc-length builder.
+GT4_CLAMPED_TIRE_RIM_IN = 25.0
+GT4_COLLAPSED_TIRE_BEAD_MM = 3
+GT4_COLLAPSED_TIRE_SHAPE = (0.02, 0.80, 0.02, 0.56, 0.0, 0.722, 0.277)
+GT4_TIRE_MATERIAL_DONOR_FAMILY = 27  # native row 125 +0x04 (model id is +0x10=23)
 
 
 def gt4_tucked_tire_lip_mm(rim_in: float, diameter_mm: float) -> int:
     """Return the procedural profile lip, independent of the wheel bead."""
     if rim_in > 25.0:
-        # The target moves a profile point laterally by -0.8*(lip-18) mm.
-        # Filling the gap to a clamped rim with lip alone produces a tire
-        # several times wider than its section. Keep the neutral profile
-        # inside the next radial control point on explicit-diameter wheels.
-        sidewall = (diameter_mm - 25.0 * 25.4) / 2.0
-        if not 0.92 * sidewall > GT4_NEUTRAL_LIP_MM:
-            raise ValueError('GT4 explicit diameter too small for tire profile')
-        return GT4_NEUTRAL_LIP_MM
+        # Collapsed profile: 3 mm bead height; see gt4_tire_profile().
+        return GT4_COLLAPSED_TIRE_BEAD_MM
     eff_rim_r = float(rim_in) * 25.4 / 2.0
     outer_r = float(diameter_mm) / 2.0
     return max(0, int(round(outer_r - eff_rim_r - GT4_TUCKED_TIRE_MARGIN_MM)))
+
+
+def gt4_tire_profile(rim_in: float, diameter_mm: float) -> tuple[float, ...]:
+    """Return the nine TIRE_MATERIAL floats at +0x18 for one GT4 axle."""
+    lip = gt4_tucked_tire_lip_mm(rim_in, diameter_mm)
+    if rim_in > 25.0:
+        return (float(lip), GT4_TUCKED_TIRE_WIDTH_DELTA) + GT4_COLLAPSED_TIRE_SHAPE
+    # Native row-125 residual fields are kept for the tucked (<=25 in) path.
+    return (float(lip), GT4_TUCKED_TIRE_WIDTH_DELTA,
+            0.92, 0.80, 0.85, 0.56, 0.0, 0.722, 0.277)
 
 
 def gt4_wheel_bead_mm(rim_in: float, diameter_mm: float) -> int:
@@ -310,19 +325,21 @@ def make_wheel(editor, spec, widths):
     written_axles = []
     for i, (rim, aspect, width, diameter) in enumerate(axles):
         if rim > 25.0:
-            # GT7's loader truncates rim_in * 10 to uint8_t (mod 256) when flag
-            # bit 0 at +0x34/+0x38 is 0. Enable explicit outer diameter in mm
-            # (matching native flag=1 rows) and clamp stored rim inches to 25.0
-            # with aspect 0.0 so the internal sidewall stays physical.
+            # GT7's procedural tire derives its rim radius from a uint8
+            # (rim_in * 10 mod 256). Clamp to the native 25 in maximum and
+            # use flag=1 explicit outer diameter; the matching TIRE_MATERIAL
+            # profile is collapsed so the procedural ring is thin and stays
+            # inside the source wheel hub/spokes.
             editor.set_u32(row, 0x34 + 4 * i, 1)
             struct.pack_into('<f', row, 0x3C + 4 * i, float(diameter))
             spec.setdefault('wheel_rim_clamps', []).append({
                 'axle': i,
                 'source_rim_in': rim,
-                'written_rim_in': 25.0,
+                'written_rim_in': GT4_CLAMPED_TIRE_RIM_IN,
+                'procedural_tire': 'collapsed_profile',
                 'explicit_diameter_mm': diameter,
             })
-            written_axles.append((25.0, 0.0, width, diameter))
+            written_axles.append((GT4_CLAMPED_TIRE_RIM_IN, 0.0, width, diameter))
         else:
             written_axles.append((rim, aspect, width, diameter))
     write_wheel_sizes(row, written_axles)
@@ -340,8 +357,11 @@ def make_wheel(editor, spec, widths):
         spec['tire_shape_ids'] = [24, 24]
     for i, (rim, aspect, width, diameter) in enumerate(written_axles):
         k = i * 4
+        # Keep auxiliary fitment/rim fields at the clamped native value; only
+        # the primary float rim (and the procedural profile) is collapsed.
+        aux_rim = float(min(axles[i][0], 25.0)) if axles[i][0] > 25.0 else float(rim)
         for off in (0x44, 0x4C):
-            editor.set_u32(row, off + k, int(rim))
+            editor.set_u32(row, off + k, int(aux_rim))
         rim_width = widths.get(width)
         if rim_width is None:
             # Narrow veteran-car tires (50 mm section) have no native GT7
@@ -355,7 +375,7 @@ def make_wheel(editor, spec, widths):
             struct.pack_into('<f', row, off + k, rim_width)
         for off in (0x1E0, 0x218):
             editor.set_u32(row, off + k, 1)
-            struct.pack_into('<f', row, off + 8 + k, rim)
+            struct.pack_into('<f', row, off + 8 + k, aux_rim)
             struct.pack_into('<f', row, off + 16 + k, width)
             struct.pack_into('<f', row, off + 32 + k, diameter)
         editor.set_str(row, 0x1B0 + i * 8, '')
@@ -391,6 +411,7 @@ def ensure_tucked_tire_rows(open_ed, save_ed, lip_offsets_mm) -> list[dict]:
     if base_tm[0x5D] != 0 or base_tm[0x5E] != 0:
         raise ValueError('Native TIRE_MATERIAL row 125 has unexpected format flags')
     tm_by_id = {tm.u32(r, 0): r for r in tm.rows}
+    donor_family = tm.u32(base_tm, 0x04)  # 27 for native row 125; not the model id
     for lip in lips:
         tm_id = GT4_TUCKED_TIRE_MATERIAL_BASE + lip
         tm_row = tm_by_id.get(tm_id)
@@ -399,12 +420,19 @@ def ensure_tucked_tire_rows(open_ed, save_ed, lip_offsets_mm) -> list[dict]:
             tm.set_u32(tm_row, 0x00, tm_id)
             tm.rows.append(tm_row)
             tm_by_id[tm_id] = tm_row
-        tm.set_u32(tm_row, 0x04, GT4_TUCKED_TIRE_MODEL_ID)
+        tm.set_u32(tm_row, 0x04, donor_family)
         tm.set_u32(tm_row, 0x10, GT4_TUCKED_TIRE_MODEL_ID)
-        struct.pack_into(
-            '<5f', tm_row, 0x18,
-            float(lip), GT4_TUCKED_TIRE_WIDTH_DELTA, 0.92, 0.80, 0.85,
-        )
+        if lip == GT4_COLLAPSED_TIRE_BEAD_MM:
+            struct.pack_into(
+                '<9f', tm_row, 0x18,
+                float(lip), GT4_TUCKED_TIRE_WIDTH_DELTA, *GT4_COLLAPSED_TIRE_SHAPE,
+            )
+        else:
+            struct.pack_into(
+                '<9f', tm_row, 0x18,
+                float(lip), GT4_TUCKED_TIRE_WIDTH_DELTA,
+                0.92, 0.80, 0.85, 0.56, 0.0, 0.722, 0.277,
+            )
     tm.rows.sort(key=lambda r: tm.u32(r, 0))
     save_ed(tm)
 
@@ -423,7 +451,9 @@ def ensure_tucked_tire_rows(open_ed, save_ed, lip_offsets_mm) -> list[dict]:
             ts.set_u32(ts_row, 0x00, ts_id)
             ts.rows.append(ts_row)
             ts_by_id[ts_id] = ts_row
-        ts.set_str(ts_row, 0x08, f'gt4_tucked_tire_{lip}')
+        ts.set_str(ts_row, 0x08,
+                   'gt4_collapsed_tire' if lip == GT4_COLLAPSED_TIRE_BEAD_MM
+                   else f'gt4_tucked_tire_{lip}')
         for off in (0x20, 0x24, 0x28, 0x2C, 0x30, 0x34):
             ts.set_u32(ts_row, off, tm_id)
         results.append({
@@ -431,6 +461,7 @@ def ensure_tucked_tire_rows(open_ed, save_ed, lip_offsets_mm) -> list[dict]:
             'tire_set_id': ts_id,
             'tire_material_id': tm_id,
             'model_id': GT4_TUCKED_TIRE_MODEL_ID,
+            'profile': 'collapsed_profile' if lip == GT4_COLLAPSED_TIRE_BEAD_MM else 'tucked',
         })
     ts.rows.sort(key=lambda r: ts.u32(r, 0))
     save_ed(ts)
@@ -516,6 +547,12 @@ def _class_defaults(row, samples, blocks):
         row[start:end] = counts.most_common(1)[0][0]
 
 
+# Native type-0 kinematics preset: zero type/geometry fields but a non-zero
+# steering-axis caster at +0x1AC (kart 2.71875 deg). Native rows never carry
+# zero caster; V8 zeroed the whole block and left the front axle unstable.
+GT4_BASIC_KINEMATICS = bytes(0x18) + struct.pack('<f', 2.71875) + bytes(0x1c)
+
+
 def _passive_fixed_geometry(raw):
     """GT4 fixed wheels without rebound limits, stroke camber or stabilizers."""
     su = raw.get('parts', {}).get('SUSPENSION', {})
@@ -576,9 +613,10 @@ def chassis_base(editor, spec, native_classes):
         editor.set_u32(row, 0xA4, int(gas_capacity or 80))
         if gen == 'GT4' and _passive_fixed_geometry(raw):
             # Type zero selects the target's basic suspension path. A class
-            # preset adds unrelated roll/pitch curves and steering axis tilt.
-            # Leave the source steering curve, toe, camber and track alone.
-            row[0x194:0x1cc] = bytes(0x38)
+            # preset adds unrelated roll/pitch curves, so use the native kart
+            # preset that keeps non-zero caster (2.71875 deg) and zero roll
+            # geometry instead of an all-zero block.
+            row[0x194:0x1cc] = GT4_BASIC_KINEMATICS
             spec['gt4_basic_kinematics'] = True
         for offset in (144, 152):
             vals = [editor.f64(r, offset) for r in samples]
@@ -940,10 +978,13 @@ def _stock_mode(editor, category, read):
 
 
 def _gt4_limits(editor, category, raw):
-    """Project paired fixed-suspension zeros to the nearest observed GT7 bounds.
+    """Project paired fixed-suspension zeros to the observed native median.
 
-    Experimental compatibility policy. Zero semantics in the source are unknown.
-    Never use a previously imported row as a target reference.
+    Experimental compatibility policy. GT4 zero more plausibly means
+    unspecified/unlimited than the minimum native rebound limit (20 mm, used
+    only by the kart). Using the native median removes the out-of-envelope
+    rebound stop that chatters the single-front axle. Never use a previously
+    imported row as a target reference.
     """
     source = [raw.get(k) for k in ('limrF', 'limrR')]
     if not all(type(x) is int and 0 <= x <= 255 for x in source):
@@ -955,8 +996,15 @@ def _gt4_limits(editor, category, raw):
     pairs = [struct.unpack_from('<2d', r, 0x100) for r in _factory_rows(editor, category)]
     if len(pairs) < 20 or not all(0 < n < float('inf') for pair in pairs for n in pair):
         raise ValueError('Cannot establish positive GT7 limr bounds')
-    return dict(source=source, written=list(map(min, zip(*pairs))),
-                policy='experimental_factory_lower_bounds', samples=len(pairs))
+    columns = list(zip(*pairs))
+    medians = []
+    for values in columns:
+        ordered = sorted(values)
+        mid = len(ordered) // 2
+        medians.append(ordered[mid] if len(ordered) % 2
+                       else (ordered[mid - 1] + ordered[mid]) / 2.0)
+    return dict(source=source, written=medians,
+                policy='experimental_native_median', samples=len(pairs))
 
 
 def suspension_row(editor, phys):

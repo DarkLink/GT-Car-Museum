@@ -243,9 +243,9 @@ def _running_sound(control, streams, bank, engine, exhaust):
         struct.pack_into('<I', buf, link, len(buf) - link)
         struct.pack_into('<II', meta, track+32, len(buf)+4, len(snd))
         meta[entry:entry+8] = meta[track+32:track+40]
-        # Avoid summing the same recording at full level on overlapping buses.
-        gain = struct.unpack_from('<f', meta, track+28)[0]
-        struct.pack_into('<f', meta, track+28, min(1.0, gain) * (0.3, 0.8, 0.7, 0.7, 0.65, 0.25, 0.3)[role])
+        # Keep the template's authored per-track gain. The previous role-based
+        # attenuation cut the exterior induction boost from 6.3096 to 0.3
+        # (-26.5 dB) and made camera-dependent mixes inaudible.
         buf.extend(struct.pack('<I', len(snd)))
         buf.extend(snd)
     for pos in names:
@@ -406,7 +406,7 @@ def compile_audio(vfs, ir, layout_id, bank, runtime=None, *, decoder=None):
     else:
         raise ValueError('Unknown audio source generation')
     if source_gen == 'gt4':
-        from modkit.frontends.gt4.engn import decode_layer, read_engn
+        from modkit.frontends.gt4.engn import decode_layer, playback_rate, read_engn
         engn_engine = read_engn((root / 'audio/engine.engn').read_bytes())
         engn_exhaust = read_engn((root / 'audio/exhaust.engn').read_bytes())
         engine = [Loop(l.rpm, l.pitch, l.rate, l.count, l.start, l.payload) for l in engn_engine.layers]
@@ -426,7 +426,9 @@ def compile_audio(vfs, ir, layout_id, bank, runtime=None, *, decoder=None):
         fade = min(len(pcm) // 4, 2205)
         if fade > 1:
             pcm[-fade:] = np.rint(pcm[-fade:] * np.linspace(1.0, 0.0, fade)).astype(np.int32)
-        gt4_startup = (pcm, idle.rate)
+        # ENGN layers are authored at 44.1 kHz but play at pitch/4096.
+        # Encoding the excerpt at the source rate made the startup 2.3x fast.
+        gt4_startup = (pcm, playback_rate(idle))
     else:
         engine = read_esgx((root/'audio/engine.esgx').read_bytes())
         exhaust = read_esgx((root/'audio/exhaust.esgx').read_bytes())

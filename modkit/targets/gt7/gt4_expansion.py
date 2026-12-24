@@ -492,6 +492,8 @@ class Gt4TargetExpansion(six_car.Expansion):
             'gt4_limr': spec['phys']['gt4_limr'],
             'gt4_basic_kinematics': spec.get('gt4_basic_kinematics', False),
             'gt4_fixed_bumpstops': spec['phys'].get('gt4_fixed_bumpstops'),
+            'gt4_single_front_stability': spec['phys'].get('gt4_single_front_stability'),
+            'gt4_arb_zero_replaced': spec['phys'].get('gt4_arb_zero_replaced'),
             'gt4_fixed_short_gear': gear if short_fixed else None,
             'gt4_tire_lips_mm': spec['gt4_tire_lips_mm'],
             'gt4_vehicle_category': spec['phys'].get('vehicle_category'),

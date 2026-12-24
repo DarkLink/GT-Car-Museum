@@ -46,9 +46,11 @@ def _require(condition: bool, message: str) -> None:
 
 
 def _verify_gt4_motion(label, spec, chassis, gear):
+    from modkit.targets.gt7 import stock_import
     _require(chassis is not None and len(chassis) == 464, f"{label}: missing GT4 chassis")
     if spec.get("gt4_basic_kinematics"):
-        _require(chassis[0x194:0x1CC] == bytes(0x38), f"{label}: GT4 kinematics readback mismatch")
+        _require(chassis[0x194:0x1CC] == stock_import.GT4_BASIC_KINEMATICS,
+                 f"{label}: GT4 kinematics readback mismatch")
     fixed = spec.get("gt4_fixed_short_gear")
     if fixed:
         _require(struct.unpack_from("<I", chassis, 0xA4)[0] > 0, f"{label}: empty stock fuel tank")
@@ -70,14 +72,16 @@ def _verify_gt4_tire(label, spec, axle, wheel, material):
         outer = struct.unpack_from("<f", wheel, 0x3C + 4 * axle)[0]
         size = struct.unpack_from("<3f", wheel, 0x1C + 12 * axle)
         _require(mode == 1 and math.isclose(outer, diameter, abs_tol=1e-3)
-                 and size == (25.0, 0.0, width), f"{label}: GT4 explicit diameter mismatch")
-    _require(material is not None and len(material) >= 0x2C, f"{label}: missing GT4 tire material")
-    lip, delta = struct.unpack_from("<2f", material, 0x18)
-    expected = stock_import.gt4_tucked_tire_lip_mm(rim, diameter)
-    _require(lip == expected == spec["gt4_tire_lips_mm"][axle]
-             and math.isclose(delta, stock_import.GT4_TUCKED_TIRE_WIDTH_DELTA, abs_tol=1e-6)
-             and all(struct.unpack_from("<I", material, off)[0] == stock_import.GT4_TUCKED_TIRE_MODEL_ID
-                     for off in (4, 16)), f"{label}: GT4 tire profile mismatch")
+                 and size == (stock_import.GT4_CLAMPED_TIRE_RIM_IN, 0.0, width),
+                 f"{label}: GT4 explicit diameter mismatch")
+    _require(material is not None and len(material) >= 0x3C, f"{label}: missing GT4 tire material")
+    profile = struct.unpack_from("<9f", material, 0x18)
+    expected = stock_import.gt4_tire_profile(rim, diameter)
+    _require(profile[0] == expected[0] == spec["gt4_tire_lips_mm"][axle]
+             and all(math.isclose(a, b, abs_tol=1e-6) for a, b in zip(profile, expected))
+             and struct.unpack_from("<I", material, 0x04)[0] == stock_import.GT4_TIRE_MATERIAL_DONOR_FAMILY
+             and struct.unpack_from("<I", material, 0x10)[0] == stock_import.GT4_TUCKED_TIRE_MODEL_ID,
+             f"{label}: GT4 tire profile mismatch")
 
 
 def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any]]) -> dict[str, int]:
@@ -263,6 +267,19 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
                     _require(actual == spec["gt4_limr"]["written"]
                              and all(0 < x < float("inf") for x in actual),
                              f"{label}: GT4 limr readback mismatch")
+                if spec.get("gt4_single_front_stability"):
+                    info = spec["gt4_single_front_stability"]
+                    springs = [su.f64(sus_row, i) for i in (0x120, 0x128, 0x130)]
+                    freqs = [su.f64(sus_row, i) for i in (0x3A8, 0x3B0, 0x3B8)]
+                    _require(springs == info["written_spring_kgf_per_mm"]
+                             and freqs == info["frequency_hz"],
+                             f"{label}: GT4 single-front stability readback mismatch")
+                for axle, off in (("front", 0x2E0), ("rear", 0x300)):
+                    expected = (spec.get("gt4_arb_zero_replaced") or {}).get(axle)
+                    if expected is not None:
+                        actual = list(struct.unpack_from("<2d", sus_row, off))
+                        _require(actual == expected and all(x > 0 for x in actual),
+                                 f"{label}: GT4 {axle} anti-roll bar readback mismatch")
                 sus_type = su.u32(sus_row, 0x318) if su.row_size >= 0x31C else 0
                 _require(0 <= sus_type < 12, f"{label}: ActiveSuspensionType {sus_type} outside engine table")
                 suspension_types[str(sus_type)] = suspension_types.get(str(sus_type), 0) + 1

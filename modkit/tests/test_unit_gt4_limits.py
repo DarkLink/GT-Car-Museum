@@ -24,8 +24,9 @@ class TestLimits(unittest.TestCase):
         return [self.ed.f64(r, off) for off in (256, 264)]
 
     def test_passive_zero_pair(self):
-        self.assertEqual(self.values(self.phys), [14, 27])
+        self.assertEqual(self.values(self.phys), [24.5, 37.5])
         self.assertEqual(self.phys["gt4_limr"]["source"], [0, 0])
+        self.assertEqual(self.phys["gt4_limr"]["policy"], "experimental_native_median")
         self.assertEqual(self.raw["limrF"], 0)
         self.assertEqual(self.phys["gt4_limr"]["samples"], 22)
 

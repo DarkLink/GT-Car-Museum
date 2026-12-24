@@ -54,12 +54,15 @@
   Daimler and Benz carriages. Target IR now passes the shared loader, registry
   allocation, `compile_gt7` expansion, preview merge and admission gates.
   Offline stabilization covers textured-only wheel slots (8/6 live slots), body
-  alpha-mask and duplicate multi-pass filtering, `NormalWHEEL` >25.5" `uint8`
-  clamping with `tire_shape=(0, 0)`, and single-front target physics (`120 mm`
-  effective tread paired with `+0.060 m` visual offset, zero ARB, `15%`
-  unsprung mass cap, bumpstop alignment).
-  Next work includes source body lamps/brake states, cockpit/meter and palette
-  texture selection, remaining tire/gear/4WD mappings, in-game validation of
+  alpha-mask and duplicate multi-pass filtering, native tire-shape links with
+  a collapsed procedural profile for rims above 25 inches (explicit outer
+  diameter unchanged), single-front physics (`20 mm` effective tread with
+  `+0.010 m` visual offset, native kart-type kinematics preset with caster
+  `2.71875°`, median rebound limits, regression anti-roll bars and a
+  `3.5 kgf/mm` front spring override), and preserved template audio gains with a
+  natural-rate startup. Next work includes source body lamps/brake states,
+  cockpit/meter and palette texture selection, remaining tire/gear/4WD and
+  low-RPM audio mappings, in-game validation of garage/race simulation PP and
   single-front/oversized-wheel behavior, and extending the legacy `batch`
   object cache to GT4 target IR.
 - Other games as **sources** → IR → GT7 target: source scope currently limited

@@ -26,7 +26,8 @@ class TestGt4V4Fixes(unittest.TestCase):
         d_f, d_r = struct.unpack_from("<2f", row, 0x3C)
         self.assertAlmostEqual(d_f, 883.6, places=2)
         self.assertAlmostEqual(d_r, 1173.0, places=2)
-        # Stored rim inches clamped to 25.0 and aspect zeroed to avoid uint8 wraparound
+        # Stored rim is clamped to the native 25 in maximum; the collapsed
+        # TIRE_MATERIAL profile keeps the procedural ring thin.
         self.assertEqual(struct.unpack_from("<3f", row, 0x1C), (25.0, 0.0, 50.0))
         self.assertEqual(struct.unpack_from("<3f", row, 0x28), (25.0, 0.0, 50.0))
         self.assertEqual(struct.unpack_from("<4I", row, 0x44), (25, 25, 25, 25))
@@ -37,6 +38,8 @@ class TestGt4V4Fixes(unittest.TestCase):
         self.assertEqual(spec["stock_axles"], axles)
         self.assertEqual(len(spec["wheel_rim_clamps"]), 2)
         self.assertEqual(spec["wheel_rim_clamps"][0]["source_rim_in"], 34.0)
+        self.assertEqual(spec["wheel_rim_clamps"][0]["written_rim_in"], 25.0)
+        self.assertEqual(spec["wheel_rim_clamps"][0]["procedural_tire"], "collapsed_profile")
 
     def test_make_wheel_leaves_standard_rims_untouched(self):
         ed = _table("NormalWHEEL", 616, [{0: 1, 8: "dummy"}])
@@ -93,10 +96,11 @@ class TestGt4V4Fixes(unittest.TestCase):
             },
         }
         res = performance._calibrate("target", phys, rows, labels, features)
-        self.assertEqual(struct.unpack_from("<2d", su.rows[-1], 0x2E0), (0.0, 0.0))
-        self.assertEqual(struct.unpack_from("<2d", su.rows[-1], 0x300), (0.0, 0.0))
-        self.assertTrue(res["front"].get("bar_zero_preserved"))
-        self.assertTrue(res["rear"].get("bar_zero_preserved"))
+        self.assertEqual(struct.unpack_from("<2d", su.rows[-1], 0x2E0), (972.0, 972.0))
+        self.assertEqual(struct.unpack_from("<2d", su.rows[-1], 0x300), (341.0, 341.0))
+        self.assertEqual(res["front"]["bar_zero_replaced_by_regression"], [972.0, 972.0])
+        self.assertEqual(res["rear"]["bar_zero_replaced_by_regression"], [341.0, 341.0])
+        self.assertEqual(phys["gt4_arb_zero_replaced"], {"front": [972.0, 972.0], "rear": [341.0, 341.0]})
 
 
 if __name__ == "__main__":

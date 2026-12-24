@@ -84,19 +84,18 @@ class TestGt4V5Fixes(unittest.TestCase):
             self.assertEqual(reasons, {8: "unclipped_black_alpha_mask", 26: "duplicate_multipass"})
 
     def test_gt4_tucked_tire_lips_and_ids(self):
-        # Isuzu 14" / 586.6 mm, Daimler 34"/45" clamped 25" / 883.6 & 1173.0 mm, Benz 26"/41" clamped 25" / 740.4 & 1121.4 mm
+        # Isuzu 14" / 586.6 mm stays tucked; oversized fixed wheels collapse the
+        # procedural tire at the axle while retaining the explicit diameter.
         self.assertEqual(stock_import.gt4_tucked_tire_lip_mm(14.0, 586.6), 104)
         self.assertEqual(stock_import.gt4_tucked_tire_ids(14.0, 586.6), (104, 1044, 9504))
         self.assertEqual(stock_import.gt4_wheel_bead_mm(14.0, 586.6), 104)
         for rim, diameter in ((34, 883.6), (45, 1173.0), (26, 740.4), (41, 1121.4)):
             lip, ts, tm = stock_import.gt4_tucked_tire_ids(rim, diameter)
-            self.assertEqual((lip, ts, tm), (18, 958, 9418))
-            bead = stock_import.gt4_wheel_bead_mm(rim, diameter)
-            self.assertEqual(bead, 0)
-            offsets = [5 + bead, 0.7 * lip, lip - 1, lip, 0.92 * (diameter - 635) / 2]
-            self.assertTrue(all(a < b for a, b in zip(offsets, offsets[1:])))
-        with self.assertRaisesRegex(ValueError, "too small"):
-            stock_import.gt4_tucked_tire_lip_mm(26, 670)
+            self.assertEqual((lip, ts, tm), (3, 943, 9403))
+            self.assertEqual(stock_import.gt4_wheel_bead_mm(rim, diameter), 0)
+            profile = stock_import.gt4_tire_profile(rim, diameter)
+            self.assertEqual(profile[:2], (3.0, -0.92))
+            self.assertEqual(profile[2:], stock_import.GT4_COLLAPSED_TIRE_SHAPE)
 
     def test_make_wheel_sets_tucked_tire_set_only_for_gt4(self):
         ed = _table("NormalWHEEL", 616, [{0: 1, 8: "dummy"}])
@@ -123,16 +122,20 @@ class TestGt4V5Fixes(unittest.TestCase):
         tm = _table("TIRE_MATERIAL", 120, [{0: 125, 0x04: 27, 0x10: 23}])
         editors = {"TIRE_SET.dmsb": ts, "TIRE_MATERIAL.dmsb": tm}
         saved = []
-        info = stock_import.ensure_tucked_tire_rows(editors.__getitem__, lambda e: saved.append(e.name), [104, 41, 104])
+        info = stock_import.ensure_tucked_tire_rows(editors.__getitem__, lambda e: saved.append(e.name), [3, 104, 41, 104])
         self.assertEqual(info, [
-            {"lip_mm": 41, "tire_set_id": 981, "tire_material_id": 9441, "model_id": 23},
-            {"lip_mm": 104, "tire_set_id": 1044, "tire_material_id": 9504, "model_id": 23},
+            {"lip_mm": 3, "tire_set_id": 943, "tire_material_id": 9403, "model_id": 23,
+             "profile": "collapsed_profile"},
+            {"lip_mm": 41, "tire_set_id": 981, "tire_material_id": 9441, "model_id": 23,
+             "profile": "tucked"},
+            {"lip_mm": 104, "tire_set_id": 1044, "tire_material_id": 9504, "model_id": 23,
+             "profile": "tucked"},
         ])
         self.assertEqual(saved, ["TIRE_MATERIAL.dmsb", "TIRE_SET.dmsb"])
-        self.assertEqual([tm.u32(r, 0) for r in tm.rows], [125, 9441, 9504])
-        self.assertEqual([ts.u32(r, 0) for r in ts.rows], [17, 981, 1044])
+        self.assertEqual([tm.u32(r, 0) for r in tm.rows], [125, 9403, 9441, 9504])
+        self.assertEqual([ts.u32(r, 0) for r in ts.rows], [17, 943, 981, 1044])
         tm_row = next(r for r in tm.rows if tm.u32(r, 0) == 9504)
-        self.assertEqual((tm.u32(tm_row, 0x04), tm.u32(tm_row, 0x10)), (23, 23))
+        self.assertEqual((tm.u32(tm_row, 0x04), tm.u32(tm_row, 0x10)), (27, 23))
         self.assertEqual((tm_row[0x5D], tm_row[0x5E]), (0, 0))
         floats = struct.unpack_from("<5f", tm_row, 0x18)
         self.assertAlmostEqual(floats[0], 104.0, places=4)
@@ -140,13 +143,21 @@ class TestGt4V5Fixes(unittest.TestCase):
         self.assertAlmostEqual(floats[2], 0.92, places=4)
         self.assertAlmostEqual(floats[3], 0.80, places=4)
         self.assertAlmostEqual(floats[4], 0.85, places=4)
+        collapsed = next(r for r in tm.rows if tm.u32(r, 0) == 9403)
+        self.assertEqual((tm.u32(collapsed, 0x04), tm.u32(collapsed, 0x10)), (27, 23))
+        actual_profile = struct.unpack_from("<9f", collapsed, 0x18)
+        for actual, expected in zip(actual_profile,
+                                    (3.0, -0.92) + stock_import.GT4_COLLAPSED_TIRE_SHAPE):
+            self.assertAlmostEqual(actual, expected, places=6)
         ts_row = next(r for r in ts.rows if ts.u32(r, 0) == 1044)
         self.assertEqual(ts.get_str(ts_row, 8), "gt4_tucked_tire_104")
         self.assertEqual([ts.u32(ts_row, o) for o in (0x20, 0x24, 0x28, 0x2C, 0x30, 0x34)], [9504] * 6)
+        collapsed_ts = next(r for r in ts.rows if ts.u32(r, 0) == 943)
+        self.assertEqual(ts.get_str(collapsed_ts, 8), "gt4_collapsed_tire")
         # Idempotent re-run
-        stock_import.ensure_tucked_tire_rows(editors.__getitem__, lambda e: None, [104, 41])
-        self.assertEqual(len(ts.rows), 3)
-        self.assertEqual(len(tm.rows), 3)
+        stock_import.ensure_tucked_tire_rows(editors.__getitem__, lambda e: None, [3, 104, 41])
+        self.assertEqual(len(ts.rows), 4)
+        self.assertEqual(len(tm.rows), 4)
 
         # Admission rejects tire_shape=0 and accepts 1044 when TIRE_SET/TIRE_MATERIAL exist
         tables = valid_tables()
@@ -242,7 +253,9 @@ class TestGt4V5Fixes(unittest.TestCase):
             row = stock_import.chassis_base(ch, spec, {0: {"road"}})
             self.assertEqual(spec.get("gt4_basic_kinematics", False), not changes)
             self.assertEqual(ch.u32(row, 0x194), 25 if changes else 0)
-            self.assertEqual(ch.f64(row, 0x1A8), 10.0 if changes else 0)
+            if not changes:
+                self.assertEqual(bytes(row[0x194:0x1CC]), stock_import.GT4_BASIC_KINEMATICS)
+                self.assertAlmostEqual(struct.unpack_from("<f", row, 0x1AC)[0], 2.71875, places=5)
         raw["car"]["NoChangeWheel"] = 0
         raw["parts"]["SUSPENSION"] = su
         self.assertFalse(stock_import._passive_fixed_geometry(raw))
@@ -283,6 +296,8 @@ class TestGt4V5Fixes(unittest.TestCase):
         ch.set_f64(ch.rows[-1], 56, 265.0)
         for r in su.rows:
             su.set_f64(r, 0xA8, 370.0)
+            for off in (0x120, 0x128, 0x130, 0x140, 0x148, 0x150):
+                su.set_f64(r, off, 1.5)
             su.set_f64(r, 0xE0, 73.0)
             su.set_f64(r, 0xF0, 120.0)
             su.set_f64(r, 0x2C8, 35.0)
@@ -313,6 +328,11 @@ class TestGt4V5Fixes(unittest.TestCase):
         self.assertEqual(su.f64(su.rows[-1], 0xE0), 73.0)
         self.assertEqual(su.f64(su.rows[-1], 0xF0), 120.0)
         self.assertNotIn("bumpstop_adjusted", res["front"])
+        self.assertEqual([su.f64(su.rows[-1], o) for o in (0x120, 0x128, 0x130)], [3.5, 3.5, 3.5])
+        self.assertEqual([su.f64(su.rows[-1], o) for o in (0x140, 0x148, 0x150)], [1.5, 1.5, 1.5])
+        self.assertEqual(res["front"]["single_front_stability"]["written_spring_kgf_per_mm"], [3.5, 3.5, 3.5])
+        self.assertEqual(res["front"]["frequency_hz"][0], 4.5)
+        self.assertEqual(res["rear"]["frequency_hz"][0], su.f64(su.rows[-1], 0x3C8))
 
         raw = dict(brmarginF=73, brmarginR=70, brtouchF=110, brtouchR=105)
         stops = stock_import._gt4_fixed_bumpstops(raw)

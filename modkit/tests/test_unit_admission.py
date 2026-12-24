@@ -8,7 +8,7 @@ import struct
 import unittest
 
 from modkit.formats.gt7 import dmsb_writer as db
-from modkit.targets.gt7 import admission
+from modkit.targets.gt7 import admission, stock_import
 
 UNSET = 0xFFFFFFFF
 
@@ -96,6 +96,7 @@ class TestAdmissionGraph(unittest.TestCase):
         struct.pack_into("<d", gear, 0x28, 1.5)
         struct.pack_into("<4d", gear, 0x80, 3, 5, 5, 5)
         struct.pack_into("<I", ch, 0xA4, 80)
+        ch[0x194:0x1CC] = stock_import.GT4_BASIC_KINEMATICS
         admission.verify_car_links(tables.__getitem__, cars)
         for target, off, why in ((gear, 0x1C, "short gearbox"), (gear, 0xD8, "short gearbox"),
                                  (gear, 0x20, "short gearbox"), (gear, 0x28, "fixed ratios"),
@@ -109,22 +110,25 @@ class TestAdmissionGraph(unittest.TestCase):
 
     def test_installed_explicit_profile_checks_both_axles_and_all_compounds(self):
         tables = valid_tables()
-        cars = {k: dict(v, gt4_tire_lips_mm=[18, 18], stock_axles=[[30, 40, 50, 802]] * 2)
+        cars = {k: dict(v, gt4_tire_lips_mm=[3, 3], stock_axles=[[30, 40, 50, 802]] * 2)
                 for k, v in CARS.items()}
         tables["NormalWHEEL"] = _table("NormalWHEEL", 616, [{
             0: 800, 8: "test_car__gt6", 0x10: 19001, 0x14: 96000001, 0x58: "test_car__gt6",
-            0x34: 1, 0x38: 1, 0x68: 958, 0x6C: 958,
+            0x34: 1, 0x38: 1, 0x68: 943, 0x6C: 943,
         }])
-        tables["TIRE_SET"] = _table("TIRE_SET", 64, [{0: 958, **{o: 9418 for o in range(32, 56, 4)}}])
-        tables["TIRE_MATERIAL"] = _table("TIRE_MATERIAL", 96, [{0: 9418, 4: 23, 16: 23}])
+        tables["TIRE_SET"] = _table("TIRE_SET", 64, [{0: 943, **{o: 9403 for o in range(32, 56, 4)}}])
+        tables["TIRE_MATERIAL"] = _table("TIRE_MATERIAL", 120, [{
+            0: 9403, 4: stock_import.GT4_TIRE_MATERIAL_DONOR_FAMILY, 16: 23,
+        }])
         wheel, ts, tm = (tables[t].rows[0] for t in ("NormalWHEEL", "TIRE_SET", "TIRE_MATERIAL"))
         struct.pack_into("<6f", wheel, 0x1C, 25, 0, 50, 25, 0, 50)
         struct.pack_into("<2f", wheel, 0x3C, 802, 802)
-        struct.pack_into("<2f", tm, 0x18, 18, -0.92)
+        struct.pack_into("<9f", tm, 0x18, *stock_import.gt4_tire_profile(30, 802))
         admission.verify_car_links(tables.__getitem__, cars)
         for target, off, fmt, value in ((wheel, 0x38, "I", 0), (wheel, 0x3C, "f", 635),
                                         (tm, 0x18, "f", 231), (tm, 0x1C, "f", -1),
-                                        (tm, 0x10, "I", 0), (ts, 0x34, "I", 0)):
+                                        (tm, 0x20, "f", 0.92), (tm, 0x10, "I", 0),
+                                        (tm, 0x04, "I", 23), (ts, 0x34, "I", 0)):
             original = target[off:off+4]
             struct.pack_into("<" + fmt, target, off, value)
             with self.assertRaisesRegex(ValueError, "GT4"):

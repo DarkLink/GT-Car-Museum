@@ -20,13 +20,18 @@ read as a claim that every feature passed on a single final build.
   category-100 fallback, low-gear fallback and shared source audio. Offline
   stabilization deduplicates textured wheel slots (8/6 live slots, chrome
   template slots retired), filters body unclipped pure-black alpha masks and
-  duplicate multi-pass packets, clamps `NormalWHEEL` >25.5" `uint8` diameters
-  to `250` with `flag=1` and sets `tire_shape=(0, 0)` for GT4 complete wheel
-  meshes, and maps single-front target tread to `120 mm` with a `+0.060 m`
-  visual offset on `corner 0`. Source
-  body lamps/brake lighting, cockpit interior/meter, full palette texture
-  selection, single-front and oversized-wheel in-game behavior, and some
-  tire/gear/4WD field mappings remain unresolved. Target IR is admitted through
+  duplicate multi-pass packets, keeps native tire-shape/material links for
+  `m0023` and collapses the render-only procedural tire profile for rims above
+  25 inches (explicit outer diameter and physics radius remain unchanged),
+  maps single-front target tread to `20 mm` with a `+0.010 m` visual offset on
+  `corner 0`, uses the native kart-type kinematics preset (caster 2.71875°),
+  native-median rebound limits, regression anti-roll bars and a 3.5 kgf/mm
+  front spring override for single-front stability. GT4 audio preserves the
+  template track gains and encodes the idle-derived startup at its natural
+  playback rate. Source body lamps/brake lighting, cockpit interior/meter,
+  full palette texture selection, garage simulation-based PP and race entry,
+  low-RPM audio routing, single-front and oversized-wheel in-game behavior,
+  and some tire/gear/4WD field mappings remain unresolved. Target IR is admitted through
   the shared `load_vehicle`/registry/`compile_gt7`/merge/admission path
   (`modkit gt4`, `modkit merge-previews`, `registry build --gt4-ir-root`), while
   the legacy `batch` object cache remains GT5-centred. Inspection bundles still

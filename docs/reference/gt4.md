@@ -162,14 +162,21 @@ The target pilot currently translates:
   diameter exceeds the 1000 mm native GT7 range. For rims over 25 inches,
   `NormalWHEEL` uses a 25-inch target rim and the original section width.
   Flags at `+0x34/+0x38` select explicit outer diameters at `+0x3c/+0x40`.
-  GT4 wheel meshes include rubber. Both tire shape links must still resolve
-  to a native tire material for the target wheel assembly to load.
-  Procedural lip changes radius and lateral position together. On clamped
-  rims a lip of 18 mm cancels the lateral term `-0.8 * (lip - 18)` and
-  the wheel `beadOffset` stays zero. This leaves an artificial inner
-  sidewall. Ordinary GT4 wheels retain the existing inset calculation.
-  Admission checks both model tiers, the axle sizes and all six material
-  links per tire set. GT5/GT6 keep their stock tire shapes.
+  GT4 wheel meshes include rubber. Both tire shape links must resolve to the
+  native zero-mesh tire material (row 125, model `m0023`); `tire_shape=0` or
+  custom tire assets above the native tire pool limit leave the wheel-ready
+  flag unset and hide every wheel. For rims over 25 inches, `NormalWHEEL` uses
+  a clamped 25-inch target rim with `beadOffset=0`, while the cloned
+  `TIRE_MATERIAL` row keeps donor family `+0x04=27`, model `+0x10=23` and a
+  collapsed render-only profile `(3.0, -0.92, 0.02, 0.80, 0.02, 0.56, 0.0,
+  0.722, 0.277)` at `+0x18`. The runtime procedural tire shrinks from a
+  124–300 mm artificial sidewall to a thin hoop at the 25-inch bead radius;
+  the GT4 source rim and thin tire band remain visible and the explicit outer
+  diameter still feeds physics unchanged. A faint residual hoop may still be
+  visible around the spokes. Ordinary GT4 wheels retain the inset lip
+  calculation. Admission checks both model tiers, axle sizes, tire profiles
+  and all six material links per tire set. GT5/GT6 keep their stock tire
+  shapes.
 - CAR5 `info` bounds, axle Z, tire diameter, steering pose and the 25 GT4
   camera mounts. Mounts 0–24 map to the same indices; slot 2 reuses the chase
   mount, and slots 26–29/33 are derived for cockpit/rear/mirror views because
@@ -177,10 +184,16 @@ The target pilot currently translates:
   26-float pose and 23-float control prefix consumed by the GT7 CAR5 template.
 - GT4 ENGN `sound/engine/<id>` and `sound/normal0/<id>` layers as engine and
   exhaust loops. GT4 has no independent startup file; the startup one-shot is
-  derived from the source idle layer and recorded as `gt4_engine_idle_excerpt`.
-  When multiple source cars share one sound number (the Daimler and Benz
-  carriages both use 57404), one private bank is compiled once and reused via
-  explicit `share_private_bank` / `shared_bank_owner` fields.
+  derived from the source idle layer, encoded at its natural playback rate
+  (`source_rate * pitch / 4096`) and recorded as `gt4_engine_idle_excerpt`.
+  Compilation preserves the template's authored per-track `TRCK` gains (not
+  role-based attenuation), so exterior/induction layers keep their authored
+  levels. When multiple source cars share one sound number (the Daimler and
+  Benz carriages both use 57404), one private bank is compiled once and reused
+  via explicit `share_private_bank` / `shared_bank_owner` fields. The native
+  0x21 first-set `WAVD` framing and the low-RPM graph range (carriages idle
+  near 100 rpm while row slots start at 1500 rpm) remain unresolved and require
+  in-game validation.
 - Source variation color words as little-endian RGB swatches, source names,
   thumbnail and a decoded `piece/tuner_logo/<maker>.img` brand logo. The
   thumbnail prefers a visible `car_pict/0.png` and falls back to
@@ -217,11 +230,21 @@ Target performance calibration is still an offline estimate. Source
 `MODEL_INFO +0x90`. The unsprung mass estimate has a shared upper bound of
 35% of the simulated corner mass. Fixed-wheel cars with passive suspension,
 fixed ride height, no stroke camber, zero stabilizers and paired zero
-`limr` use basic target kinematics without a class caster or kingpin preset.
-They preserve both source `brmargin` and `brtouch` pairs. Zero rebound
-limits still use positive target class lower bounds experimentally.
-The fitted shop PP is limited by the training range. Garage recalculation
-and stability of the four-contact approximation remain unverified.
+`limr` use the native kart type-0 kinematics preset (zero roll geometry with
+non-zero caster `2.71875°` at `CHASSIS +0x1AC`) rather than an all-zero block.
+They preserve both source `brmargin` and `brtouch` pairs. Paired zero rebound
+limits map to the native median (`120 mm`) experimentally. Source zero
+stabilizers are replaced by the regression anti-roll pair (for the carriages
+`972/341`) because no native class-9000 car has zero roll stiffness.
+Single-front cars additionally override the front spring to `3.5 kgf/mm`
+(about `4.5 Hz`) as a compatibility measure for the two simulated front
+contacts on a `20 mm` track; the source spring remains in `physics.json` and
+the override is recorded in the manifest. The fitted shop PP is clamped to
+the estimator's training floor (`256.24` for both carriages), while GT7's
+garage and race regulation use a separate simulation-based PP. That dynamic
+calculation remains unverified and may be rejected or aborted for these
+out-of-envelope vehicles; race entry, stability of the four-contact
+approximation and the trike's rollover behavior remain experimental.
 
 The public GT4 target pipeline is now wired through the shared loader,
 registry, compiler hooks and admission:
@@ -251,13 +274,16 @@ another label, and gates the result through `admission.verify_preview` /
 verified in-game in the public tree.
 
 Unresolved for the pilot: body lamp channels and brake-light switching remain
-static, there is no source cockpit interior or meter, PP/driving values are
-offline estimates (especially for the 1886 carriages), single-front target
-slot/front-track mapping and fixed-wheel diameters above 1000 mm are
+static, there is no source cockpit interior or meter, shop PP is an offline
+estimate clamped to the training floor and GT7's simulation-based garage/race
+PP is unverified for out-of-envelope and trike vehicles, single-front
+suspension/rollover behavior and fixed-wheel diameters above 1000 mm remain
 experimental, category-100 and short gearbox handling are unproven in-game,
-source gear codes and 4WD `type4WD` values are not fully mapped. The legacy
-`batch` object-cache command remains GT5-centred; the public GT4 target flow
-uses `gt4 build` + `merge-previews` with the shared compile/admission gates.
+source gear codes and 4WD `type4WD` values are not fully mapped, and the
+procedural audio graph's low-RPM mapping/0x21 WAVD framing is unresolved. The
+legacy `batch` object-cache command remains GT5-centred; the public GT4 target
+flow uses `gt4 build` + `merge-previews` with the shared compile/admission
+gates.
 
 ## Evidence and tests
 
