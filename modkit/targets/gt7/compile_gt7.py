@@ -1285,8 +1285,6 @@ def build_preview(
     compiled_reports: Dict[str, dict] = {}
     if expansion:
         new_payloads.extend(expansion.logos.items())
-        if hasattr(expansion, 'shared_payloads') and expansion.shared_payloads:
-            new_payloads.extend(expansion.shared_payloads.items())
     for spec in car_specs:
         refresh = expansion and expansion.refresh_standard and 'preview_files' not in spec
         if expansion and not refresh:

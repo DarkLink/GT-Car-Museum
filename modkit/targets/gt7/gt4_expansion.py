@@ -16,7 +16,6 @@ import hashlib
 import inspect
 import json
 from pathlib import Path
-import zipfile
 
 from modkit.config import get_config
 from modkit.formats.gt7 import dmsb_writer as db
@@ -173,8 +172,7 @@ class Gt4TargetExpansion(six_car.Expansion):
         self.model_codes = {}
         self._allocate_model_codes()
         self._allocate_sound_banks()
-        self.shared_payloads = {}
-        self._allocate_empty_tire()
+        self.tucked_tire_rows = []
 
     def _allocate_brand_logos(self, source_slug, meta):
         blocked = self.blocked
@@ -270,44 +268,6 @@ class Gt4TargetExpansion(six_car.Expansion):
             for index, member in enumerate(members):
                 self.audio_banks[member['ir_key']] = chosen
                 self.audio_owners[member['ir_key']] = None if index == 0 else owner
-
-    def _allocate_empty_tire(self):
-        chosen = None
-        for mid in range(9400, 10000):
-            paths = (f'tire/hq/m{mid:04d}', f'tire/race/m{mid:04d}')
-            if any(p in self.existing_paths for p in paths):
-                continue
-            infos = [vfs_writer.mph_slot_index(self.base_vfs, p) for p in paths]
-            if any(busy for _slot, busy in infos):
-                continue
-            slots = [slot for slot, _busy in infos]
-            if len(set(slots)) != len(slots):
-                continue
-            if self.isolate_words:
-                if len(_words(slots)) != len(slots) or _words(slots) & self.all_words:
-                    continue
-            elif set(slots) & self.reserved:
-                continue
-            chosen = mid
-            self.empty_tire_model_id = mid
-            self.empty_tire_paths = paths
-            self.existing_paths.update(paths)
-            self.reserved.update(slots)
-            self.all_words |= _words(slots)
-            if self.isolate_words:
-                self.blocked |= _block(slots) | set(slots)
-            break
-        if chosen is None:
-            raise RuntimeError('No vacant tire/hq+race/mXXXX pair found for GT4 empty tire')
-        if self.runtime_pack_path is not None and Path(self.runtime_pack_path).is_file():
-            with zipfile.ZipFile(self.runtime_pack_path) as zf:
-                hq_tmpl = zf.read('hq/wheel')
-                race_tmpl = zf.read('race/wheel')
-        else:
-            hq_tmpl = self.base_vfs.read_node(self.base_vfs.lookup('car/0001/0102/hq/wheel')[2])
-            race_tmpl = self.base_vfs.read_node(self.base_vfs.lookup('car/0001/0102/race/wheel')[2])
-        self.shared_payloads[f'tire/hq/m{chosen:04d}'] = gt4_vehicle.compile_empty_tire_model(hq_tmpl)
-        self.shared_payloads[f'tire/race/m{chosen:04d}'] = gt4_vehicle.compile_empty_tire_model(race_tmpl)
 
     def register(self, specs, cc, tuner, open_ed, save_ed, registry):
         existing = {tuner.get_str(r, 8): r for r in tuner.rows}
@@ -467,7 +427,12 @@ class Gt4TargetExpansion(six_car.Expansion):
                 info['registered'] = True
             save_ed(ed_tuner)
             save_ed(ed_asb)
-        stock_import.ensure_empty_tire_rows(open_ed, save_ed, self.empty_tire_model_id)
+        lip_offsets = sorted({
+            stock_import.gt4_tucked_tire_lip_mm(rim, diameter)
+            for spec in self.base_specs
+            for rim, _, _, diameter in stock_import.gt4_wheel_specs_from_physics(spec['phys'])
+        })
+        self.tucked_tire_rows = stock_import.ensure_tucked_tire_rows(open_ed, save_ed, lip_offsets)
         self.after_tables_bound = True
 
     def add_models(self, spec, payloads, reports):

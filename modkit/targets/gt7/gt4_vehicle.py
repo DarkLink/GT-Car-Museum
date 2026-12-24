@@ -222,42 +222,47 @@ def _disable_outer_wheel_plane_cull(out: bytearray, model, race: bool) -> int:
     return patched
 
 
-def compile_empty_tire_model(template: bytes) -> bytes:
-    """Build a valid zero-triangle 4LDM tire asset from a wheel template.
+def _find_wheel_bead_offset_ptr(raw: bytes | bytearray) -> int:
+    cnt = struct.unpack_from("<I", raw, 0x50)[0]
+    table = struct.unpack_from("<Q", raw, 0x118)[0]
+    if cnt <= 0 or not (0 < table <= len(raw) - cnt * 8):
+        raise ValueError("Invalid wheel parameter table header")
+    for i in range(cnt):
+        ptr = struct.unpack_from("<Q", raw, table + i * 8)[0]
+        if not (0 < ptr <= len(raw) - 0x18):
+            raise ValueError(f"Wheel parameter entry {i} out of bounds")
+        s_ptr = struct.unpack_from("<Q", raw, ptr)[0]
+        if not (0 < s_ptr < len(raw)):
+            raise ValueError(f"Wheel parameter name pointer {i} out of bounds")
+        end = raw.find(b"\x00", s_ptr)
+        if end < 0:
+            raise ValueError(f"Unterminated wheel parameter name at {i}")
+        if bytes(raw[s_ptr:end]) == b"beadOffset":
+            return ptr
+    raise ValueError("Missing beadOffset parameter in wheel template")
 
-    GT7 requires tire/hq/mXXXX and tire/race/mXXXX to load before setting the
-    wheel-ready draw flag (+0x43d0). Collapsing every mesh draw range and
-    blanking original VB/IB spans suppresses procedural rubber while letting
-    the loader complete cleanly.
-    """
-    from modkit.targets.gt7 import admission
-    model = gt7_mdl4.parse_mdl4(template, None)
-    gpu = struct.unpack_from("<I", template, 8)[0]
-    shader_start = mdl4_builder.extract_shader_runtime(template)["old_gpu_code_start"]
-    if not gpu < shader_start < len(template):
-        raise ValueError("Unexpected tire template runtime/shader boundary")
-    out = bytearray(template)
-    for slot in range(model._mesh_cnt):
-        compiler._collapse_mesh_ranges(out, model._mesh_tbl, slot, clear_patches=True)
-        mesh = model._mesh_tbl + slot * 128
-        p3 = struct.unpack_from("<Q", template, mesh + 112)[0]
-        if not p3:
-            raise ValueError(f"Missing tire template range header at slot {slot}")
-        vs, isz, vb, ib = struct.unpack_from("<IIQQ", template, p3 + 16)
-        for start, length in ((vb, vs), (ib, isz)):
-            if not length or not gpu <= start < start + length <= shader_start:
-                raise ValueError(f"Tire buffer outside geometry region at slot {slot}")
-            out[start:start + length] = bytes(length)
-    data = bytes(out)
-    checked = gt7_mdl4.parse_mdl4(data, None)
-    if any(checked.decode_mesh(i) is not None for i in range(checked._mesh_cnt)):
-        raise ValueError("Empty tire model still has a decoded live mesh")
-    admission.verify_retired_wheel_ranges(data, race=bool(model.model_vm_ranges and template[model.model_vm_ranges[0][0]] == 0x55))
-    return data
+
+def read_wheel_bead_offset(raw: bytes | bytearray) -> tuple[float, float]:
+    """Read ``beadOffset`` ``(front_mm, rear_mm)`` from a wheel 4LDM."""
+    ptr = _find_wheel_bead_offset_ptr(raw)
+    front_mm, rear_mm = struct.unpack_from("<2f", raw, ptr + 0x10)
+    return (float(front_mm), float(rear_mm))
+
+
+def _patch_wheel_bead_offset(out: bytearray, front_mm: float, rear_mm: float) -> tuple[float, float]:
+    """Write ``beadOffset`` ``(front_mm, rear_mm)`` into the wheel 4LDM CPU block."""
+    ptr = _find_wheel_bead_offset_ptr(out)
+    front_val = float(front_mm)
+    rear_val = float(rear_mm)
+    if not (math.isfinite(front_val) and math.isfinite(rear_val)):
+        raise ValueError(f"Non-finite wheel beadOffset: {(front_val, rear_val)}")
+    struct.pack_into("<2f", out, ptr + 0x10, front_val, rear_val)
+    return (front_val, rear_val)
 
 
 def compile_wheel_model(template: bytes, rim_path: Path, tire_path: Path, mounts,
-                        suffix: str, resource: str) -> tuple[bytes, dict]:
+                        suffix: str, resource: str, *,
+                        bead_offset_mm: tuple[float, float] = (0.0, 0.0)) -> tuple[bytes, dict]:
     """Compile a full source rim+tire wheel into the native 12-slot wheel rig."""
     if suffix not in ("hq/wheel", "race/wheel"):
         raise ValueError("Expected a wheel layout")
@@ -273,6 +278,7 @@ def compile_wheel_model(template: bytes, rim_path: Path, tire_path: Path, mounts
         else:
             compiler._collapse_mesh_ranges(out, model._mesh_tbl, slot, clear_patches=True)
     plane_cull_disabled = _disable_outer_wheel_plane_cull(out, model, race)
+    patched_bead = _patch_wheel_bead_offset(out, bead_offset_mm[0], bead_offset_mm[1])
     out.extend(bytes(-len(out) % 256))
     struct.pack_into("<I", out, 12, len(out) - struct.unpack_from("<I", out, 8)[0])
     start = mdl4_builder.extract_shader_runtime(template)["old_gpu_code_start"]
@@ -281,10 +287,15 @@ def compile_wheel_model(template: bytes, rim_path: Path, tire_path: Path, mounts
         raise ValueError("Unexpected GT4 live wheel slots")
     stats = dict(geometry_cleanup=cleanup,
                  plane_cull_disabled=plane_cull_disabled,
+                 bead_offset_mm=list(patched_bead),
                  triangles=sum(len(g[3]) // 3 for g in atlas.corners.values()),
                  corners={str(c): len(g[3]) // 3 for c, g in atlas.corners.items()},
                  wheel_layout="single_front" if len(atlas.corners) == 3 else "four_wheels")
     data = wheel_surfaces.install_maps(bytearray(raw), model, atlas.image, race, stats)
+    readback_bead = read_wheel_bead_offset(data)
+    if not (math.isclose(readback_bead[0], patched_bead[0], abs_tol=1e-4)
+            and math.isclose(readback_bead[1], patched_bead[1], abs_tol=1e-4)):
+        raise ValueError(f"GT4 wheel beadOffset readback mismatch: {readback_bead} != {patched_bead}")
     checked = single_vehicle.check_loose_model(data, stats, suffix, native=False)
     color = 6 if race else 4
     for tid, digest in stats["wheel_maps"].items():
@@ -426,9 +437,12 @@ def compile_tier(root: Path, physics: dict, tier: str, runtime: dict, output: Pa
     wheel_suffix = "hq/wheel" if tier == "menu" else "race/wheel"
     body, bstats = compile_body_model(runtime[body_suffix], body_glb, body_suffix,
                                       f"{root.name}/{tier}/{body_suffix}", assembly["axles"])
+    axles = stock_import.gt4_wheel_specs_from_physics(physics)
+    bead_offset_mm = tuple(float(stock_import.gt4_tucked_tire_lip_mm(r, d)) for r, _, _, d in axles)
     wheel, wstats = compile_wheel_model(runtime[wheel_suffix], rim_glb, tire_glb,
                                         assembly["mounts"], wheel_suffix,
-                                        f"{root.name}/{tier}/{wheel_suffix}")
+                                        f"{root.name}/{tier}/{wheel_suffix}",
+                                        bead_offset_mm=bead_offset_mm)
     (output / "body.mdl4").write_bytes(body)
     (output / "wheel.mdl4").write_bytes(wheel)
     result = dict(tier=tier, layout=assembly["layout"], assembly=assembly,

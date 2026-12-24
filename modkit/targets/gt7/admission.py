@@ -354,16 +354,16 @@ def verify_preview(out: Path | str, *, manifest: Path | str | None = None,
                         raise ValueError(f"{path}: {exc}") from exc
             elif path.startswith(("tire/hq/m", "tire/race/m")):
                 data = vfs.read_node(vfs.lookup(path)[2])
-                _require(data[:4] == b'4LDM', f"{path}: invalid empty tire 4LDM header")
-                try:
-                    verify_retired_wheel_ranges(data, race=path.startswith("tire/race/"))
-                except ValueError as exc:
-                    raise ValueError(f"{path}: {exc}") from exc
+                _require(data[:4] == b'4LDM', f"{path}: invalid tire 4LDM header")
+                cpu_size, gpu_size = struct.unpack_from("<II", data, 8)
+                _require(cpu_size <= 26_624, f"{path}: tire CPU size {cpu_size} exceeds pool ceiling 26624")
+                gpu_limit = 220_000 if path.startswith("tire/race/") else 1_800_000
+                _require(gpu_size <= gpu_limit, f"{path}: tire GPU size {gpu_size} exceeds pool ceiling {gpu_limit}")
                 tire_mdl = gt7_mdl4.parse_mdl4(data, None)
-                _require(all(tire_mdl.decode_mesh(i) is None for i in range(tire_mdl._mesh_cnt)),
-                         f"{path}: empty tire model still has decoded live meshes")
+                _require(tire_mdl._mesh_cnt == 0, f"{path}: custom tire 4LDM must have _mesh_cnt == 0, got {tire_mdl._mesh_cnt}")
         from modkit.targets.gt7.surface_audit import lamps
         from modkit.targets.gt7.cockpit import pose_mismatch
+        from modkit.targets.gt7 import gt4_vehicle
         for label, car in (meta.get("cars") or {}).items():
             stats = car.get("race_body") or {}
             if stats.get("light_states") is not None:
@@ -372,6 +372,14 @@ def verify_preview(out: Path | str, *, manifest: Path | str | None = None,
             vfs_dir = car.get("vfs_dir")
             if not vfs_dir:
                 continue
+            if car.get("hq_mode") == "gt4_import" or car.get("gt4_brand"):
+                for wsuffix in ("hq/wheel", "race/wheel"):
+                    whit = vfs.lookup(vfs_dir + "/" + wsuffix)
+                    if whit is None:
+                        continue
+                    bead = gt4_vehicle.read_wheel_bead_offset(vfs.read_node(whit[2]))
+                    _require(all(math.isfinite(v) and 0.0 <= v <= 500.0 for v in bead),
+                             f"{label}: {wsuffix} beadOffset out of range: {bead}")
             cabin_hit = vfs.lookup(vfs_dir + "/interior")
             if cabin_hit is None:
                 continue
@@ -393,6 +401,32 @@ def verify_preview(out: Path | str, *, manifest: Path | str | None = None,
         return editors[name]
 
     report = verify_car_links(editor, meta.get("cars") or {})
+    nw = editors.get("NormalWHEEL")
+    ts = editors.get("TIRE_SET")
+    tm = editors.get("TIRE_MATERIAL")
+    if nw is not None and ts is not None and tm is not None and nw.row_size >= 0x70:
+        nw_by_label = _by_str(nw, 8)
+        ts_by_id = _by_id(ts)
+        tm_by_id = _by_id(tm)
+        for label in (meta.get("cars") or {}):
+            wrow = nw_by_label.get(label)
+            if wrow is None:
+                continue
+            for off in (0x68, 0x6C):
+                ts_row = ts_by_id.get(nw.u32(wrow, off))
+                if ts_row is None:
+                    continue
+                for moff in (0x20, 0x24, 0x28, 0x2C, 0x30, 0x34):
+                    tm_id = ts.u32(ts_row, moff)
+                    if tm_id in (0, UNSET):
+                        continue
+                    tm_row = tm_by_id.get(tm_id)
+                    if tm_row is not None and tm_row[0x5E] == 0:
+                        mid = tm.u32(tm_row, 0x10)
+                        for prefix in ("tire/hq/m", "tire/race/m"):
+                            tpath = f"{prefix}{mid:04d}"
+                            _require(vfs.lookup(tpath) is not None,
+                                     f"{label}: TIRE_MATERIAL {tm_id} missing VFS asset {tpath}")
     report.update(inserted=len(slots), index=str(index_path))
     return report
 

@@ -28,9 +28,59 @@ def wheel_table(root):
     return source_table(root, 'WHEEL')
 
 
-GT4_EMPTY_TIRE_SET_ID = 940
-GT4_EMPTY_TIRE_MATERIAL_ID = 9400
-GT4_EMPTY_TIRE_SET_NAME = 'gt4_empty_tire'
+GT4_TUCKED_TIRE_SET_BASE = 940
+GT4_TUCKED_TIRE_MATERIAL_BASE = 9400
+GT4_TUCKED_TIRE_MODEL_ID = 23
+GT4_TUCKED_TIRE_MARGIN_MM = 12.0
+GT4_TUCKED_TIRE_WIDTH_DELTA = -0.92
+
+
+def gt4_tucked_tire_lip_mm(rim_in: float, diameter_mm: float) -> int:
+    """Return radial lip/bead offset (mm) tucking GT7's procedural tire inside a GT4 tire."""
+    eff_rim_r = min(float(rim_in), 25.0) * 25.4 / 2.0
+    outer_r = float(diameter_mm) / 2.0
+    return max(0, int(round(outer_r - eff_rim_r - GT4_TUCKED_TIRE_MARGIN_MM)))
+
+
+def gt4_tucked_tire_ids(rim_in: float, diameter_mm: float) -> tuple[int, int, int]:
+    """Return ``(lip_mm, tire_set_id, tire_material_id)`` for one GT4 axle."""
+    lip = gt4_tucked_tire_lip_mm(rim_in, diameter_mm)
+    if not (0 <= lip <= 500):
+        raise ValueError(f'GT4 tucked tire lip offset out of range: {lip} mm')
+    return (lip, GT4_TUCKED_TIRE_SET_BASE + lip, GT4_TUCKED_TIRE_MATERIAL_BASE + lip)
+
+
+def gt4_wheel_specs_from_physics(phys: dict) -> list[tuple[float, float, float, float]]:
+    """Decode ``(rim_in, aspect, width_mm, diameter_mm)`` axles from GT4 physics."""
+    raw = phys['gt4_raw']
+    car = raw.get('car') or {}
+    result = []
+    for name in ('FRONTTIRE', 'REARTIRE'):
+        tire = (raw.get('tires', {}).get(name) or {}).get('tiresize') or {}
+        code = int(tire.get('diameter') or 0)
+        fixed_wheel = False
+        if 90 <= code <= 255:
+            rim = code / 10.0
+        elif 0 < code < 50 and int(car.get('NoChangeWheel') or 0):
+            # Fixed-wheel GT4 cars encode the rim diameter directly in
+            # whole inches. The 1886 Daimler/Benz carriages use 34-45 inch
+            # spoked wheels whose overall diameter exceeds the native GT7
+            # road-car range; keep the source diameter in the float fields.
+            # GeneralFlags differs on these bodies (5 while CAR4 flags are
+            # 12), so gate the interpretation on NoChangeWheel here.
+            rim = float(code)
+            fixed_wheel = True
+        else:
+            raise ValueError(f'Unresolved GT4 rim diameter code {code}')
+        aspect = float(tire.get('flatness') or 0) * 5.0
+        width = float(tire.get('width') or 0) * 5.0
+        diameter = round(25.4 * rim + 0.02 * aspect * width, 2)
+        max_diameter = 1300.0 if fixed_wheel else 1000.0
+        if not (rim.is_integer() and aspect > 0 and width > 0
+                and 400 <= diameter <= max_diameter):
+            raise ValueError(f'Unsupported GT4 TIRESIZE dimensions: {diameter} mm')
+        result.append((rim, aspect, width, diameter))
+    return result
 
 SPECIAL_NATIVE_TIRES = {
     # Native GT7 X2014 Standard uses RACING_03_SOFT for gt5p_f1_07.
@@ -190,35 +240,7 @@ def wheel_specs(root):
             result.append((rim, aspect, width, diameter))
         return result
     if 'gt4_raw' in phys:
-        raw = phys['gt4_raw']
-        car = raw.get('car') or {}
-        result = []
-        for name in ('FRONTTIRE', 'REARTIRE'):
-            tire = (raw.get('tires', {}).get(name) or {}).get('tiresize') or {}
-            code = int(tire.get('diameter') or 0)
-            fixed_wheel = False
-            if 90 <= code <= 255:
-                rim = code / 10.0
-            elif 0 < code < 50 and int(car.get('NoChangeWheel') or 0):
-                # Fixed-wheel GT4 cars encode the rim diameter directly in
-                # whole inches. The 1886 Daimler/Benz carriages use 34-45 inch
-                # spoked wheels whose overall diameter exceeds the native GT7
-                # road-car range; keep the source diameter in the float fields.
-                # GeneralFlags differs on these bodies (5 while CAR4 flags are
-                # 12), so gate the interpretation on NoChangeWheel here.
-                rim = float(code)
-                fixed_wheel = True
-            else:
-                raise ValueError(f'Unresolved GT4 rim diameter code {code}')
-            aspect = float(tire.get('flatness') or 0) * 5.0
-            width = float(tire.get('width') or 0) * 5.0
-            diameter = round(25.4 * rim + 0.02 * aspect * width, 2)
-            max_diameter = 1300.0 if fixed_wheel else 1000.0
-            if not (rim.is_integer() and aspect > 0 and width > 0
-                    and 400 <= diameter <= max_diameter):
-                raise ValueError(f'Unsupported GT4 TIRESIZE dimensions: {diameter} mm')
-            result.append((rim, aspect, width, diameter))
-        return result
+        return gt4_wheel_specs_from_physics(phys)
     manifest = json.loads((root / 'source_inventory.json').read_text(encoding='utf-8'))
     shared = root.parents[1] / 'shared' / 'gt5' / manifest['patch_sha256']
     wheels, labels = wheel_table(shared)
@@ -295,9 +317,12 @@ def make_wheel(editor, spec, widths):
         is_gt4 = 'gt4_raw' in json.loads(phys_path.read_text(encoding='utf-8'))
     elif 'phys' in spec:
         is_gt4 = 'gt4_raw' in spec['phys']
-    spec['tire_shape_ids'] = (
-        [GT4_EMPTY_TIRE_SET_ID, GT4_EMPTY_TIRE_SET_ID] if is_gt4 else [24, 24]
-    )
+    if is_gt4:
+        tucked = [gt4_tucked_tire_ids(rim, diameter) for rim, _, _, diameter in axles]
+        spec['gt4_tire_lips_mm'] = [item[0] for item in tucked]
+        spec['tire_shape_ids'] = [item[1] for item in tucked]
+    else:
+        spec['tire_shape_ids'] = [24, 24]
     for i, (rim, aspect, width, diameter) in enumerate(written_axles):
         k = i * 4
         for off in (0x44, 0x4C):
@@ -320,56 +345,81 @@ def make_wheel(editor, spec, widths):
             struct.pack_into('<f', row, off + 32 + k, diameter)
         editor.set_str(row, 0x1B0 + i * 8, '')
         # Shared GT7 tire appearance. GT4 ships complete rim+tire meshes in
-        # hq/wheel & race/wheel, so point at a custom zero-triangle TIRE_SET
-        # so GT7 finishes tire loading (enabling car->+0x43d0) without drawing
-        # procedural /tire/hq rubber over spoked rims.
-        editor.set_u32(row, 0x68 + k, GT4_EMPTY_TIRE_SET_ID if is_gt4 else 24)
+        # hq/wheel & race/wheel, so point at custom tucked TIRE_SET rows backed
+        # by native m0023 (42 KB, 0 meshes) so GT7 finishes tire loading
+        # (enabling car->+0x43d0) while burying the tiny procedural core inside
+        # each GT4 tire band.
+        editor.set_u32(row, 0x68 + k, spec['tire_shape_ids'][i])
         editor.set_u32(row, 0x80 + 8 * i, 70)
     spec['tire_d'] = axles[0][3] / 1000
     spec['stock_axles'] = axles
     return row
 
 
-def ensure_empty_tire_rows(open_ed, save_ed, material_model_id: int) -> dict:
-    """Register the shared GT4 zero-triangle TIRE_MATERIAL and TIRE_SET rows."""
-    model_id = int(material_model_id)
-    if model_id <= 0 or model_id > 9999:
-        raise ValueError(f'Invalid empty tire model ID {model_id}')
+def ensure_tucked_tire_rows(open_ed, save_ed, lip_offsets_mm) -> list[dict]:
+    """Register GT4 tucked TIRE_MATERIAL and TIRE_SET rows backed by native m0023."""
+    lips = sorted({int(v) for v in lip_offsets_mm})
+    if not lips:
+        return []
+    for lip in lips:
+        if not (0 <= lip <= 500):
+            raise ValueError(f'Invalid tucked tire lip offset: {lip} mm')
+
     tm = open_ed('TIRE_MATERIAL.dmsb')
-    tm_row = next((r for r in tm.rows if tm.u32(r, 0) == GT4_EMPTY_TIRE_MATERIAL_ID), None)
-    if tm_row is None:
-        base_tm = next((r for r in tm.rows if tm.u32(r, 0) == 59), None)
-        if base_tm is None:
-            raise ValueError('Native TIRE_MATERIAL row 59 missing')
-        if base_tm[0x5D] != 0 or base_tm[0x5E] != 0:
-            raise ValueError('Native TIRE_MATERIAL row 59 has unexpected format flags')
-        tm_row = bytearray(base_tm)
-        tm.set_u32(tm_row, 0x00, GT4_EMPTY_TIRE_MATERIAL_ID)
-        tm.rows.append(tm_row)
-    tm.set_u32(tm_row, 0x04, model_id)
-    tm.set_u32(tm_row, 0x10, model_id)
+    base_tm = next((r for r in tm.rows if tm.u32(r, 0) == 125), None)
+    if base_tm is None:
+        raise ValueError('Native TIRE_MATERIAL row 125 missing')
+    if tm.u32(base_tm, 0x10) != GT4_TUCKED_TIRE_MODEL_ID:
+        raise ValueError(
+            f'Native TIRE_MATERIAL row 125 model_id {tm.u32(base_tm, 0x10)} != {GT4_TUCKED_TIRE_MODEL_ID}'
+        )
+    if base_tm[0x5D] != 0 or base_tm[0x5E] != 0:
+        raise ValueError('Native TIRE_MATERIAL row 125 has unexpected format flags')
+    tm_by_id = {tm.u32(r, 0): r for r in tm.rows}
+    for lip in lips:
+        tm_id = GT4_TUCKED_TIRE_MATERIAL_BASE + lip
+        tm_row = tm_by_id.get(tm_id)
+        if tm_row is None:
+            tm_row = bytearray(base_tm)
+            tm.set_u32(tm_row, 0x00, tm_id)
+            tm.rows.append(tm_row)
+            tm_by_id[tm_id] = tm_row
+        tm.set_u32(tm_row, 0x04, GT4_TUCKED_TIRE_MODEL_ID)
+        tm.set_u32(tm_row, 0x10, GT4_TUCKED_TIRE_MODEL_ID)
+        struct.pack_into(
+            '<5f', tm_row, 0x18,
+            float(lip), GT4_TUCKED_TIRE_WIDTH_DELTA, 0.92, 0.80, 0.85,
+        )
     tm.rows.sort(key=lambda r: tm.u32(r, 0))
     save_ed(tm)
 
     ts = open_ed('TIRE_SET.dmsb')
-    ts_row = next((r for r in ts.rows if ts.u32(r, 0) == GT4_EMPTY_TIRE_SET_ID), None)
-    if ts_row is None:
-        base_ts = next((r for r in ts.rows if ts.u32(r, 0) == 6), None)
-        if base_ts is None:
-            raise ValueError('Native TIRE_SET row 6 missing')
-        ts_row = bytearray(base_ts)
-        ts.set_u32(ts_row, 0x00, GT4_EMPTY_TIRE_SET_ID)
-        ts.set_str(ts_row, 0x08, GT4_EMPTY_TIRE_SET_NAME)
-        ts.rows.append(ts_row)
-    for off in (0x20, 0x24, 0x28, 0x2C, 0x30, 0x34):
-        ts.set_u32(ts_row, off, GT4_EMPTY_TIRE_MATERIAL_ID)
+    base_ts = next((r for r in ts.rows if ts.u32(r, 0) == 17), None)
+    if base_ts is None:
+        raise ValueError('Native TIRE_SET row 17 missing')
+    ts_by_id = {ts.u32(r, 0): r for r in ts.rows}
+    results = []
+    for lip in lips:
+        ts_id = GT4_TUCKED_TIRE_SET_BASE + lip
+        tm_id = GT4_TUCKED_TIRE_MATERIAL_BASE + lip
+        ts_row = ts_by_id.get(ts_id)
+        if ts_row is None:
+            ts_row = bytearray(base_ts)
+            ts.set_u32(ts_row, 0x00, ts_id)
+            ts.rows.append(ts_row)
+            ts_by_id[ts_id] = ts_row
+        ts.set_str(ts_row, 0x08, f'gt4_tucked_tire_{lip}')
+        for off in (0x20, 0x24, 0x28, 0x2C, 0x30, 0x34):
+            ts.set_u32(ts_row, off, tm_id)
+        results.append({
+            'lip_mm': lip,
+            'tire_set_id': ts_id,
+            'tire_material_id': tm_id,
+            'model_id': GT4_TUCKED_TIRE_MODEL_ID,
+        })
     ts.rows.sort(key=lambda r: ts.u32(r, 0))
     save_ed(ts)
-    return {
-        'tire_set_id': GT4_EMPTY_TIRE_SET_ID,
-        'tire_material_id': GT4_EMPTY_TIRE_MATERIAL_ID,
-        'model_id': model_id,
-    }
+    return results
 
 
 def blank(editor, expected):
@@ -540,7 +590,7 @@ def _vehicle_kind(phys) -> int:
     return bytes.fromhex(phys['raw_tables_hex']['generic_car'])[41]
 
 
-SINGLE_FRONT_PHYSICS_TREAD_MM = 120.0
+SINGLE_FRONT_PHYSICS_TREAD_MM = 20.0
 
 
 def effective_tread_front_mm(ch: dict) -> float:
