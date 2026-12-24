@@ -82,6 +82,8 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
     custom = _table(editor, "CARCUSTOM_INFO")
     tire = _table(editor, "TIRE")
     compound = _table(editor, "TIRECOMPOUND")
+    tire_set = _table(editor, "TIRE_SET")
+    tire_material = _table(editor, "TIRE_MATERIAL")
 
     ids = [cc.u32(row, 0) for row in cc.rows]
     _require(len(ids) == len(set(ids)), "Duplicate vehicle IDs in CarCodeList")
@@ -109,6 +111,8 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
     tire_ids = set() if tire is None else {tire.u32(row, 0) for row in tire.rows}
     tire_by_id = {} if tire is None else _by_id(tire)
     compound_ids = set() if compound is None else {compound.u32(row, 0) for row in compound.rows}
+    tire_set_by_id = {} if tire_set is None else _by_id(tire_set)
+    tire_material_ids = set() if tire_material is None else {tire_material.u32(row, 0) for row in tire_material.rows}
 
     wing_types: dict[str, int] = {}
     suspension_types: dict[str, int] = {}
@@ -155,6 +159,17 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
         _require(nw.u32(wrow, 0x14) == int(model_code), f"{label}: NormalWHEEL model code mismatch")
         if nw.row_size >= 0x60:
             _require(nw.get_str(wrow, 0x58) == label, f"{label}: NormalWHEEL label +0x58 mismatch")
+        if tire_set is not None and nw.row_size >= 0x70:
+            for off in (0x68, 0x6C):
+                ts_id = nw.u32(wrow, off)
+                _require(ts_id in tire_set_by_id,
+                         f"{label}: NormalWHEEL tire_shape +0x{off:X}={ts_id} missing from TIRE_SET")
+                if tire_material is not None:
+                    ts_row = tire_set_by_id[ts_id]
+                    for moff in (0x20, 0x24, 0x28, 0x2C, 0x30, 0x34):
+                        tm_id = tire_set.u32(ts_row, moff)
+                        _require(tm_id == 0 or tm_id in tire_material_ids,
+                                 f"{label}: TIRE_SET {ts_id} -> TIRE_MATERIAL {tm_id} missing")
 
         mrow = mi_by_code.get(model_code)
         _require(mrow is not None and mi.u32(mrow, 0x10) == car_id, f"{label}: MODEL_INFO mismatch")
@@ -337,6 +352,16 @@ def verify_preview(out: Path | str, *, manifest: Path | str | None = None,
                         verify_retired_wheel_ranges(data, race=path.endswith('/race/wheel'))
                     except ValueError as exc:
                         raise ValueError(f"{path}: {exc}") from exc
+            elif path.startswith(("tire/hq/m", "tire/race/m")):
+                data = vfs.read_node(vfs.lookup(path)[2])
+                _require(data[:4] == b'4LDM', f"{path}: invalid empty tire 4LDM header")
+                try:
+                    verify_retired_wheel_ranges(data, race=path.startswith("tire/race/"))
+                except ValueError as exc:
+                    raise ValueError(f"{path}: {exc}") from exc
+                tire_mdl = gt7_mdl4.parse_mdl4(data, None)
+                _require(all(tire_mdl.decode_mesh(i) is None for i in range(tire_mdl._mesh_cnt)),
+                         f"{path}: empty tire model still has decoded live meshes")
         from modkit.targets.gt7.surface_audit import lamps
         from modkit.targets.gt7.cockpit import pose_mismatch
         for label, car in (meta.get("cars") or {}).items():

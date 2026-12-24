@@ -181,6 +181,81 @@ def wheel_slot_map(corners, race: bool) -> dict[int, int]:
             for slot in group if corner in corners}
 
 
+def _disable_outer_wheel_plane_cull(out: bytearray, model, race: bool) -> int:
+    """Clear the u16 skip on (+1, 0, 0) 0x4e plane guards in wheel models 0..3.
+
+    Once untextured chrome slots are retired, skipping the textured outer draw
+    when viewed from behind hides the entire wheel on open-chassis cars.
+    """
+    patched = 0
+    for mid in range(4):
+        start, end = model.model_vm_ranges[mid]
+        pos = start
+        while pos < end:
+            op = out[pos]
+            pos += 1
+            if op == 0x55:
+                cnt = struct.unpack_from("<H", out, pos)[0]
+                pos += 2
+                for _ in range(cnt):
+                    flags = out[pos]
+                    pos += 18 + (flags & 2)
+            elif op == 0x4E:
+                floats = struct.unpack_from("<7f", out, pos + 4)
+                if floats[3] > 0.5:
+                    struct.pack_into("<H", out, pos + 32, 0)
+                    patched += 1
+                pos += 34
+            elif op == 0x3B:
+                pos += 4
+            elif op == 0x56:
+                cnt = out[pos + 2]
+                pos += 3 + cnt * 2
+            elif op in (0x03, 0x5D):
+                pos += 1
+            elif op == 0x00:
+                break
+            else:
+                raise ValueError(f"Unsupported wheel VM opcode {op:#x} at {pos - 1:#x}")
+    if patched != 4:
+        raise ValueError(f"Expected 4 (+1,0,0) wheel 0x4e plane guards (race={race}), patched {patched}")
+    return patched
+
+
+def compile_empty_tire_model(template: bytes) -> bytes:
+    """Build a valid zero-triangle 4LDM tire asset from a wheel template.
+
+    GT7 requires tire/hq/mXXXX and tire/race/mXXXX to load before setting the
+    wheel-ready draw flag (+0x43d0). Collapsing every mesh draw range and
+    blanking original VB/IB spans suppresses procedural rubber while letting
+    the loader complete cleanly.
+    """
+    from modkit.targets.gt7 import admission
+    model = gt7_mdl4.parse_mdl4(template, None)
+    gpu = struct.unpack_from("<I", template, 8)[0]
+    shader_start = mdl4_builder.extract_shader_runtime(template)["old_gpu_code_start"]
+    if not gpu < shader_start < len(template):
+        raise ValueError("Unexpected tire template runtime/shader boundary")
+    out = bytearray(template)
+    for slot in range(model._mesh_cnt):
+        compiler._collapse_mesh_ranges(out, model._mesh_tbl, slot, clear_patches=True)
+        mesh = model._mesh_tbl + slot * 128
+        p3 = struct.unpack_from("<Q", template, mesh + 112)[0]
+        if not p3:
+            raise ValueError(f"Missing tire template range header at slot {slot}")
+        vs, isz, vb, ib = struct.unpack_from("<IIQQ", template, p3 + 16)
+        for start, length in ((vb, vs), (ib, isz)):
+            if not length or not gpu <= start < start + length <= shader_start:
+                raise ValueError(f"Tire buffer outside geometry region at slot {slot}")
+            out[start:start + length] = bytes(length)
+    data = bytes(out)
+    checked = gt7_mdl4.parse_mdl4(data, None)
+    if any(checked.decode_mesh(i) is not None for i in range(checked._mesh_cnt)):
+        raise ValueError("Empty tire model still has a decoded live mesh")
+    admission.verify_retired_wheel_ranges(data, race=bool(model.model_vm_ranges and template[model.model_vm_ranges[0][0]] == 0x55))
+    return data
+
+
 def compile_wheel_model(template: bytes, rim_path: Path, tire_path: Path, mounts,
                         suffix: str, resource: str) -> tuple[bytes, dict]:
     """Compile a full source rim+tire wheel into the native 12-slot wheel rig."""
@@ -197,6 +272,7 @@ def compile_wheel_model(template: bytes, rim_path: Path, tire_path: Path, mounts
                 out, model._mesh_tbl, slot, model.fvfs, *atlas.corners[live[slot]])
         else:
             compiler._collapse_mesh_ranges(out, model._mesh_tbl, slot, clear_patches=True)
+    plane_cull_disabled = _disable_outer_wheel_plane_cull(out, model, race)
     out.extend(bytes(-len(out) % 256))
     struct.pack_into("<I", out, 12, len(out) - struct.unpack_from("<I", out, 8)[0])
     start = mdl4_builder.extract_shader_runtime(template)["old_gpu_code_start"]
@@ -204,6 +280,7 @@ def compile_wheel_model(template: bytes, rim_path: Path, tire_path: Path, mounts
     if sorted(cleanup["live"]) != sorted(live):
         raise ValueError("Unexpected GT4 live wheel slots")
     stats = dict(geometry_cleanup=cleanup,
+                 plane_cull_disabled=plane_cull_disabled,
                  triangles=sum(len(g[3]) // 3 for g in atlas.corners.values()),
                  corners={str(c): len(g[3]) // 3 for c, g in atlas.corners.items()},
                  wheel_layout="single_front" if len(atlas.corners) == 3 else "four_wheels")

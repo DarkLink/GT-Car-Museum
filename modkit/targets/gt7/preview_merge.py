@@ -71,6 +71,8 @@ TABLE_STRING_OFFSETS = {
     "CAR_NAME_ALPHABET.dmsb": (8, 16, 24, 32),
     "CAR_NAME_JAPAN.dmsb": (8, 16, 24, 32),
     "NormalWHEEL.dmsb": (8, 88, 432, 440),
+    "TIRE_SET.dmsb": (8,),
+    "TIRE_MATERIAL.dmsb": (),
     "CarCodeList.dmsb": (8,),
     "CarType.dmsb": (8,),
     "VARIATION_CARLIST.dmsb": (8, 16),
@@ -525,6 +527,59 @@ def repair_side_brake_links(dst_editors, base_man, modified):
     return repairs
 
 
+def merge_tire_rows(dst_editors, src_map, labels, modified):
+    """Clone referenced custom TIRE_SET/TIRE_MATERIAL rows and return tire VFS paths."""
+    if ("TIRE_SET.dmsb" not in src_map or "TIRE_MATERIAL.dmsb" not in src_map
+            or "TIRE_SET.dmsb" not in dst_editors or "TIRE_MATERIAL.dmsb" not in dst_editors):
+        return []
+    nw = dst_editors["NormalWHEEL.dmsb"]
+    ts_src = db.DmsbEditor(src_map["TIRE_SET.dmsb"], "TIRE_SET.dmsb")
+    ts_dst = dst_editors["TIRE_SET.dmsb"]
+    tm_src = db.DmsbEditor(src_map["TIRE_MATERIAL.dmsb"], "TIRE_MATERIAL.dmsb")
+    tm_dst = dst_editors["TIRE_MATERIAL.dmsb"]
+    ts_src_by_id = {ts_src.u32(r, 0): r for r in ts_src.rows}
+    ts_dst_ids = {ts_dst.u32(r, 0) for r in ts_dst.rows}
+    tm_src_by_id = {tm_src.u32(r, 0): r for r in tm_src.rows}
+    tm_dst_ids = {tm_dst.u32(r, 0) for r in tm_dst.rows}
+    nw_by_label = {nw.get_str(r, 8): r for r in nw.rows}
+    extra_paths = set()
+    for label in labels:
+        wrow = nw_by_label.get(label)
+        if wrow is None:
+            continue
+        for off in (0x68, 0x6C):
+            ts_id = nw.u32(wrow, off)
+            if ts_id in ts_dst_ids:
+                continue
+            if ts_id not in ts_src_by_id:
+                raise ValueError(f"{label}: NormalWHEEL tire_shape {ts_id} missing from TIRE_SET")
+            src_ts = ts_src_by_id[ts_id]
+            new_ts = _clone_row(ts_src, ts_dst, src_ts)
+            ts_dst.rows.append(new_ts)
+            ts_dst_ids.add(ts_id)
+            modified.add("TIRE_SET.dmsb")
+            for moff in (0x20, 0x24, 0x28, 0x2C, 0x30, 0x34):
+                tm_id = ts_src.u32(src_ts, moff)
+                if tm_id in (0, 0xFFFFFFFF):
+                    continue
+                if tm_id not in tm_dst_ids:
+                    if tm_id not in tm_src_by_id:
+                        raise ValueError(f"{label}: TIRE_SET {ts_id} -> TIRE_MATERIAL {tm_id} missing")
+                    src_tm = tm_src_by_id[tm_id]
+                    new_tm = bytearray(src_tm)
+                    tm_dst.rows.append(new_tm)
+                    tm_dst_ids.add(tm_id)
+                    modified.add("TIRE_MATERIAL.dmsb")
+                    mid = tm_src.u32(src_tm, 0x10)
+                    extra_paths.add(f"tire/hq/m{mid:04d}")
+                    extra_paths.add(f"tire/race/m{mid:04d}")
+    if "TIRE_SET.dmsb" in modified:
+        ts_dst.rows.sort(key=lambda r: ts_dst.u32(r, 0))
+    if "TIRE_MATERIAL.dmsb" in modified:
+        tm_dst.rows.sort(key=lambda r: tm_dst.u32(r, 0))
+    return sorted(extra_paths)
+
+
 def merge_previews(base_dir, solo_dir, labels, out_dir, *, cfg=None, verify=True,
                    expected_sus_cats=(9000, 9004)):
     """Merge named cars from ``solo_dir`` into ``base_dir`` and write ``out_dir``."""
@@ -599,6 +654,8 @@ def merge_previews(base_dir, solo_dir, labels, out_dir, *, cfg=None, verify=True
         if perf is not None:
             merged_man.setdefault("performance_estimate", {}).setdefault("cars", {})[label] = perf
 
+    extra_tire_paths = set(merge_tire_rows(dst_editors, src_map, labels, modified))
+
     # Copy brand localization keys for new brands.
     for info in brand_infos:
         if info.get("reused"):
@@ -647,7 +704,7 @@ def merge_previews(base_dir, solo_dir, labels, out_dir, *, cfg=None, verify=True
     logo_set = set(logo_paths)
     for p in sorted(solo_man["inserted_vfs_slots"]):
         if not (any(p.startswith(prefix) for prefix in label_dirs)
-                or p in bank_paths or p in logo_set):
+                or p in bank_paths or p in logo_set or p in extra_tire_paths):
             continue
         if p in payloads:
             raise ValueError(f"Payload path collision: {p}")

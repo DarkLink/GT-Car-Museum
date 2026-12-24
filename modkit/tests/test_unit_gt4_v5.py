@@ -16,8 +16,8 @@ from PIL import Image
 
 from modkit.frontends.gt4.assembly import Assembly
 from modkit.frontends.gt4.pose import Draw
-from modkit.targets.gt7 import compile_gt7, gt4_vehicle, performance, stock_import
-from modkit.tests.test_unit_admission import _table
+from modkit.targets.gt7 import admission, compile_gt7, gt4_vehicle, performance, stock_import
+from modkit.tests.test_unit_admission import CARS, _table, valid_tables
 
 
 def _make_mock_assembly(tmp: Path, packets, *, role: str = "body"):
@@ -83,7 +83,7 @@ class TestGt4V5Fixes(unittest.TestCase):
             reasons = {d["shape"]: d["reason"] for d in asm.deferred}
             self.assertEqual(reasons, {8: "unclipped_black_alpha_mask", 26: "duplicate_multipass"})
 
-    def test_make_wheel_sets_tire_shape_zero_only_for_gt4(self):
+    def test_make_wheel_sets_empty_tire_set_only_for_gt4(self):
         ed = _table("NormalWHEEL", 616, [{0: 1, 8: "dummy"}])
         axles = [(14.0, 70.0, 165.0, 586.6), (14.0, 70.0, 165.0, 586.6)]
         with tempfile.TemporaryDirectory() as tmp_s:
@@ -92,8 +92,8 @@ class TestGt4V5Fixes(unittest.TestCase):
             spec_gt4 = {"ir_dir": str(tmp)}
             with mock.patch.object(stock_import, "wheel_specs", return_value=axles):
                 row_gt4 = stock_import.make_wheel(ed, spec_gt4, {165.0: 5.5})
-            self.assertEqual(struct.unpack_from("<2I", row_gt4, 0x68), (0, 0))
-            self.assertEqual(spec_gt4["tire_shape_ids"], [0, 0])
+            self.assertEqual(struct.unpack_from("<2I", row_gt4, 0x68), (940, 940))
+            self.assertEqual(spec_gt4["tire_shape_ids"], [940, 940])
 
             (tmp / "physics.json").write_text(json.dumps({"gt6_raw": {}}), encoding="utf-8")
             spec_gt6 = {"ir_dir": str(tmp)}
@@ -101,6 +101,59 @@ class TestGt4V5Fixes(unittest.TestCase):
                 row_gt6 = stock_import.make_wheel(ed, spec_gt6, {165.0: 5.5})
             self.assertEqual(struct.unpack_from("<2I", row_gt6, 0x68), (24, 24))
             self.assertEqual(spec_gt6["tire_shape_ids"], [24, 24])
+
+    def test_ensure_empty_tire_rows_and_admission(self):
+        ts = _table("TIRE_SET", 64, [{0: 6, 8: "native_tire", 0x20: 59, 0x24: 59, 0x28: 59, 0x2C: 59, 0x30: 59, 0x34: 59}])
+        tm = _table("TIRE_MATERIAL", 120, [{0: 59, 0x04: 13, 0x10: 13}])
+        editors = {"TIRE_SET.dmsb": ts, "TIRE_MATERIAL.dmsb": tm}
+        saved = []
+        info = stock_import.ensure_empty_tire_rows(editors.__getitem__, lambda e: saved.append(e.name), 9404)
+        self.assertEqual(info, {"tire_set_id": 940, "tire_material_id": 9400, "model_id": 9404})
+        self.assertEqual(saved, ["TIRE_MATERIAL.dmsb", "TIRE_SET.dmsb"])
+        tm_row = next(r for r in tm.rows if tm.u32(r, 0) == 9400)
+        self.assertEqual((tm.u32(tm_row, 0x04), tm.u32(tm_row, 0x10)), (9404, 9404))
+        self.assertEqual((tm_row[0x5D], tm_row[0x5E]), (0, 0))
+        ts_row = next(r for r in ts.rows if ts.u32(r, 0) == 940)
+        self.assertEqual(ts.get_str(ts_row, 8), "gt4_empty_tire")
+        self.assertEqual([ts.u32(ts_row, o) for o in (0x20, 0x24, 0x28, 0x2C, 0x30, 0x34)], [9400] * 6)
+        # Idempotent re-run
+        stock_import.ensure_empty_tire_rows(editors.__getitem__, lambda e: None, 9404)
+        self.assertEqual(len(ts.rows), 2)
+        self.assertEqual(len(tm.rows), 2)
+
+        # Admission rejects tire_shape=0 and accepts 940 when TIRE_SET/TIRE_MATERIAL exist
+        tables = valid_tables()
+        tables["NormalWHEEL"] = _table("NormalWHEEL", 0x70, [{
+            0: 800, 8: "test_car__gt6", 0x10: 19001, 0x14: 96000001, 0x58: "test_car__gt6",
+            0x68: 0, 0x6C: 0,
+        }])
+        tables["TIRE_SET"] = ts
+        tables["TIRE_MATERIAL"] = tm
+        with self.assertRaisesRegex(ValueError, "missing from TIRE_SET"):
+            admission.verify_car_links(tables.__getitem__, CARS)
+        tables["NormalWHEEL"].set_u32(tables["NormalWHEEL"].rows[0], 0x68, 940)
+        tables["NormalWHEEL"].set_u32(tables["NormalWHEEL"].rows[0], 0x6C, 940)
+        self.assertEqual(admission.verify_car_links(tables.__getitem__, CARS)["cars"], 1)
+
+    def test_disable_outer_wheel_plane_cull(self):
+        def _plane(nx: float, skip: int) -> bytes:
+            return b"\x4e" + struct.pack("<I7fH", 0xFFFFFFFF, 0.0, 0.0, 0.0, nx, 0.0, 0.0, 0.2334, skip)
+
+        chunk = _plane(-1.0, 5) + _plane(1.0, 30) + b"\x3b\x01\x00\x01\x00\x00"
+        buf = bytearray(chunk * 4)
+        ranges = {i: (i * len(chunk), (i + 1) * len(chunk)) for i in range(4)}
+
+        class _FakeModel:
+            model_vm_ranges = ranges
+
+        patched = gt4_vehicle._disable_outer_wheel_plane_cull(buf, _FakeModel(), race=False)
+        self.assertEqual(patched, 4)
+        for i in range(4):
+            base = i * len(chunk)
+            neg_skip = struct.unpack_from("<H", buf, base + 1 + 32)[0]
+            pos_skip = struct.unpack_from("<H", buf, base + 35 + 1 + 32)[0]
+            self.assertEqual(neg_skip, 5)
+            self.assertEqual(pos_skip, 0)
 
     def test_effective_tread_front_and_single_front_calibration(self):
         ch_single = {

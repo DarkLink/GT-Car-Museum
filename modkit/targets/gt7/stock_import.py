@@ -28,6 +28,10 @@ def wheel_table(root):
     return source_table(root, 'WHEEL')
 
 
+GT4_EMPTY_TIRE_SET_ID = 940
+GT4_EMPTY_TIRE_MATERIAL_ID = 9400
+GT4_EMPTY_TIRE_SET_NAME = 'gt4_empty_tire'
+
 SPECIAL_NATIVE_TIRES = {
     # Native GT7 X2014 Standard uses RACING_03_SOFT for gt5p_f1_07.
     'gt5p_f1_07': 'RACING_03_SOFT',
@@ -291,7 +295,9 @@ def make_wheel(editor, spec, widths):
         is_gt4 = 'gt4_raw' in json.loads(phys_path.read_text(encoding='utf-8'))
     elif 'phys' in spec:
         is_gt4 = 'gt4_raw' in spec['phys']
-    spec['tire_shape_ids'] = [0, 0] if is_gt4 else [24, 24]
+    spec['tire_shape_ids'] = (
+        [GT4_EMPTY_TIRE_SET_ID, GT4_EMPTY_TIRE_SET_ID] if is_gt4 else [24, 24]
+    )
     for i, (rim, aspect, width, diameter) in enumerate(written_axles):
         k = i * 4
         for off in (0x44, 0x4C):
@@ -314,13 +320,56 @@ def make_wheel(editor, spec, widths):
             struct.pack_into('<f', row, off + 32 + k, diameter)
         editor.set_str(row, 0x1B0 + i * 8, '')
         # Shared GT7 tire appearance. GT4 ships complete rim+tire meshes in
-        # hq/wheel & race/wheel, so set tire_shape=0 to skip GT7's procedural
-        # /tire/hq overlay that otherwise wraps oversized sidewalls on spoked rims.
-        editor.set_u32(row, 0x68 + k, 0 if is_gt4 else 24)
+        # hq/wheel & race/wheel, so point at a custom zero-triangle TIRE_SET
+        # so GT7 finishes tire loading (enabling car->+0x43d0) without drawing
+        # procedural /tire/hq rubber over spoked rims.
+        editor.set_u32(row, 0x68 + k, GT4_EMPTY_TIRE_SET_ID if is_gt4 else 24)
         editor.set_u32(row, 0x80 + 8 * i, 70)
     spec['tire_d'] = axles[0][3] / 1000
     spec['stock_axles'] = axles
     return row
+
+
+def ensure_empty_tire_rows(open_ed, save_ed, material_model_id: int) -> dict:
+    """Register the shared GT4 zero-triangle TIRE_MATERIAL and TIRE_SET rows."""
+    model_id = int(material_model_id)
+    if model_id <= 0 or model_id > 9999:
+        raise ValueError(f'Invalid empty tire model ID {model_id}')
+    tm = open_ed('TIRE_MATERIAL.dmsb')
+    tm_row = next((r for r in tm.rows if tm.u32(r, 0) == GT4_EMPTY_TIRE_MATERIAL_ID), None)
+    if tm_row is None:
+        base_tm = next((r for r in tm.rows if tm.u32(r, 0) == 59), None)
+        if base_tm is None:
+            raise ValueError('Native TIRE_MATERIAL row 59 missing')
+        if base_tm[0x5D] != 0 or base_tm[0x5E] != 0:
+            raise ValueError('Native TIRE_MATERIAL row 59 has unexpected format flags')
+        tm_row = bytearray(base_tm)
+        tm.set_u32(tm_row, 0x00, GT4_EMPTY_TIRE_MATERIAL_ID)
+        tm.rows.append(tm_row)
+    tm.set_u32(tm_row, 0x04, model_id)
+    tm.set_u32(tm_row, 0x10, model_id)
+    tm.rows.sort(key=lambda r: tm.u32(r, 0))
+    save_ed(tm)
+
+    ts = open_ed('TIRE_SET.dmsb')
+    ts_row = next((r for r in ts.rows if ts.u32(r, 0) == GT4_EMPTY_TIRE_SET_ID), None)
+    if ts_row is None:
+        base_ts = next((r for r in ts.rows if ts.u32(r, 0) == 6), None)
+        if base_ts is None:
+            raise ValueError('Native TIRE_SET row 6 missing')
+        ts_row = bytearray(base_ts)
+        ts.set_u32(ts_row, 0x00, GT4_EMPTY_TIRE_SET_ID)
+        ts.set_str(ts_row, 0x08, GT4_EMPTY_TIRE_SET_NAME)
+        ts.rows.append(ts_row)
+    for off in (0x20, 0x24, 0x28, 0x2C, 0x30, 0x34):
+        ts.set_u32(ts_row, off, GT4_EMPTY_TIRE_MATERIAL_ID)
+    ts.rows.sort(key=lambda r: ts.u32(r, 0))
+    save_ed(ts)
+    return {
+        'tire_set_id': GT4_EMPTY_TIRE_SET_ID,
+        'tire_material_id': GT4_EMPTY_TIRE_MATERIAL_ID,
+        'model_id': model_id,
+    }
 
 
 def blank(editor, expected):
