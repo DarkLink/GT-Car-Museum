@@ -39,7 +39,7 @@ class TestGt4V4Fixes(unittest.TestCase):
         self.assertEqual(len(spec["wheel_rim_clamps"]), 2)
         self.assertEqual(spec["wheel_rim_clamps"][0]["source_rim_in"], 34.0)
         self.assertEqual(spec["wheel_rim_clamps"][0]["written_rim_in"], 25.0)
-        self.assertEqual(spec["wheel_rim_clamps"][0]["procedural_tire"], "collapsed_profile")
+        self.assertEqual(spec["wheel_rim_clamps"][0]["procedural_tire"], "invisible_m0023")
 
     def test_make_wheel_leaves_standard_rims_untouched(self):
         ed = _table("NormalWHEEL", 616, [{0: 1, 8: "dummy"}])
@@ -96,11 +96,11 @@ class TestGt4V4Fixes(unittest.TestCase):
             },
         }
         res = performance._calibrate("target", phys, rows, labels, features)
-        self.assertEqual(struct.unpack_from("<2d", su.rows[-1], 0x2E0), (972.0, 972.0))
-        self.assertEqual(struct.unpack_from("<2d", su.rows[-1], 0x300), (341.0, 341.0))
-        self.assertEqual(res["front"]["bar_zero_replaced_by_regression"], [972.0, 972.0])
-        self.assertEqual(res["rear"]["bar_zero_replaced_by_regression"], [341.0, 341.0])
-        self.assertEqual(phys["gt4_arb_zero_replaced"], {"front": [972.0, 972.0], "rear": [341.0, 341.0]})
+        self.assertEqual(struct.unpack_from("<2d", su.rows[-1], 0x2E0), (0.0, 0.0))
+        self.assertEqual(struct.unpack_from("<2d", su.rows[-1], 0x300), (0.0, 0.0))
+        self.assertEqual(res["front"]["bar_zero_preserved"], [0.0, 0.0])
+        self.assertEqual(res["rear"]["bar_zero_preserved"], [0.0, 0.0])
+        self.assertEqual(phys["gt4_arb_zero_preserved"], {"front": [0.0, 0.0], "rear": [0.0, 0.0]})
 
 
 if __name__ == "__main__":

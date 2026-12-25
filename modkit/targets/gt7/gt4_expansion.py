@@ -61,10 +61,16 @@ class Gt4TargetExpansion(six_car.Expansion):
 
     def __init__(self, run, *, ir_dirs, registry=None, pack=None, cfg=None,
                  runtime_pack_path=None, previous_manifest=None, previous_pvfs=None,
-                 base_vfs=None, reserved_manifests=(), isolate_words=False, tag='[GT4]'):
+                 base_vfs=None, reserved_manifests=(), isolate_words=False,
+                 tire_template_dir=None, descriptions_path=None, tag='[GT4]'):
         self.cfg = cfg or get_config()
         self.pack = pack or get_pack(required=True)
         self.runtime_pack_path = runtime_pack_path
+        self.tire_template_dir = Path(tire_template_dir) if tire_template_dir else None
+        self.descriptions = (
+            json.loads(Path(descriptions_path).read_text(encoding='utf-8'))
+            if descriptions_path is not None else {}
+        )
         self.run = Path(run)
         self.run_id = self.run.name
         self.tag = tag
@@ -172,6 +178,10 @@ class Gt4TargetExpansion(six_car.Expansion):
         self.model_codes = {}
         self._allocate_model_codes()
         self._allocate_sound_banks()
+        self.shared_payloads = {}
+        self.invisible_tire_model_id = None
+        if any(stock_import.gt4_uses_invisible_tire(spec['phys']) for spec in self.base_specs):
+            self._allocate_invisible_tire()
         self.tucked_tire_rows = []
 
     def _allocate_brand_logos(self, source_slug, meta):
@@ -269,6 +279,54 @@ class Gt4TargetExpansion(six_car.Expansion):
                 self.audio_banks[member['ir_key']] = chosen
                 self.audio_owners[member['ir_key']] = None if index == 0 else owner
 
+    def _allocate_invisible_tire(self):
+        chosen = None
+        for mid in range(9400, 10000):
+            paths = (f'tire/hq/m{mid:04d}', f'tire/race/m{mid:04d}')
+            if any(p in self.existing_paths for p in paths):
+                continue
+            infos = [vfs_writer.mph_slot_index(self.base_vfs, p) for p in paths]
+            if any(busy for _slot, busy in infos):
+                continue
+            slots = [slot for slot, _busy in infos]
+            if len(set(slots)) != len(slots):
+                continue
+            if self.isolate_words:
+                if len(_words(slots)) != len(slots) or _words(slots) & self.all_words:
+                    continue
+            elif set(slots) & self.reserved:
+                continue
+            chosen = mid
+            self.invisible_tire_model_id = mid
+            self.existing_paths.update(paths)
+            self.reserved.update(slots)
+            self.all_words |= _words(slots)
+            if self.isolate_words:
+                self.blocked |= _block(slots) | set(slots)
+            break
+        if chosen is None:
+            raise RuntimeError('No vacant tire/hq+race/mXXXX pair found for GT4 invisible tire')
+        template_dir = self.tire_template_dir
+        if template_dir is None and self.cfg.gt7.plaintext_archive:
+            template_dir = Path(self.cfg.gt7.plaintext_archive).parent / 'tire-templates'
+        for tier, vfs_path, fname in (
+            ('hq', 'tire/hq/m0023', 'hq_m0023.4ldm'),
+            ('race', 'tire/race/m0023', 'race_m0023.4ldm'),
+        ):
+            hit = self.base_vfs.lookup(vfs_path)
+            if hit is not None and hit[2].uncompressed_size > 0:
+                raw = self.base_vfs.read_node(hit[2])
+            else:
+                tpl = (template_dir / fname) if template_dir is not None else None
+                if tpl is None or not tpl.is_file():
+                    raise FileNotFoundError(
+                        f'Missing native {vfs_path} template for invisible GT4 tire: {tpl}'
+                    )
+                raw = tpl.read_bytes()
+            self.shared_payloads[f'tire/{tier}/m{chosen:04d}'] = (
+                gt4_vehicle.compile_invisible_tire_model(raw)
+            )
+
     def register(self, specs, cc, tuner, open_ed, save_ed, registry):
         existing = {tuner.get_str(r, 8): r for r in tuner.rows}
         existing_ids = {tuner.u32(r, 0) for r in tuner.rows}
@@ -324,10 +382,37 @@ class Gt4TargetExpansion(six_car.Expansion):
             }
             summary = (f'{tag} {en_name} · {engine["layout"]} {engine["displacement"]} '
                        f'· {phys["chassis"]["mass_kg"]} kg')
-            desc = {'en': summary, 'cn': summary, 'jp': summary}
-            pages = [summary]
-            intro = {lang: list(pages) for lang in ('us', 'cn', 'tw', 'jp')}
-            histories = {lang: summary for lang in ('us', 'cn', 'tw', 'jp')}
+            entry = self.descriptions.get(base_spec['ir_key'])
+            if entry:
+                required_langs = ('us', 'cn', 'tw', 'jp')
+                desc_src = entry['desc']
+                hist_src = entry['histories']
+                brand_src = entry['intro_brand']
+                used_src = entry['intro_used']
+                for k in ('en', 'cn', 'tw', 'jp'):
+                    if not str(desc_src.get(k) or '').strip():
+                        raise ValueError(f'{base_spec["ir_key"]}: empty desc[{k!r}] in descriptions')
+                for name_tbl, tbl in (
+                    ('histories', hist_src),
+                    ('intro_brand', brand_src),
+                    ('intro_used', used_src),
+                ):
+                    for lang in required_langs:
+                        val = tbl.get(lang)
+                        if not val:
+                            raise ValueError(f'{base_spec["ir_key"]}: empty {name_tbl}[{lang!r}] in descriptions')
+                desc = {k: str(desc_src[k]) for k in ('en', 'cn', 'tw', 'jp')}
+                histories = {lang: str(hist_src[lang]) for lang in required_langs}
+                intro_brand = {lang: list(brand_src[lang]) for lang in required_langs}
+                intro_used = {lang: list(used_src[lang]) for lang in required_langs}
+                intro = intro_brand
+            else:
+                desc = {'en': summary, 'cn': summary, 'jp': summary}
+                pages = [summary]
+                intro = {lang: list(pages) for lang in ('us', 'cn', 'tw', 'jp')}
+                intro_brand = intro
+                intro_used = intro
+                histories = {lang: summary for lang in ('us', 'cn', 'tw', 'jp')}
             bounds = manifest['models']['menu']['bounds']
             model_code = self.model_codes[base_spec['ir_key']][0]
             bank = self.audio_banks[base_spec['ir_key']]
@@ -354,6 +439,8 @@ class Gt4TargetExpansion(six_car.Expansion):
                 'names': names,
                 'desc': desc,
                 'intro': intro,
+                'intro_brand': intro_brand,
+                'intro_used': intro_used,
                 'histories': histories,
                 'eng_meta': (
                     engine['displacement'].removesuffix('cc'), engine['layout'],
@@ -430,9 +517,12 @@ class Gt4TargetExpansion(six_car.Expansion):
         lip_offsets = sorted({
             stock_import.gt4_tucked_tire_lip_mm(rim, diameter)
             for spec in self.base_specs
+            if not stock_import.gt4_uses_invisible_tire(spec['phys'])
             for rim, _, _, diameter in stock_import.gt4_wheel_specs_from_physics(spec['phys'])
         })
-        self.tucked_tire_rows = stock_import.ensure_tucked_tire_rows(open_ed, save_ed, lip_offsets)
+        self.tucked_tire_rows = stock_import.ensure_tucked_tire_rows(
+            open_ed, save_ed, lip_offsets, invisible_model_id=self.invisible_tire_model_id,
+        )
         self.after_tables_bound = True
 
     def add_models(self, spec, payloads, reports):
@@ -492,9 +582,13 @@ class Gt4TargetExpansion(six_car.Expansion):
             'gt4_limr': spec['phys']['gt4_limr'],
             'gt4_basic_kinematics': spec.get('gt4_basic_kinematics', False),
             'gt4_fixed_bumpstops': spec['phys'].get('gt4_fixed_bumpstops'),
-            'gt4_single_front_stability': spec['phys'].get('gt4_single_front_stability'),
-            'gt4_arb_zero_replaced': spec['phys'].get('gt4_arb_zero_replaced'),
+            'gt4_arb_zero_preserved': spec['phys'].get('gt4_arb_zero_preserved'),
+            'gt4_single_front_camber_gain': spec['phys'].get('gt4_single_front_camber_gain'),
             'gt4_fixed_short_gear': gear if short_fixed else None,
+            'gt4_invisible_tire': bool(spec.get('gt4_invisible_tire', False)),
+            'gt4_invisible_tire_model_id': (
+                self.invisible_tire_model_id if spec.get('gt4_invisible_tire') else None
+            ),
             'gt4_tire_lips_mm': spec['gt4_tire_lips_mm'],
             'gt4_vehicle_category': spec['phys'].get('vehicle_category'),
             'gt4_shift_fallback': spec['phys']['gear'].get('shift_pattern_fallback'),
@@ -505,7 +599,8 @@ class Gt4TargetExpansion(six_car.Expansion):
 def build_gt4_preview(ir_dirs, out_dir, *, registry=None, reference_pack=None,
                       plaintext_archive=None, runtime_pack_path=None,
                       previous_manifest=None, previous_pvfs=None,
-                      reserved_manifests=(), isolate_words=False):
+                      reserved_manifests=(), isolate_words=False,
+                      tire_template_dir=None, descriptions_path=None):
     """Build a standalone preview containing the reference baseline + GT4 IRs."""
     cfg = get_config()
     pack = get_pack(reference_pack, cfg, required=True)
@@ -524,6 +619,7 @@ def build_gt4_preview(ir_dirs, out_dir, *, registry=None, reference_pack=None,
         runtime_pack_path=runtime_pack_path, previous_manifest=previous_manifest,
         previous_pvfs=previous_pvfs, base_vfs=pvfs.GT7Vfs.open(Path(plaintext_archive)),
         reserved_manifests=reserved_manifests, isolate_words=isolate_words,
+        tire_template_dir=tire_template_dir, descriptions_path=descriptions_path,
     )
     sig = inspect.signature(gt.build_preview).parameters
     args = {k: old[k] for k in sig if k in old and k not in (
@@ -556,6 +652,8 @@ def main(argv=None):
     parser.add_argument('--previous-pvfs', type=Path, help='baseline preview gt.pvfs')
     parser.add_argument('--reserved-manifest', type=Path, action='append', default=[],
                         help='extra preview manifest whose inserted slots must be avoided')
+    parser.add_argument('--descriptions', type=Path,
+                        help='optional local JSON file containing GT4 vehicle descriptions and dealer dialogues')
     parser.add_argument('--isolate-words', action='store_true',
                         help='give every new path a disjoint 32-slot index word (conservative allocation)')
     args = parser.parse_args(argv)
@@ -564,6 +662,7 @@ def main(argv=None):
         plaintext_archive=args.plaintext_archive, runtime_pack_path=args.runtime_pack,
         previous_manifest=args.previous_manifest, previous_pvfs=args.previous_pvfs,
         reserved_manifests=args.reserved_manifest, isolate_words=args.isolate_words,
+        descriptions_path=args.descriptions,
     )
     print(f"GT4 preview written: {args.out} ({len(manifest.get('cars', {}))} cars)")
     print(f"ADMISSION OK: {report['cars']} cars, {report['inserted']} inserted paths")

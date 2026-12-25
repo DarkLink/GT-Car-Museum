@@ -110,24 +110,26 @@ class TestAdmissionGraph(unittest.TestCase):
 
     def test_installed_explicit_profile_checks_both_axles_and_all_compounds(self):
         tables = valid_tables()
-        cars = {k: dict(v, gt4_tire_lips_mm=[3, 3], stock_axles=[[30, 40, 50, 802]] * 2)
+        cars = {k: dict(v, gt4_invisible_tire=True, gt4_invisible_tire_model_id=9404,
+                        gt4_tire_lips_mm=[18, 18], stock_axles=[[30, 40, 50, 802]] * 2)
                 for k, v in CARS.items()}
         tables["NormalWHEEL"] = _table("NormalWHEEL", 616, [{
             0: 800, 8: "test_car__gt6", 0x10: 19001, 0x14: 96000001, 0x58: "test_car__gt6",
-            0x34: 1, 0x38: 1, 0x68: 943, 0x6C: 943,
+            0x34: 1, 0x38: 1, 0x54: 0, 0x68: 940, 0x6C: 940,
         }])
-        tables["TIRE_SET"] = _table("TIRE_SET", 64, [{0: 943, **{o: 9403 for o in range(32, 56, 4)}}])
+        tables["TIRE_SET"] = _table("TIRE_SET", 64, [{0: 940, **{o: 9400 for o in range(32, 56, 4)}}])
         tables["TIRE_MATERIAL"] = _table("TIRE_MATERIAL", 120, [{
-            0: 9403, 4: stock_import.GT4_TIRE_MATERIAL_DONOR_FAMILY, 16: 23,
+            0: 9400, 4: stock_import.GT4_TIRE_MATERIAL_DONOR_FAMILY, 16: 9404,
         }])
         wheel, ts, tm = (tables[t].rows[0] for t in ("NormalWHEEL", "TIRE_SET", "TIRE_MATERIAL"))
         struct.pack_into("<6f", wheel, 0x1C, 25, 0, 50, 25, 0, 50)
         struct.pack_into("<2f", wheel, 0x3C, 802, 802)
-        struct.pack_into("<9f", tm, 0x18, *stock_import.gt4_tire_profile(30, 802))
+        struct.pack_into("<9f", tm, 0x18, *stock_import.GT4_INVISIBLE_TIRE_PROFILE)
         admission.verify_car_links(tables.__getitem__, cars)
         for target, off, fmt, value in ((wheel, 0x38, "I", 0), (wheel, 0x3C, "f", 635),
+                                        (wheel, 0x54, "I", 0x101),
                                         (tm, 0x18, "f", 231), (tm, 0x1C, "f", -1),
-                                        (tm, 0x20, "f", 0.92), (tm, 0x10, "I", 0),
+                                        (tm, 0x20, "f", 0.02), (tm, 0x10, "I", 0),
                                         (tm, 0x04, "I", 23), (ts, 0x34, "I", 0)):
             original = target[off:off+4]
             struct.pack_into("<" + fmt, target, off, value)
@@ -152,6 +154,17 @@ class TestAdmissionGraph(unittest.TestCase):
         for front, rear in ((0, 24), (18, 25), (24, 18)):
             struct.pack_into("<2d", row, 0x100, front, rear)
             with self.assertRaisesRegex(ValueError, "limr readback"):
+                admission.verify_car_links(tables.__getitem__, cars)
+
+    def test_single_front_camber_gain_readback(self):
+        tables = valid_tables()
+        cars = {k: dict(v, gt4_single_front_camber_gain=0.01) for k, v in CARS.items()}
+        row = tables["SUSPENSION"].rows[0]
+        struct.pack_into("<d", row, 0x60, 0.01)
+        admission.verify_car_links(tables.__getitem__, cars)
+        for bad in (0.0, 0.05):
+            struct.pack_into("<d", row, 0x60, bad)
+            with self.assertRaisesRegex(ValueError, "camber gain override readback"):
                 admission.verify_car_links(tables.__getitem__, cars)
 
     def test_valid_graph_passes(self) -> None:

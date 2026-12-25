@@ -76,12 +76,25 @@ def _verify_gt4_tire(label, spec, axle, wheel, material):
                  f"{label}: GT4 explicit diameter mismatch")
     _require(material is not None and len(material) >= 0x3C, f"{label}: missing GT4 tire material")
     profile = struct.unpack_from("<9f", material, 0x18)
-    expected = stock_import.gt4_tire_profile(rim, diameter)
+    swap_flags = struct.unpack_from("<I", wheel, 0x54)[0]
+    if spec.get("gt4_invisible_tire"):
+        expected_model = spec.get("gt4_invisible_tire_model_id")
+        _require(expected_model is not None and swap_flags == 0,
+                 f"{label}: GT4 invisible tire requires wheel-swap lock (+0x54=0) and model id")
+        expected = stock_import.GT4_INVISIBLE_TIRE_PROFILE
+    else:
+        expected_model = stock_import.GT4_TUCKED_TIRE_MODEL_ID
+        _require(swap_flags == 0x101,
+                 f"{label}: GT4 tucked tire expected wheel-swap flag 0x101, got {swap_flags:#x}")
+        expected = stock_import.gt4_tire_profile(rim, diameter)
     _require(profile[0] == expected[0] == spec["gt4_tire_lips_mm"][axle]
              and all(math.isclose(a, b, abs_tol=1e-6) for a, b in zip(profile, expected))
              and struct.unpack_from("<I", material, 0x04)[0] == stock_import.GT4_TIRE_MATERIAL_DONOR_FAMILY
-             and struct.unpack_from("<I", material, 0x10)[0] == stock_import.GT4_TUCKED_TIRE_MODEL_ID,
+             and struct.unpack_from("<I", material, 0x10)[0] == expected_model,
              f"{label}: GT4 tire profile mismatch")
+    stock_import.verify_tire_material_profile(
+        profile, rim_in=rim, outer_diameter_mm=diameter, section_width_mm=width,
+    )
 
 
 def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any]]) -> dict[str, int]:
@@ -275,11 +288,21 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
                              and freqs == info["frequency_hz"],
                              f"{label}: GT4 single-front stability readback mismatch")
                 for axle, off in (("front", 0x2E0), ("rear", 0x300)):
+                    expected_preserved = (spec.get("gt4_arb_zero_preserved") or {}).get(axle)
+                    if expected_preserved is not None:
+                        actual = list(struct.unpack_from("<2d", sus_row, off))
+                        _require(actual == [0.0, 0.0],
+                                 f"{label}: GT4 {axle} zero anti-roll bar readback mismatch: {actual}")
                     expected = (spec.get("gt4_arb_zero_replaced") or {}).get(axle)
                     if expected is not None:
                         actual = list(struct.unpack_from("<2d", sus_row, off))
                         _require(actual == expected and all(x > 0 for x in actual),
                                  f"{label}: GT4 {axle} anti-roll bar readback mismatch")
+                expected_camber_gain = spec.get("gt4_single_front_camber_gain")
+                if expected_camber_gain is not None:
+                    actual_cg = su.f64(sus_row, 0x60)
+                    _require(math.isclose(actual_cg, float(expected_camber_gain), abs_tol=1e-9) and actual_cg > 0.0,
+                             f"{label}: GT4 single-front camber gain override readback mismatch: {actual_cg}")
                 sus_type = su.u32(sus_row, 0x318) if su.row_size >= 0x31C else 0
                 _require(0 <= sus_type < 12, f"{label}: ActiveSuspensionType {sus_type} outside engine table")
                 suspension_types[str(sus_type)] = suspension_types.get(str(sus_type), 0) + 1
@@ -420,6 +443,7 @@ def verify_preview(out: Path | str, *, manifest: Path | str | None = None,
                     except ValueError as exc:
                         raise ValueError(f"{path}: {exc}") from exc
             elif path.startswith(("tire/hq/m", "tire/race/m")):
+                from modkit.targets.gt7 import gt4_vehicle
                 data = vfs.read_node(vfs.lookup(path)[2])
                 _require(data[:4] == b'4LDM', f"{path}: invalid tire 4LDM header")
                 cpu_size, gpu_size = struct.unpack_from("<II", data, 8)
@@ -428,6 +452,12 @@ def verify_preview(out: Path | str, *, manifest: Path | str | None = None,
                 _require(gpu_size <= gpu_limit, f"{path}: tire GPU size {gpu_size} exceeds pool ceiling {gpu_limit}")
                 tire_mdl = gt7_mdl4.parse_mdl4(data, None)
                 _require(tire_mdl._mesh_cnt == 0, f"{path}: custom tire 4LDM must have _mesh_cnt == 0, got {tire_mdl._mesh_cnt}")
+                zfunc, flags = gt4_vehicle.read_invisible_tire_state(data)
+                _require(zfunc == gt4_vehicle.INVISIBLE_TIRE_ZFUNC_NEVER
+                         and (flags & (gt4_vehicle.INVISIBLE_TIRE_CLEAR_WRITE_MASK
+                                       | gt4_vehicle.INVISIBLE_TIRE_DEPTH_ENABLE_MASK))
+                         == gt4_vehicle.INVISIBLE_TIRE_DEPTH_ENABLE_MASK,
+                         f"{path}: custom tire render state is not invisible (zfunc={zfunc:#x}, flags={flags:#010x})")
         from modkit.targets.gt7.surface_audit import lamps
         from modkit.targets.gt7.cockpit import pose_mismatch
         from modkit.targets.gt7 import gt4_vehicle, stock_import

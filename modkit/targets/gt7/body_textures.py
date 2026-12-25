@@ -202,10 +202,14 @@ class BodyAtlas:
             buf[vb:vb+80] = plane.tobytes()
         else:
             report = None
-            image = _footprint(positions, indices, xz, mirrored=self.mirrored_ground)
+            strength = float(getattr(self, 'ground_shadow_strength', 0.83))
+            max_y = float(getattr(self, 'ground_shadow_max_y', 0.50))
+            image = _footprint(positions, indices, xz, mirrored=self.mirrored_ground,
+                               strength=strength, max_y=max_y)
         digest = _append_bc7(buf, mdl, 8, image, srgb=False)
         struct.pack_into('<I', buf, table, 8)
-        return {'slot': 8, 'size': list(image.size), 'bc7_sha256': digest, 'source': report}
+        return {'slot': 8, 'size': list(image.size), 'bc7_sha256': digest,
+                'source': report, 'strength': float(getattr(self, 'ground_shadow_strength', 0.83))}
 
 
 def _barycentric(tri, points):
@@ -216,7 +220,7 @@ def _barycentric(tri, points):
     return np.column_stack((1 - uv.sum(axis=1), uv))
 
 
-def _footprint(positions, indices, plane, *, mirrored):
+def _footprint(positions, indices, plane, *, mirrored, strength=0.83, max_y=0.50):
     """Rasterize the GT5 underbody and feather to white at the plane perimeter."""
     top = (positions[:, [0, 2]] - plane.min(axis=0)) / np.ptp(plane, axis=0)
     top[:, 1] = 1 - top[:, 1]
@@ -224,7 +228,7 @@ def _footprint(positions, indices, plane, *, mirrored):
     draw = ImageDraw.Draw(mask)
     xy = np.rint(top * mask.size).astype(int)
     tris = indices.reshape(-1, 3)
-    for tri in tris[positions[tris, 1].min(axis=1) < 0.50]:
+    for tri in tris[positions[tris, 1].min(axis=1) < float(max_y)]:
         draw.polygon(xy[tri].ravel().tolist(), fill=255)
     # This shader reads linear grayscale (white transmits all light), not alpha.
     soft = np.asarray(mask.filter(ImageFilter.GaussianBlur(14)), dtype=float)
@@ -232,7 +236,7 @@ def _footprint(positions, indices, plane, *, mirrored):
     edge = np.minimum.reduce((x, y, mask.width - 1 - x, mask.height - 1 - y))
     fade = np.clip((edge - 6) / 28, 0, 1)
     fade = fade * fade * (3 - 2 * fade)
-    gray = np.rint(255 - .83 * soft * fade).astype(np.uint8)
+    gray = np.rint(255 - float(strength) * soft * fade).astype(np.uint8)
     if mirrored:
         # Combine the port and starboard silhouettes *after* feathering
         # the perimeter, so there is no second fade at the mirror seam.

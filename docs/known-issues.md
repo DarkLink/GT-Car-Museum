@@ -20,13 +20,17 @@ read as a claim that every feature passed on a single final build.
   category-100 fallback, low-gear fallback and shared source audio. Offline
   stabilization deduplicates textured wheel slots (8/6 live slots, chrome
   template slots retired), filters body unclipped pure-black alpha masks and
-  duplicate multi-pass packets, keeps native tire-shape/material links for
-  `m0023` and collapses the render-only procedural tire profile for rims above
-  25 inches (explicit outer diameter and physics radius remain unchanged),
-  maps single-front target tread to `20 mm` with a `+0.010 m` visual offset on
-  `corner 0`, uses the native kart-type kinematics preset (caster 2.71875°),
-  native-median rebound limits, regression anti-roll bars and a 3.5 kgf/mm
-  front spring override for single-front stability. GT4 audio preserves the
+  duplicate multi-pass packets, keeps tucked native `m0023` tire-shape links
+  for swappable <=25-inch GT4 cars, and binds fixed-wheel/oversized GT4 cars
+  (`NoChangeWheel=1` or rim >25 inches) to an invisible zero-mesh `m0023`-derived
+  tire model with wheel-swap lock (`+0x54=0`), safe native-like profile and
+  crown convexity admission checks (explicit outer diameter and physics radius
+  remain unchanged). Single-front target tread maps to `20 mm` with a
+  `+0.010 m` visual offset on `corner 0` and an explicit front camber-gain
+  override (`SUSPENSION +0x60 = 0.01`, ~`1 deg/m`), passive fixed suspensions use the
+  native kart-type kinematics preset (caster 2.71875°), native-median rebound
+  limits, source springs, literal `0/0` anti-roll bars and a 15% unsprung mass
+  cap for lightweight corners (<100 kg; 35% otherwise). GT4 audio preserves the
   template track gains and encodes the idle-derived startup at its natural
   playback rate. Source body lamps/brake lighting, cockpit interior/meter,
   full palette texture selection, garage simulation-based PP and race entry,

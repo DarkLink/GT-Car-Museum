@@ -13,10 +13,6 @@ import numpy as np
 
 
 TIRES = (0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13)
-# A single front wheel is always simulated as two front corners on a 20 mm
-# track.  Stiffening that axle toward the native kart preset reduces load
-# transfer chatter and rollover without changing the visible wheel position.
-GT4_SINGLE_FRONT_SPRING_KGF_PER_MM = 3.5
 # Positive measurements use log space. The last three columns are signed.
 POSITIVE = (0, 1, 2, 3, 4, 9, 11, 13, 14, 15, 16, 17)
 
@@ -141,7 +137,6 @@ def _calibrate(label, phys, rows, stock, features):
         struct.pack_into('<d', dt, off, round(float(value), 3))
 
     result = {'class_samples': len(group), 'mr_samples': len(mr)}
-    single_front = phys['chassis'].get('topology') == 'single_front'
     for i, axle in enumerate(('front', 'rear')):
         # Quarter-car approximation. Use the estimated unsprung mass per wheel.
         share = phys['chassis']['front_weight_pct'] / 100
@@ -151,10 +146,10 @@ def _calibrate(label, phys, rows, stock, features):
         # The regression was fitted on road cars down to roughly 700 kg. For
         # lightweight veteran cars such as the 265-290 kg GT4 carriages its
         # extrapolated unsprung mass can exceed the whole axle corner, leaving
-        # a non-physical negative sprung mass. Keep the estimated value when
-        # it is physical; otherwise cap it at 35% of the corner mass.
-        # A single visible front wheel still has two simulated corners.
-        cap_ratio = 0.35
+        # a non-physical negative sprung mass. Cap lightweight corners
+        # (< 100 kg) at 15% to match light/spoked wheels and keep natural
+        # frequencies realistic; keep 35% for heavier cars.
+        cap_ratio = 0.15 if corner_mass < 100.0 else 0.35
         if unsprung > corner_mass * cap_ratio:
             clamped = round(corner_mass * cap_ratio, 3)
             result.setdefault('unsprung_mass_clamps', []).append({
@@ -171,11 +166,6 @@ def _calibrate(label, phys, rows, stock, features):
             hz = ratio * math.sqrt(rate * 9806.65 / mass) / (2 * math.pi)
             return round(round(hz * 20) / 20, 2)
         spring_rates = [float(r) for r in src[f'{axle}_spring_kgf_per_mm']]
-        if single_front and i == 0:
-            # Explicit single-front compatibility override; the source rates
-            # remain in physics.json under suspension.front_spring_kgf_per_mm.
-            spring_rates = [GT4_SINGLE_FRONT_SPRING_KGF_PER_MM] * 3
-            struct.pack_into('<3d', su, 0x120, *spring_rates)
         freq = [frequency(r) for r in spring_rates]
         if not 1 <= freq[0] <= freq[2] <= freq[1] <= 6.9:
             raise ValueError(f'Unsupported frequency for {label}: {freq}')
@@ -190,15 +180,14 @@ def _calibrate(label, phys, rows, stock, features):
             raise ValueError(f'Invalid anti-roll bar for {label}')
         step = 1 + math.floor(0.5 + 9 * (setting-1)/(count-1)) if adj else 1
         struct.pack_into('<d', su, start+24, step)
-        bar_zero_replaced = False
+        bar_zero_preserved = False
         if (not adj and count == 1
                 and bar['bands'][0]['min_raw'] == 0
                 and bar['bands'][0]['max_raw'] == 0):
-            # GT4 fixed stabilizer 0 means no adjustable bar. Writing literal
-            # zero into GT7's force fields removes all roll stiffness (no
-            # native class-9000 car has 0/0), so retain the regression pair
-            # and record the override explicitly.
-            bar_zero_replaced = True
+            # Preserve literal source 0/0 (no anti-roll bar) on fixed veteran
+            # cars rather than substituting a stiff modern regression bar.
+            struct.pack_into('<2d', su, start+8, 0.0, 0.0)
+            bar_zero_preserved = True
         ratios = []
         for j in range(2):
             off = 0x320 + 64*i + 32*j
@@ -214,16 +203,9 @@ def _calibrate(label, phys, rows, stock, features):
             ratios.append(default)
         result[axle] = {'frequency_hz': freq, 'damper_ratios': ratios, 'bar_step': step,
                         'sprung_kg_per_corner': round(mass, 2)}
-        if single_front and i == 0:
-            info = dict(source_spring_kgf_per_mm=src['front_spring_kgf_per_mm'],
-                        written_spring_kgf_per_mm=spring_rates,
-                        frequency_hz=freq)
-            phys['gt4_single_front_stability'] = info
-            result[axle]['single_front_stability'] = info
-        if bar_zero_replaced:
-            pair = list(struct.unpack_from('<2d', su, start+8))
-            phys.setdefault('gt4_arb_zero_replaced', {})[axle] = pair
-            result[axle]['bar_zero_replaced_by_regression'] = pair
+        if bar_zero_preserved:
+            phys.setdefault('gt4_arb_zero_preserved', {})[axle] = [0.0, 0.0]
+            result[axle]['bar_zero_preserved'] = [0.0, 0.0]
     return result
 
 

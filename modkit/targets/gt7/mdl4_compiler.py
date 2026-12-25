@@ -407,7 +407,8 @@ def load_glb_buckets(
                 if len(idx) != g['accessors'][prim['indices']]['count']:
                     raise ValueError('Incomplete static triangle list')
                 geometry = atlas.prepared_draw(g, bin_data, prim, pos, idx)
-                buckets.setdefault('paint', []).append(geometry)
+                if geometry is not None:
+                    buckets.setdefault('paint', []).append(geometry)
                 continue
 
             # Reposition origin-local GTM_SUSPENSION_{FL,FR,RL,RR} calipers/discs into the 4 wheel wells
@@ -745,6 +746,11 @@ def load_glb_buckets(
         )
     if wiper_base is not None:
         atlas.bake_wiper_base(merged['paint'], wiper_base)
+    if getattr(atlas, 'tail_geometry_mapped', None) is not None and not getattr(atlas, 'collecting', False):
+        merged['tail'] = tuple(
+            np.asarray(arr, dtype=np.uint32 if i == 3 else np.float32)
+            for i, arr in enumerate(atlas.tail_geometry_mapped)
+        )
     return merged
 
 

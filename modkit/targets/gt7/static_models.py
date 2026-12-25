@@ -25,18 +25,33 @@ class StaticAtlas(BodyAtlas):
     """Single local diffuse pass with embedded PNGs and pre-transformed positions."""
     finishing = mirrored_ground = short_indices = native_lod = True
 
-    def __init__(self, glb):
+    def __init__(self, glb, *, light_shapes=None, tail_geometry=None):
         self.charts = source_surfaces.InteriorAtlas(side=1024)
         self.sealed = self.primary_mapped = False
         self.derived = 0
+        self.light_shapes = set(light_shapes or ())
+        self.light_groups = {}
+        self.light_day_tris = 0
+        self.tail_geometry = tail_geometry
+        self.tail_geometry_mapped = None
+        self.tail_tris = 0
+        self._prim_seq = 0
         self.collecting = True
         pos, _, _, idx = compiler.load_glb_buckets(glb, atlas=self)["paint"]
         self.triangles = pos[idx]
         self.source_triangles = idx.size // 3
+        if self.tail_geometry is not None:
+            red_swatch = Image.new("RGBA", (16, 16), (235, 36, 24, 255))
+            self.charts.images["__tail_red__"] = red_swatch
+            self.charts.add("__tail_red__", red_swatch, self.tail_geometry)
+            self.tail_tris = len(self.tail_geometry[3]) // 3
         self.image = self.charts.finish()
         self.rects = self.charts.rects
         self.primary = next(iter(self.rects))
+        if self.tail_geometry is not None:
+            self.tail_geometry_mapped = self.charts.map("__tail_red__", self.tail_geometry)
         self.collecting = False
+        self._prim_seq = 0
 
     def prepared_draw(self, doc, blob, prim, pos, idx):
         if (doc.get("extras", {}).get("scope") != "static-inspection" or prim.get("mode", 4) != 4
@@ -62,6 +77,8 @@ class StaticAtlas(BodyAtlas):
             if missing:
                 nrm[zero] = compiler._compute_smooth_normals(pos, idx)[zero]
         geom = (pos, nrm, uv, idx)
+        seq = self._prim_seq
+        self._prim_seq += 1
         if self.collecting:
             self.derived += missing
             if key not in self.charts.images:
@@ -73,21 +90,32 @@ class StaticAtlas(BodyAtlas):
                         raise ValueError("Expected embedded PNG")
                     self.charts.images[key] = im.convert("RGBA")
             self.charts.add(key, self.charts.images[key], geom)
+            if prim.get("extras", {}).get("shape") in self.light_shapes:
+                self.light_day_tris += len(idx) // 3
             return geom
         self.primary_mapped = True
-        return self.charts.map(key, geom)
+        mapped = self.charts.map(key, geom)
+        if prim.get("extras", {}).get("shape") in self.light_shapes:
+            self.light_groups.setdefault("day", {})[seq] = mapped
+            self.light_groups.setdefault("lit", {})[seq] = geom
+            return None
+        return mapped
 
 
-def compile_snapshot(source, glb, suffix, resource, axles):
+def compile_snapshot(source, glb, suffix, resource, axles, *, light_shapes=None, tail_geometry=None):
     hq = suffix == "hq/body"
     if not hq and suffix != "race/body":
         raise ValueError("Expected a body layout")
-    atlas = StaticAtlas(glb)
+    atlas = StaticAtlas(glb, light_shapes=light_shapes, tail_geometry=tail_geometry)
     start = mdl4_builder.extract_shader_runtime(source)["old_gpu_code_start"]
     front, rear = axles
+    if front["ride"] >= 0.25:
+        atlas.ground_shadow_strength = 0.22
+        atlas.ground_shadow_max_y = 0.45
     inputs = (glb, None, front["z"], rear["z"], front["track"] / 2, rear["track"] / 2)
     data, stats = single_vehicle.compile_loose_body(source, inputs, atlas, hq)
-    if stats["total_tris"] != atlas.source_triangles or stats["total_verts"] > 65535:
+    expected_tris = atlas.source_triangles - atlas.light_day_tris + atlas.tail_tris
+    if stats["total_tris"] != expected_tris or stats["total_verts"] > 65535:
         raise ValueError("Static assembly requires one complete 16-bit draw")
     stats["ground_shadow_y"] = -(front["ride"] + 0.015)
     if front["ride"] >= 0.25:

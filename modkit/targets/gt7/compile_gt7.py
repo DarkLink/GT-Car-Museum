@@ -1257,8 +1257,9 @@ def build_preview(
         dkey = 'en' if lang == 'us' else ('cn' if lang in ('cn', 'tw') else lang)
         for spec in car_specs:
             lbl = spec['label']
-            ed_dsc.upsert('DescriptionCatch', f'DSC_{lbl}', spec['desc'][dkey])
-            ed_dsc.upsert('DescriptionLong', f'DSL_{lbl}', spec.get('histories', {}).get(lang, spec['desc'][dkey]))
+            catch = spec['desc'].get(lang, spec['desc'][dkey])
+            ed_dsc.upsert('DescriptionCatch', f'DSC_{lbl}', catch)
+            ed_dsc.upsert('DescriptionLong', f'DSL_{lbl}', spec.get('histories', {}).get(lang, catch))
 
     print('4/6 Compiling real GT5 Dome brand logos & GT5 3D MDL4/CAR5 models + thumbnails...')
     new_payloads: List[Tuple[str, bytes]] = list(audio_payloads or [])
@@ -1286,6 +1287,8 @@ def build_preview(
     compiled_reports: Dict[str, dict] = {}
     if expansion:
         new_payloads.extend(expansion.logos.items())
+        if getattr(expansion, 'shared_payloads', None):
+            new_payloads.extend(expansion.shared_payloads.items())
     for spec in car_specs:
         refresh = expansion and expansion.refresh_standard and 'preview_files' not in spec
         if expansion and not refresh:

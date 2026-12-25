@@ -162,21 +162,23 @@ The target pilot currently translates:
   diameter exceeds the 1000 mm native GT7 range. For rims over 25 inches,
   `NormalWHEEL` uses a 25-inch target rim and the original section width.
   Flags at `+0x34/+0x38` select explicit outer diameters at `+0x3c/+0x40`.
-  GT4 wheel meshes include rubber. Both tire shape links must resolve to the
-  native zero-mesh tire material (row 125, model `m0023`); `tire_shape=0` or
-  custom tire assets above the native tire pool limit leave the wheel-ready
-  flag unset and hide every wheel. For rims over 25 inches, `NormalWHEEL` uses
-  a clamped 25-inch target rim with `beadOffset=0`, while the cloned
-  `TIRE_MATERIAL` row keeps donor family `+0x04=27`, model `+0x10=23` and a
-  collapsed render-only profile `(3.0, -0.92, 0.02, 0.80, 0.02, 0.56, 0.0,
-  0.722, 0.277)` at `+0x18`. The runtime procedural tire shrinks from a
-  124–300 mm artificial sidewall to a thin hoop at the 25-inch bead radius;
-  the GT4 source rim and thin tire band remain visible and the explicit outer
-  diameter still feeds physics unchanged. A faint residual hoop may still be
-  visible around the spokes. Ordinary GT4 wheels retain the inset lip
-  calculation. Admission checks both model tiers, axle sizes, tire profiles
-  and all six material links per tire set. GT5/GT6 keep their stock tire
-  shapes.
+  GT4 wheel meshes include rubber. Both tire shape links must resolve to a
+  zero-mesh tire model within the native tire pool limit; `tire_shape=0` or
+  oversized custom tire assets leave the wheel-ready flag unset and hide every
+  wheel. Fixed-wheel or oversized (>25-inch) GT4 cars (`NoChangeWheel=1` or
+  rim > 25 inches) use a clamped 25-inch target rim with `beadOffset=0`, lock
+  stock wheels in GT Auto (`NormalWHEEL +0x54=0`), and bind `TIRE_SET 940` /
+  `TIRE_MATERIAL 9400` to an invisible zero-mesh tire 4LDM derived from native
+  `m0023` (depth compare set to NEVER with depth/RGB/alpha writes cleared while
+  depth test stays enabled). Their `TIRE_MATERIAL` profile keeps donor family
+  `+0x04=27` and a safe native-like envelope `(18.0, -0.92, 0.92, 0.80, 0.85,
+  0.56, 0.0, 0.722, 0.277)` as a shadow/depth belt-and-suspenders guard;
+  near-zero `f20`/`f28` values are rejected because they blow up the crown
+  Bezier control point into multi-meter cylinders. Ordinary swappable GT4
+  wheels (`NoChangeWheel=0`, <=25 inches) keep `+0x54=0x101` and the tucked
+  native `m0023` lip calculation. Admission checks both model tiers, axle
+  sizes, tire-swap locks, invisible render state, profile convexity bounds and
+  all six material links per tire set. GT5/GT6 keep their stock tire shapes.
 - CAR5 `info` bounds, axle Z, tire diameter, steering pose and the 25 GT4
   camera mounts. Mounts 0–24 map to the same indices; slot 2 reuses the chase
   mount, and slots 26–29/33 are derived for cockpit/rear/mirror views because
@@ -227,19 +229,19 @@ tires with no native width candidate use `section_mm / 25.4` inches and record
 Target performance calibration is still an offline estimate. Source
 `physics.json` retains `tread_front_mm = 0` for single-front cars, while
 `effective_tread_front_mm()` writes `20.0 mm` into `CHASSIS +0x0E0` and
-`MODEL_INFO +0x90`. The unsprung mass estimate has a shared upper bound of
-35% of the simulated corner mass. Fixed-wheel cars with passive suspension,
+`MODEL_INFO +0x90`, and `suspension_row()` supplies an explicit front camber
+gain override (`SUSPENSION +0x60 = 0.01`, ~`1 deg/m`, checked by admission via
+`gt4_single_front_camber_gain`) so automatic camber-gain estimation does not
+diverge inversely with the narrow virtual front track. The unsprung mass estimate is capped at 15% of simulated
+corner mass for lightweight corners (<100 kg, such as the 265–290 kg 1886
+carriages) and 35% for heavier cars. Fixed-wheel cars with passive suspension,
 fixed ride height, no stroke camber, zero stabilizers and paired zero
 `limr` use the native kart type-0 kinematics preset (zero roll geometry with
 non-zero caster `2.71875°` at `CHASSIS +0x1AC`) rather than an all-zero block.
-They preserve both source `brmargin` and `brtouch` pairs. Paired zero rebound
-limits map to the native median (`120 mm`) experimentally. Source zero
-stabilizers are replaced by the regression anti-roll pair (for the carriages
-`972/341`) because no native class-9000 car has zero roll stiffness.
-Single-front cars additionally override the front spring to `3.5 kgf/mm`
-(about `4.5 Hz`) as a compatibility measure for the two simulated front
-contacts on a `20 mm` track; the source spring remains in `physics.json` and
-the override is recorded in the manifest. The fitted shop PP is clamped to
+They preserve both source `brmargin` and `brtouch` pairs, source `1.5 kgf/mm`
+springs, and literal `0/0` anti-roll bars (`gt4_arb_zero_preserved`). Paired
+zero rebound limits map to the native median (`120 mm`) experimentally. The
+fitted shop PP is clamped to
 the estimator's training floor (`256.24` for both carriages), while GT7's
 garage and race regulation use a separate simulation-based PP. That dynamic
 calculation remains unverified and may be rejected or aborted for these

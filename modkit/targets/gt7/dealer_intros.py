@@ -49,7 +49,10 @@ def register(open_ed, save_ed, specs, languages, *, pack=None):
             table.set_str(row, 0x40, label)
             table.rows.append(row)
             for lang in languages:
-                pages = spec['intro'][lang] if 'intro' in spec else scripts[spec['ir_key']][lang]
+                owner_key = 'intro_brand' if owner == 'BrandCentralOwner' else 'intro_used'
+                pages = (spec.get(owner_key) or {}).get(lang)
+                if not pages:
+                    pages = spec['intro'][lang] if 'intro' in spec else scripts[spec['ir_key']][lang]
                 text = '<p/>\n'.join(pages).replace('\n', '\r\n')
                 messages[lang].append((f'BuddyContentCar{owner}', key, text))
         save_ed(table)

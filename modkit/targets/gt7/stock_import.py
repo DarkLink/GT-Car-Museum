@@ -34,24 +34,37 @@ GT4_TUCKED_TIRE_MODEL_ID = 23
 GT4_TUCKED_TIRE_MARGIN_MM = 12.0
 GT4_TUCKED_TIRE_WIDTH_DELTA = -0.92
 GT4_NEUTRAL_LIP_MM = 18
-# GT7's procedural tire uses a byte-sized rim radius (max 25.5 in). GT4's
-# 26-45 in spoked wheels cannot express their true rim there, so the clamped
-# 25 in rim leaves a 124-300 mm procedural sidewall covering the source wheel.
-# Keep NormalWHEEL and physics untouched; collapse the render-only profile
-# (sidewall/shoulder fractions near zero) so the procedural ring shrinks from
-# 45% of the wheel radius to a ~5 mm-tall hoop at the 25 in bead radius.
-# Small positive values avoid 0/0 in the target's slope/arc-length builder.
+# GT7's procedural tire uses a byte-sized rim radius (max 25.5 in). Fixed-wheel
+# and oversized GT4 wheels (>=26 in or NoChangeWheel=1) keep explicit outer
+# diameter for physics and use an invisible zero-mesh tire 4LDM (derived from
+# native m0023) together with a wheel-swap lock (+0x54=0). The TIRE_MATERIAL
+# profile remains a safe native-like envelope (never near-zero f20/f28, which
+# blows up the crown Bezier control point into multi-meter cylinders) as a
+# belt-and-suspenders guard for shadow/depth passes.
 GT4_CLAMPED_TIRE_RIM_IN = 25.0
-GT4_COLLAPSED_TIRE_BEAD_MM = 3
-GT4_COLLAPSED_TIRE_SHAPE = (0.02, 0.80, 0.02, 0.56, 0.0, 0.722, 0.277)
+GT4_INVISIBLE_TIRE_SET_ID = 940
+GT4_INVISIBLE_TIRE_MATERIAL_ID = 9400
+GT4_SAFE_TIRE_SHAPE = (0.92, 0.80, 0.85, 0.56, 0.0, 0.722, 0.277)
+GT4_INVISIBLE_TIRE_PROFILE = (
+    float(GT4_NEUTRAL_LIP_MM), GT4_TUCKED_TIRE_WIDTH_DELTA,
+) + GT4_SAFE_TIRE_SHAPE
 GT4_TIRE_MATERIAL_DONOR_FAMILY = 27  # native row 125 +0x04 (model id is +0x10=23)
+
+
+def gt4_uses_invisible_tire(phys: dict) -> bool:
+    """True when a GT4 car locks stock wheels or exceeds GT7's 25-inch rim byte."""
+    if not phys or 'gt4_raw' not in phys:
+        return False
+    car = phys['gt4_raw'].get('car') or {}
+    if int(car.get('NoChangeWheel') or 0) == 1:
+        return True
+    return any(rim > 25.0 for rim, _, _, _ in gt4_wheel_specs_from_physics(phys))
 
 
 def gt4_tucked_tire_lip_mm(rim_in: float, diameter_mm: float) -> int:
     """Return the procedural profile lip, independent of the wheel bead."""
     if rim_in > 25.0:
-        # Collapsed profile: 3 mm bead height; see gt4_tire_profile().
-        return GT4_COLLAPSED_TIRE_BEAD_MM
+        return GT4_NEUTRAL_LIP_MM
     eff_rim_r = float(rim_in) * 25.4 / 2.0
     outer_r = float(diameter_mm) / 2.0
     return max(0, int(round(outer_r - eff_rim_r - GT4_TUCKED_TIRE_MARGIN_MM)))
@@ -60,11 +73,40 @@ def gt4_tucked_tire_lip_mm(rim_in: float, diameter_mm: float) -> int:
 def gt4_tire_profile(rim_in: float, diameter_mm: float) -> tuple[float, ...]:
     """Return the nine TIRE_MATERIAL floats at +0x18 for one GT4 axle."""
     lip = gt4_tucked_tire_lip_mm(rim_in, diameter_mm)
-    if rim_in > 25.0:
-        return (float(lip), GT4_TUCKED_TIRE_WIDTH_DELTA) + GT4_COLLAPSED_TIRE_SHAPE
-    # Native row-125 residual fields are kept for the tucked (<=25 in) path.
-    return (float(lip), GT4_TUCKED_TIRE_WIDTH_DELTA,
-            0.92, 0.80, 0.85, 0.56, 0.0, 0.722, 0.277)
+    return (float(lip), GT4_TUCKED_TIRE_WIDTH_DELTA) + GT4_SAFE_TIRE_SHAPE
+
+
+def verify_tire_material_profile(
+    profile, *, rim_in: float, outer_diameter_mm: float, section_width_mm: float,
+) -> float:
+    """Reject out-of-envelope tire profiles that blow up the crown Bezier arc."""
+    import math
+    if len(profile) != 9 or not all(math.isfinite(float(v)) for v in profile):
+        raise ValueError(f'Invalid TIRE_MATERIAL profile length/values: {profile!r}')
+    bead, f1c, f20, f24, f28 = (float(profile[i]) for i in range(5))
+    if not (18.0 <= bead <= 500.0):
+        raise ValueError(f'GT4 TIRE_MATERIAL bead {bead} outside [18, 500]')
+    if not (-0.95 <= f1c <= 0.20):
+        raise ValueError(f'GT4 TIRE_MATERIAL f1c {f1c} outside [-0.95, 0.20]')
+    if not (0.45 <= f20 <= 0.96):
+        raise ValueError(f'GT4 TIRE_MATERIAL f20 {f20} outside [0.45, 0.96]')
+    if not (0.50 <= f24 <= 0.98):
+        raise ValueError(f'GT4 TIRE_MATERIAL f24 {f24} outside [0.50, 0.98]')
+    if not (0.40 <= f28 <= 0.995):
+        raise ValueError(f'GT4 TIRE_MATERIAL f28 {f28} outside [0.40, 0.995]')
+    r_rim = min(float(rim_in), GT4_CLAMPED_TIRE_RIM_IN) * 0.0127
+    r_out = float(outer_diameter_mm) * 0.0005
+    sidewall = max(0.0, r_out - r_rim)
+    dx = 0.0005 * (1.0 + f1c) * float(section_width_mm) * f24
+    dy = (1.0 - f28) * (1.0 - f20) * sidewall
+    if dx <= 1e-4:
+        raise ValueError(f'GT4 TIRE_MATERIAL crown dx too small: {dx}')
+    bulge = 0.5 * dy * dy / dx
+    if bulge > 0.10:
+        raise ValueError(
+            f'GT4 TIRE_MATERIAL crown Bezier bulge {bulge:.4f} m exceeds 0.10 m limit'
+        )
+    return bulge
 
 
 def gt4_wheel_bead_mm(rim_in: float, diameter_mm: float) -> int:
@@ -327,30 +369,43 @@ def make_wheel(editor, spec, widths):
         if rim > 25.0:
             # GT7's procedural tire derives its rim radius from a uint8
             # (rim_in * 10 mod 256). Clamp to the native 25 in maximum and
-            # use flag=1 explicit outer diameter; the matching TIRE_MATERIAL
-            # profile is collapsed so the procedural ring is thin and stays
-            # inside the source wheel hub/spokes.
+            # use flag=1 explicit outer diameter; fixed/oversized GT4 cars
+            # bind to the invisible zero-mesh tire model with wheel-swap lock.
             editor.set_u32(row, 0x34 + 4 * i, 1)
             struct.pack_into('<f', row, 0x3C + 4 * i, float(diameter))
             spec.setdefault('wheel_rim_clamps', []).append({
                 'axle': i,
                 'source_rim_in': rim,
                 'written_rim_in': GT4_CLAMPED_TIRE_RIM_IN,
-                'procedural_tire': 'collapsed_profile',
+                'procedural_tire': 'invisible_m0023',
                 'explicit_diameter_mm': diameter,
             })
             written_axles.append((GT4_CLAMPED_TIRE_RIM_IN, 0.0, width, diameter))
         else:
             written_axles.append((rim, aspect, width, diameter))
     write_wheel_sizes(row, written_axles)
-    is_gt4 = False
-    phys_path = Path(spec['ir_dir']) / 'physics.json'
-    if phys_path.is_file():
-        is_gt4 = 'gt4_raw' in json.loads(phys_path.read_text(encoding='utf-8'))
-    elif 'phys' in spec:
-        is_gt4 = 'gt4_raw' in spec['phys']
+    phys = spec.get('phys')
+    if phys is None:
+        phys_path = Path(spec['ir_dir']) / 'physics.json'
+        if phys_path.is_file():
+            phys = json.loads(phys_path.read_text(encoding='utf-8'))
+    is_gt4 = bool(phys and 'gt4_raw' in phys)
+    use_invisible = False
     if is_gt4:
+        use_invisible = bool(
+            int((phys['gt4_raw'].get('car') or {}).get('NoChangeWheel') or 0) == 1
+            or any(rim > 25.0 for rim, _, _, _ in axles)
+        )
+    if use_invisible:
+        # Lock stock wheels in GT Auto so bare aftermarket rims cannot be fitted
+        # over an invisible procedural tire.
+        editor.set_u32(row, 0x54, 0)
+        spec['gt4_invisible_tire'] = True
+        spec['gt4_tire_lips_mm'] = [GT4_NEUTRAL_LIP_MM, GT4_NEUTRAL_LIP_MM]
+        spec['tire_shape_ids'] = [GT4_INVISIBLE_TIRE_SET_ID, GT4_INVISIBLE_TIRE_SET_ID]
+    elif is_gt4:
         tucked = [gt4_tucked_tire_ids(rim, diameter) for rim, _, _, diameter in axles]
+        spec['gt4_invisible_tire'] = False
         spec['gt4_tire_lips_mm'] = [item[0] for item in tucked]
         spec['tire_shape_ids'] = [item[1] for item in tucked]
     else:
@@ -391,10 +446,12 @@ def make_wheel(editor, spec, widths):
     return row
 
 
-def ensure_tucked_tire_rows(open_ed, save_ed, lip_offsets_mm) -> list[dict]:
-    """Register GT4 tucked TIRE_MATERIAL and TIRE_SET rows backed by native m0023."""
+def ensure_tucked_tire_rows(
+    open_ed, save_ed, lip_offsets_mm, *, invisible_model_id: int | None = None,
+) -> list[dict]:
+    """Register GT4 tucked and optional invisible TIRE_MATERIAL/TIRE_SET rows."""
     lips = sorted({int(v) for v in lip_offsets_mm})
-    if not lips:
+    if not lips and invisible_model_id is None:
         return []
     for lip in lips:
         if not (0 <= lip <= 500):
@@ -412,6 +469,16 @@ def ensure_tucked_tire_rows(open_ed, save_ed, lip_offsets_mm) -> list[dict]:
         raise ValueError('Native TIRE_MATERIAL row 125 has unexpected format flags')
     tm_by_id = {tm.u32(r, 0): r for r in tm.rows}
     donor_family = tm.u32(base_tm, 0x04)  # 27 for native row 125; not the model id
+    if invisible_model_id is not None:
+        inv_tm = tm_by_id.get(GT4_INVISIBLE_TIRE_MATERIAL_ID)
+        if inv_tm is None:
+            inv_tm = bytearray(base_tm)
+            tm.set_u32(inv_tm, 0x00, GT4_INVISIBLE_TIRE_MATERIAL_ID)
+            tm.rows.append(inv_tm)
+            tm_by_id[GT4_INVISIBLE_TIRE_MATERIAL_ID] = inv_tm
+        tm.set_u32(inv_tm, 0x04, donor_family)
+        tm.set_u32(inv_tm, 0x10, int(invisible_model_id))
+        struct.pack_into('<9f', inv_tm, 0x18, *GT4_INVISIBLE_TIRE_PROFILE)
     for lip in lips:
         tm_id = GT4_TUCKED_TIRE_MATERIAL_BASE + lip
         tm_row = tm_by_id.get(tm_id)
@@ -422,17 +489,10 @@ def ensure_tucked_tire_rows(open_ed, save_ed, lip_offsets_mm) -> list[dict]:
             tm_by_id[tm_id] = tm_row
         tm.set_u32(tm_row, 0x04, donor_family)
         tm.set_u32(tm_row, 0x10, GT4_TUCKED_TIRE_MODEL_ID)
-        if lip == GT4_COLLAPSED_TIRE_BEAD_MM:
-            struct.pack_into(
-                '<9f', tm_row, 0x18,
-                float(lip), GT4_TUCKED_TIRE_WIDTH_DELTA, *GT4_COLLAPSED_TIRE_SHAPE,
-            )
-        else:
-            struct.pack_into(
-                '<9f', tm_row, 0x18,
-                float(lip), GT4_TUCKED_TIRE_WIDTH_DELTA,
-                0.92, 0.80, 0.85, 0.56, 0.0, 0.722, 0.277,
-            )
+        struct.pack_into(
+            '<9f', tm_row, 0x18,
+            float(lip), GT4_TUCKED_TIRE_WIDTH_DELTA, *GT4_SAFE_TIRE_SHAPE,
+        )
     tm.rows.sort(key=lambda r: tm.u32(r, 0))
     save_ed(tm)
 
@@ -442,6 +502,23 @@ def ensure_tucked_tire_rows(open_ed, save_ed, lip_offsets_mm) -> list[dict]:
         raise ValueError('Native TIRE_SET row 17 missing')
     ts_by_id = {ts.u32(r, 0): r for r in ts.rows}
     results = []
+    if invisible_model_id is not None:
+        inv_ts = ts_by_id.get(GT4_INVISIBLE_TIRE_SET_ID)
+        if inv_ts is None:
+            inv_ts = bytearray(base_ts)
+            ts.set_u32(inv_ts, 0x00, GT4_INVISIBLE_TIRE_SET_ID)
+            ts.rows.append(inv_ts)
+            ts_by_id[GT4_INVISIBLE_TIRE_SET_ID] = inv_ts
+        ts.set_str(inv_ts, 0x08, 'gt4_invisible_tire')
+        for off in (0x20, 0x24, 0x28, 0x2C, 0x30, 0x34):
+            ts.set_u32(inv_ts, off, GT4_INVISIBLE_TIRE_MATERIAL_ID)
+        results.append({
+            'lip_mm': GT4_NEUTRAL_LIP_MM,
+            'tire_set_id': GT4_INVISIBLE_TIRE_SET_ID,
+            'tire_material_id': GT4_INVISIBLE_TIRE_MATERIAL_ID,
+            'model_id': int(invisible_model_id),
+            'profile': 'invisible_m0023',
+        })
     for lip in lips:
         ts_id = GT4_TUCKED_TIRE_SET_BASE + lip
         tm_id = GT4_TUCKED_TIRE_MATERIAL_BASE + lip
@@ -451,9 +528,7 @@ def ensure_tucked_tire_rows(open_ed, save_ed, lip_offsets_mm) -> list[dict]:
             ts.set_u32(ts_row, 0x00, ts_id)
             ts.rows.append(ts_row)
             ts_by_id[ts_id] = ts_row
-        ts.set_str(ts_row, 0x08,
-                   'gt4_collapsed_tire' if lip == GT4_COLLAPSED_TIRE_BEAD_MM
-                   else f'gt4_tucked_tire_{lip}')
+        ts.set_str(ts_row, 0x08, f'gt4_tucked_tire_{lip}')
         for off in (0x20, 0x24, 0x28, 0x2C, 0x30, 0x34):
             ts.set_u32(ts_row, off, tm_id)
         results.append({
@@ -461,7 +536,7 @@ def ensure_tucked_tire_rows(open_ed, save_ed, lip_offsets_mm) -> list[dict]:
             'tire_set_id': ts_id,
             'tire_material_id': tm_id,
             'model_id': GT4_TUCKED_TIRE_MODEL_ID,
-            'profile': 'collapsed_profile' if lip == GT4_COLLAPSED_TIRE_BEAD_MM else 'tucked',
+            'profile': 'tucked',
         })
     ts.rows.sort(key=lambda r: ts.u32(r, 0))
     save_ed(ts)
@@ -677,6 +752,12 @@ def _vehicle_kind(phys) -> int:
 
 
 SINGLE_FRONT_PHYSICS_TREAD_MM = 20.0
+# Explicit front camber-gain override (scaled x100 into a signed byte at load,
+# giving ~1 deg/m rigid-fork gain). Leaving +0x60 at zero lets the engine
+# auto-compute camber gain inversely from half the front track, which diverges
+# (~4500 deg/m) on a 20 mm single-front proxy and flips the wheel upside down
+# under static sag.
+SINGLE_FRONT_CAMBER_GAIN_OVERRIDE = 0.01
 
 
 def effective_tread_front_mm(ch: dict) -> float:
@@ -1030,6 +1111,9 @@ def suspension_row(editor, phys):
                 phys['gt4_fixed_bumpstops'] = stops
                 struct.pack_into('<2d', row, 0xf0, *stops[2:])
             su_raw = dict(su_raw, limrF=limits['written'][0], limrR=limits['written'][1])
+            if (phys.get('chassis') or {}).get('topology') == 'single_front':
+                editor.set_f64(row, 0x60, SINGLE_FRONT_CAMBER_GAIN_OVERRIDE)
+                phys['gt4_single_front_camber_gain'] = SINGLE_FRONT_CAMBER_GAIN_OVERRIDE
         for pos, key, scale in (
             (0xe0, 'brmarginF', 1.0),
             (0xe8, 'brmarginR', 1.0),
