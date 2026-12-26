@@ -21,9 +21,9 @@ from PIL import Image
 
 from modkit.formats.gt7 import mdl4 as gt7_mdl4
 from modkit.frontends.gt4.assembly import Assembly, local_rims
-from modkit.targets.gt7 import mdl4_builder, mdl4_compiler as compiler, single_vehicle, stock_import, wheel_surfaces
+from modkit.targets.gt7 import car5_cameras, mdl4_builder, mdl4_compiler as compiler, mdl4_lights, single_vehicle, stock_import, wheel_surfaces
 from modkit.targets.gt7.source_surfaces import InteriorAtlas
-from modkit.targets.gt7.static_models import StaticAtlas, compile_snapshot, readback
+from modkit.targets.gt7.static_models import StaticAtlas, compile_snapshot, high_open_layout, readback
 
 WHEEL_SLOTS = {
     # Omit untextured mat-10 mirror-chrome slots (HQ 0/6/12/17, Race 9/17/25/33)
@@ -313,8 +313,51 @@ def compile_invisible_tire_model(raw: bytes) -> bytes:
     return bytes(out)
 
 
+def _wheel_shadow_slots(model):
+    slots = {}
+    for corner, side in enumerate(('front_left', 'front_right', 'rear_left', 'rear_right')):
+        group = f'FIX{corner+1}_wheel_shadow_{side}|FIX'
+        draws = model.walk_model_vm(group, lod_map={0: 0})
+        if len(draws) != 1:
+            raise ValueError(f'Expected one shadow draw for {group}')
+        slot = draws[0].mesh_idx
+        fmt, = struct.unpack_from('<I', model.data, model._mesh_tbl + slot*128 + 8)
+        fvf = model.fvfs[fmt]
+        if (slot in slots or fvf.stride1 != 12 or
+                [(a.name, a.dtype, a.count, a.stream, a.offset) for a in fvf.attrs]
+                != [('position', 6, 3, 0, 0)]):
+            raise ValueError(f'Incompatible wheel shadow slot for {group}')
+        slots[slot] = (corner, group)
+    return slots
+
+
+def verify_wheel_shadows(model, *, single_front, race):
+    from modkit.targets.gt7 import cockpit
+    for slot, (corner, group) in _wheel_shadow_slots(model).items():
+        mesh = model.decode_mesh(slot)
+        outer = model.decode_mesh(WHEEL_SLOTS[race][corner][0])
+        if single_front and corner == 1:
+            if mesh is not None or outer is not None:
+                raise ValueError('Unexpected right front wheel or shadow')
+            continue
+        if (mesh is None or outer is None or not np.array_equal(mesh.indices, outer.indices)
+                or not np.allclose(mesh.positions, outer.positions, atol=5e-4, rtol=0)):
+            raise ValueError(f'Wheel shadow does not match {group}')
+        row = cockpit._model_row(model, group)
+        radius, *center = struct.unpack_from('<4f', model.data, row+4)
+        ptr, = struct.unpack_from('<Q', model.data, row+72)
+        corners = np.frombuffer(model.data, '<f4', 24, ptr).reshape(-1, 3)
+        points = mesh.positions
+        if (not np.isfinite([radius, *center]).all() or not np.isfinite(corners).all()
+                or np.linalg.norm(points-center, axis=1).max() > radius + 1e-4
+                or (points.min(0) < corners.min(0) - 1e-4).any()
+                or (points.max(0) > corners.max(0) + 1e-4).any()):
+            raise ValueError(f'Wheel shadow clipped by {group} bounds')
+
+
 def compile_wheel_model(template: bytes, rim_path: Path, tire_path: Path, mounts,
                         suffix: str, resource: str, *,
+                        open_wheels: bool = False,
                         bead_offset_mm: tuple[float, float] = (0.0, 0.0)) -> tuple[bytes, dict]:
     """Compile a full source rim+tire wheel into the native 12-slot wheel rig."""
     if suffix not in ("hq/wheel", "race/wheel"):
@@ -324,6 +367,14 @@ def compile_wheel_model(template: bytes, rim_path: Path, tire_path: Path, mounts
     model = gt7_mdl4.parse_mdl4(template, None)
     live = wheel_slot_map(atlas.corners, race)
     out = bytearray(template)
+    if open_wheels:
+        from modkit.targets.gt7 import cockpit
+        for slot, (corner, group) in _wheel_shadow_slots(model).items():
+            if corner in atlas.corners:
+                if (race and slot in live) or (not race and live.get(slot) != corner):
+                    raise ValueError(f'Conflicting wheel shadow slot {slot}')
+                live[slot] = corner
+                cockpit._write_model_bounds(out, model, group, atlas.corners[corner][0])
     for slot in range(model._mesh_cnt):
         if slot in live:
             compiler._patch_mesh_entry_with_buffers(
@@ -350,6 +401,9 @@ def compile_wheel_model(template: bytes, rim_path: Path, tire_path: Path, mounts
             and math.isclose(readback_bead[1], patched_bead[1], abs_tol=1e-4)):
         raise ValueError(f"GT4 wheel beadOffset readback mismatch: {readback_bead} != {patched_bead}")
     checked = single_vehicle.check_loose_model(data, stats, suffix, native=False)
+    if open_wheels:
+        verify_wheel_shadows(checked, single_front=len(atlas.corners) == 3, race=race)
+        stats["source_shadow_bounds"] = True
     color = 6 if race else 4
     for tid, digest in stats["wheel_maps"].items():
         from modkit.targets.gt7.surface_audit import _texture
@@ -385,225 +439,16 @@ GT4_DRIVER_POSE_ADJUSTMENTS: dict[str, dict] = {
 }
 
 
-def _norm3(vec, fallback=(0.0, 0.0, -1.0)):
-    arr = np.asarray(vec, dtype=float)
-    n = float(np.linalg.norm(arr))
-    if not math.isfinite(n) or n < 1e-5:
-        return tuple(float(v) for v in fallback)
-    return tuple(float(v / n) for v in arr)
-
-
-def _ortho_up(direction):
-    d = np.asarray(direction, dtype=float)
-    up = np.array([0.0, 1.0, 0.0], dtype=float)
-    if abs(float(np.dot(d, up))) > 0.95:
-        up = np.array([0.0, 0.0, 1.0], dtype=float)
-    proj = up - float(np.dot(d, up)) * d
-    return _norm3(proj, fallback=(0.0, 1.0, 0.0))
-
-
-def _lamp_dir(lamp: dict, fallback=(0.0, 0.0, -1.0)):
-    pos = np.asarray(lamp.get("position", (0.0, 0.0, 0.0)), dtype=float)
-    pt = np.asarray(lamp.get("point", pos), dtype=float)
-    diff = pt - pos
-    if float(np.linalg.norm(diff)) > 1e-4:
-        return _norm3(diff, fallback=fallback)
-    axes = lamp.get("axes")
-    if axes and len(axes) >= 3:
-        return _norm3((-axes[2][0], -axes[2][1], -axes[2][2]), fallback=fallback)
-    return fallback
-
-
 def _car4_lamp_groups(lamps: dict | None) -> tuple[list[dict], list[dict]]:
-    if not lamps:
-        return [], []
-    front = list(lamps.get("front_lamps") or [])
-    rear = list(lamps.get("tail_flares") or []) or list(lamps.get("unknown_lights") or [])
+    front, rear, _rev = mdl4_lights._car4_lamp_groups(lamps)
     return front, rear
 
 
 def patch_mdl4_lights(data: bytes, lamps: dict | None, *,
-                      hq: bool, is_carriage: bool = False) -> tuple[bytes, dict]:
-    """Zero donor MDL4 +0x178 dynamic lights/flares and retarget to source GT4 lamps."""
-    buf = bytearray(data)
-    if buf[:4] != b"4LDM" or len(buf) < 0x180:
-        raise ValueError("Invalid body 4LDM for light patching")
-    p178 = struct.unpack_from("<Q", buf, 0x178)[0]
-    if not (0 < p178 <= len(buf) - 0x90):
-        raise ValueError(f"MDL4 +0x178 light block out of bounds: {p178:#x}")
-    sp_start = struct.unpack_from("<Q", buf, p178 + 0x30)[0]
-    sp_end = struct.unpack_from("<Q", buf, p178 + 0x40)[0]
-    if not (p178 < sp_start <= sp_end <= len(buf)) or (sp_end - sp_start) % 0x50 != 0:
-        raise ValueError(f"Unexpected MDL4 spotlight range: {sp_start:#x}..{sp_end:#x}")
-    n_sp = (sp_end - sp_start) // 0x50
-
-    p60 = struct.unpack_from("<Q", buf, p178 + 0x60)[0]
-    if not (0 < p60 <= len(buf) - 0x18):
-        raise ValueError(f"MDL4 +0x178/+0x60 flare header out of bounds: {p60:#x}")
-    n60, str60 = struct.unpack_from("<II", buf, p60)
-    arr60 = struct.unpack_from("<Q", buf, p60 + 0x10)[0]
-    if str60 != 0x60 or not (0 < arr60 <= len(buf) - n60 * str60):
-        raise ValueError(f"Unexpected MDL4 flare array: count={n60}, stride={str60:#x}, arr={arr60:#x}")
-
-    p68 = struct.unpack_from("<Q", buf, p178 + 0x68)[0]
-    p80 = struct.unpack_from("<Q", buf, p178 + 0x80)[0]
-    if not (p178 < p68 <= p80 <= len(buf)) or (p80 - p68) % 0x4C != 0:
-        raise ValueError(f"Unexpected MDL4 point-flare range: {p68:#x}..{p80:#x}")
-    n68 = (p80 - p68) // 0x4C
-
-    # Zero every donor spotlight, directional flare, and point corona first.
-    for i in range(n_sp):
-        b = sp_start + i * 0x50
-        struct.pack_into("<f", buf, b + 0x0C, 0.0)
-        struct.pack_into("<3f", buf, b + 0x30, 0.0, 0.0, 0.0)
-    for i in range(n60):
-        b = arr60 + i * 0x60
-        struct.pack_into("<3f", buf, b + 0x30, 0.0, 0.0, 0.0)
-    for i in range(n68):
-        b = p68 + i * 0x4C
-        struct.pack_into("<f", buf, b + 0x1C, 0.0)
-        struct.pack_into("<3f", buf, b + 0x20, 0.0, 0.0, 0.0)
-
-    front, rear = _car4_lamp_groups(lamps)
-    if not front and not rear:
-        return bytes(buf), {
-            "mode": "disabled",
-            "spotlights_total": n_sp,
-            "spotlights_active": 0,
-            "flares_total": n60,
-            "flares_active": 0,
-            "coronas_total": n68,
-            "coronas_active": 0,
-        }
-
-    sp_active = 0
-    fl_active = 0
-    co_active = 0
-    mode = "carriage" if is_carriage else "road"
-
-    def _side_targets(items, *, forward: bool):
-        left = [l for l in items if float(l["position"][0]) < 0]
-        right = [l for l in items if float(l["position"][0]) > 0]
-        key = "position" if forward else "point"
-        if hq:
-            pts = []
-            for group in (left, right):
-                if group:
-                    arr = np.asarray([g[key] for g in group], dtype=float)
-                    pts.append(tuple(float(v) for v in arr.mean(axis=0)))
-            return pts
-        arr = np.asarray([g[key] for g in items], dtype=float)
-        return [tuple(float(v) for v in arr.mean(axis=0))]
-
-    def _write_sp(idx, pos, rng, direction, rgb):
-        nonlocal sp_active
-        b = sp_start + idx * 0x50
-        d = _norm3(direction)
-        up = _ortho_up(d)
-        struct.pack_into("<4f", buf, b + 0x00, pos[0], pos[1], pos[2], float(rng))
-        struct.pack_into("<3f", buf, b + 0x10, d[0], d[1], d[2])
-        struct.pack_into("<3f", buf, b + 0x20, up[0], up[1], up[2])
-        struct.pack_into("<3f", buf, b + 0x30, float(rgb[0]), float(rgb[1]), float(rgb[2]))
-        sp_active += 1
-
-    if front:
-        fwd_front = [l for l in front if float(l.get("axes", ((0, 0, 0),) * 3)[2][2]) > 0.5]
-        if not fwd_front:
-            fwd_front = list(front)
-        fwd_front.sort(key=lambda l: float(l["position"][0]))
-        f_pts = _side_targets(fwd_front, forward=True)
-        for i in range(n_sp):
-            ch = struct.unpack_from("<I", buf, sp_start + i * 0x50 + 0x3C)[0]
-            if ch not in (1, 2):
-                continue
-            if not f_pts:
-                continue
-            slot_x = struct.unpack_from("<f", buf, sp_start + i * 0x50)[0]
-            if hq and len(f_pts) == 2:
-                pos = f_pts[0] if slot_x < 0 else f_pts[1]
-            else:
-                pos = f_pts[0]
-            if is_carriage:
-                z_pos = pos[2] - 0.015
-                aim_x = (-0.08 if pos[0] < 0 else 0.08) if hq else 0.0
-                direction = (aim_x, -0.22, -0.97)
-                if ch == 1:
-                    rng, rgb = 35.0, ((28.0, 17.5, 5.5) if hq else (56.0, 35.0, 11.0))
-                else:
-                    rng, rgb = 55.0, ((52.0, 32.0, 10.0) if hq else (104.0, 64.0, 20.0))
-                _write_sp(i, (pos[0], pos[1], z_pos), rng, direction, rgb)
-            else:
-                aim_x = (-0.12 if pos[0] < 0 else 0.12) if hq else 0.0
-                direction = (aim_x, -0.25, -0.96)
-                if ch == 1:
-                    rgb = (73.5, 67.6, 57.3) if hq else (384.5, 353.7, 299.9)
-                else:
-                    rgb = (168.7, 155.2, 131.6) if hq else (2173.6, 1999.7, 1695.4)
-                _write_sp(i, pos, 200.0, direction, rgb)
-
-        fl_rgb = (22.0, 13.5, 4.2) if is_carriage else (75.0, 64.0, 48.0)
-        for i, lamp in enumerate(front[:min(4, n60)]):
-            b = arr60 + i * 0x60
-            pt = tuple(float(v) for v in lamp.get("point", lamp["position"]))
-            d = _lamp_dir(lamp, fallback=(0.0, 0.0, -1.0))
-            up = _ortho_up(d)
-            struct.pack_into("<3f", buf, b + 0x00, pt[0], pt[1], pt[2])
-            struct.pack_into("<3f", buf, b + 0x10, d[0], d[1], d[2])
-            struct.pack_into("<3f", buf, b + 0x20, up[0], up[1], up[2])
-            struct.pack_into("<3f", buf, b + 0x30, *fl_rgb)
-            fl_active += 1
-
-        co_rgb = (3.5, 2.2, 0.7) if is_carriage else (6.0, 5.2, 3.8)
-        for i, lamp in enumerate(fwd_front[:n68]):
-            b = p68 + i * 0x4C
-            pt = tuple(float(v) for v in lamp.get("point", lamp["position"]))
-            struct.pack_into("<4f", buf, b + 0x10, pt[0], pt[1], pt[2], 0.018)
-            struct.pack_into("<3f", buf, b + 0x20, *co_rgb)
-            co_active += 1
-
-    if rear:
-        rear_sorted = sorted(rear, key=lambda l: float(l["position"][0]))
-        r_pts = _side_targets(rear_sorted, forward=False)
-        for i in range(n_sp):
-            ch = struct.unpack_from("<I", buf, sp_start + i * 0x50 + 0x3C)[0]
-            if ch != 0:
-                continue
-            slot_x = struct.unpack_from("<f", buf, sp_start + i * 0x50)[0]
-            if hq and len(r_pts) == 2:
-                pos = r_pts[0] if slot_x < 0 else r_pts[1]
-            else:
-                pos = r_pts[0]
-            if is_carriage:
-                aim_x = (-0.15 if pos[0] < 0 else 0.15) if hq else 0.0
-                direction = (aim_x, -0.10, 0.98)
-                rng, rgb = 5.0, ((2.2, 0.25, 0.08) if hq else (4.0, 0.45, 0.14))
-            else:
-                aim_x = (-0.34 if pos[0] < 0 else 0.34) if hq else 0.0
-                direction = (aim_x, 0.0, 0.94)
-                rng, rgb = 10.0, ((4.05, 0.55, 0.17) if hq else (8.29, 1.24, 0.39))
-            _write_sp(i, pos, rng, direction, rgb)
-
-        r_fl_rgb = (6.0, 0.7, 0.2) if is_carriage else (15.0, 2.5, 1.2)
-        for slot_idx, lamp in zip((9, 10), rear_sorted):
-            if slot_idx >= n60:
-                continue
-            b = arr60 + slot_idx * 0x60
-            pt = tuple(float(v) for v in lamp.get("point", lamp["position"]))
-            struct.pack_into("<3f", buf, b + 0x00, pt[0], pt[1], pt[2])
-            struct.pack_into("<3f", buf, b + 0x10, 0.0, 0.0, 1.0)
-            struct.pack_into("<3f", buf, b + 0x20, 0.0, 1.0, 0.0)
-            struct.pack_into("<3f", buf, b + 0x30, *r_fl_rgb)
-            fl_active += 1
-
-    return bytes(buf), {
-        "mode": mode,
-        "spotlights_total": n_sp,
-        "spotlights_active": sp_active,
-        "flares_total": n60,
-        "flares_active": fl_active,
-        "coronas_total": n68,
-        "coronas_active": co_active,
-    }
+                      hq: bool, is_carriage: bool = False,
+                      boxes: dict | None = None) -> tuple[bytes, dict]:
+    """Delegate MDL4 +0x178 dynamic light/flare retargeting to ``mdl4_lights``."""
+    return mdl4_lights.patch_mdl4_lights(data, lamps, hq=hq, is_carriage=is_carriage, boxes=boxes)
 
 
 def _extract_daimler_rear_tail_geometry(root: Path, physics: dict, tier: str):
@@ -632,10 +477,12 @@ def _extract_daimler_rear_tail_geometry(root: Path, physics: dict, tier: str):
 
 
 def compile_body_model(template: bytes, glb: Path, suffix: str, resource: str, axles, *,
-                       lamps: dict | None = None, light_shapes=None, tail_geometry=None) -> tuple[bytes, dict]:
+                       lamps: dict | None = None, light_shapes=None, tail_geometry=None,
+                       donor_profile: dict | None = None) -> tuple[bytes, dict]:
     data, stats = compile_snapshot(template, glb, suffix, resource, axles,
-                                   light_shapes=light_shapes, tail_geometry=tail_geometry)
-    is_carriage = axles[0]["ride"] >= 0.25
+                                   light_shapes=light_shapes, tail_geometry=tail_geometry,
+                                   donor_profile=donor_profile, patch_lights=False)
+    is_carriage = high_open_layout(axles)
     data, light_stats = patch_mdl4_lights(data, lamps, hq=(suffix == "hq/body"), is_carriage=is_carriage)
     stats["mdl4_lights"] = light_stats
     single_vehicle.check_loose_model(data, stats, suffix, native=True)
@@ -737,25 +584,40 @@ def build_car5_info(template: bytes, car: dict, bounds, axles, *, model_code: st
         struct.pack_into("<3f", buf, off, *(xyz + delta))
     for off in (dst + 0x120, dst + 0x12C):
         translate(off)
-    def record(name):
-        at = buf.index(name + b"\0")
-        return buf.index(struct.pack("<Q", at))
-    translate(record(b"interior_driver") + 16)
-    seat = record(b"SEAT_BB")
-    if struct.unpack_from("<I", buf, seat + 8)[0] != 8:
-        raise ValueError("Unexpected GT7 seat box")
-    for i in range(8):
-        translate(seat + 12 + 12 * i)
-    def write_box(name, low, high):
-        ref = record(name)
-        if struct.unpack_from("<I", buf, ref + 8)[0] != 8:
-            raise ValueError(f"Unexpected GT7 box {name!r}")
+    is_carriage = high_open_layout(axles)
+    lo = [float(x) for x in bounds[:3]]
+    hi = [float(x) for x in bounds[3:]]
+    cx = (lo[0] + hi[0]) * 0.5
+    h = max(0.2, hi[1] - lo[1])
+    if is_carriage:
+        # Center the bench-seat box strictly inside BODY_BB instead of copying
+        # the donor jeep's off-center SEAT_BB (which protruded 53 cm on Daimler).
+        half_w = min(0.42, (hi[0] - lo[0]) * 0.35)
+        seat_lo = [cx - half_w, max(lo[1] + 0.10, float(new_hip[1]) - 0.16), max(lo[2] + 0.25, float(new_hip[2]) - 0.24)]
+        seat_hi = [cx + half_w, min(hi[1] - 0.02, float(new_hip[1]) + 0.34), min(hi[2] - 0.25, float(new_hip[2]) + 0.30)]
+        if not car5_cameras.write_car5_box(buf, b"SEAT_BB", seat_lo, seat_hi):
+            raise ValueError("Missing GT7 SEAT_BB box")
+    else:
+        def record(name):
+            at = buf.index(name + b"\0")
+            return buf.index(struct.pack("<Q", at))
+        seat = record(b"SEAT_BB")
+        if struct.unpack_from("<I", buf, seat + 8)[0] != 8:
+            raise ValueError("Unexpected GT7 seat box")
         for i in range(8):
-            corner = (high[0] if i & 1 else low[0],
-                      high[1] if i in (2, 3, 4, 5) else low[1],
-                      high[2] if i < 4 else low[2])
-            struct.pack_into("<3f", buf, ref + 12 + 12 * i, *corner)
-    write_box(b"BODY_BB", bounds[:3], bounds[3:])
+            translate(seat + 12 + 12 * i)
+    car5_cameras.retarget_car5_boxes_and_cameras(
+        buf,
+        bbox_min=bounds[:3],
+        bbox_max=bounds[3:],
+        donor_hip=old_hip,
+        source_hip=new_hip,
+        is_open_top=is_carriage,
+        bench_view=(pose[:3], controls[9]) if is_carriage else None,
+    )
+    def write_box(name, low, high):
+        if not car5_cameras.write_car5_box(buf, name, low, high):
+            raise ValueError(f"Missing GT7 box {name!r}")
     center = np.array(pose[:3], dtype=float)
     axis = np.array(pose[3:6], dtype=float)
     length = np.linalg.norm(axis)
@@ -763,29 +625,49 @@ def build_car5_info(template: bytes, car: dict, bounds, axles, *, model_code: st
         raise ValueError("Unsupported GT4 steering pose")
     axis = axis / length
     extent = pose[6] * np.sqrt(np.maximum(0.0, 1.0 - axis ** 2))
+    if is_carriage:
+        # A horizontal tiller projects to an almost flat disc. Include a
+        # finite axial span for the control handle in the framing volume.
+        extent = np.maximum(extent, np.abs(axis) * pose[6] * 0.10)
+        extent = np.minimum(extent, np.minimum(center - lo, hi - center))
     write_box(b"STEERING_BB", center - extent, center + extent)
 
     front_lamps, rear_lamps = _car4_lamp_groups(car.get("lamps"))
-    def _lamp_box(items, pad: float):
+    def _lamp_box(items, pad: float, *, fallback):
         if not items:
-            return (0.0, 0.5, 0.0), (0.0, 0.5, 0.0)
+            return fallback
         pts = np.asarray([l.get("point", l["position"]) for l in items], dtype=float)
         return tuple((pts.min(axis=0) - pad).tolist()), tuple((pts.max(axis=0) + pad).tolist())
+    front_fb = ((cx - 0.18, lo[1] + 0.40 * h, lo[2] - 0.02),
+                (cx + 0.18, lo[1] + 0.60 * h, lo[2] + 0.14))
+    rear_fb = ((cx - 0.28, lo[1] + 0.42 * h, hi[2] - 0.22),
+               (cx + 0.28, lo[1] + 0.68 * h, hi[2] + 0.02))
     f_left = [l for l in front_lamps if float(l["position"][0]) < 0]
     f_right = [l for l in front_lamps if float(l["position"][0]) > 0]
     r_left = [l for l in rear_lamps if float(l["position"][0]) < 0]
     r_right = [l for l in rear_lamps if float(l["position"][0]) > 0]
-    write_box(b"HEAD_BB", *_lamp_box(front_lamps, 0.06))
-    write_box(b"L_HEADLIGHT", *_lamp_box(f_left or front_lamps, 0.06))
-    write_box(b"R_HEADLIGHT", *_lamp_box(f_right or front_lamps, 0.06))
-    write_box(b"TAIL_BB", *_lamp_box(rear_lamps, 0.05))
-    write_box(b"L_TAILLIGHT", *_lamp_box(r_left or rear_lamps, 0.05))
-    write_box(b"R_TAILLIGHT", *_lamp_box(r_right or rear_lamps, 0.05))
+    write_box(b"HEAD_BB", *_lamp_box(front_lamps, 0.06, fallback=front_fb))
+    write_box(b"L_HEADLIGHT", *_lamp_box(f_left or front_lamps, 0.06, fallback=front_fb))
+    write_box(b"R_HEADLIGHT", *_lamp_box(f_right or front_lamps, 0.06, fallback=front_fb))
+    write_box(b"TAIL_BB", *_lamp_box(rear_lamps, 0.05, fallback=rear_fb))
+    write_box(b"L_TAILLIGHT", *_lamp_box(r_left or rear_lamps, 0.05, fallback=rear_fb))
+    write_box(b"R_TAILLIGHT", *_lamp_box(r_right or rear_lamps, 0.05, fallback=rear_fb))
+    if is_carriage:
+        check = car5_cameras.verify_car5_cameras(buf, is_open_top=True, bench_view=True)
+        if not check['ok']:
+            raise ValueError(f"Invalid carriage views: {check['issues']}")
     return bytes(buf)
 
 
-def compile_tier(root: Path, physics: dict, tier: str, runtime: dict, output: Path) -> dict:
-    """Assemble and compile one GT4 tier into loose GT7 resources."""
+def compile_tier(root: Path, physics: dict, tier: str, runtime: dict, output: Path, *,
+                 info_runtime: dict | None = None, allow_unaudited_body: bool = False) -> dict:
+    """Assemble and compile one GT4 tier into loose GT7 resources.
+
+    ``runtime`` supplies the body/wheel template (must be an audited body donor,
+    normally legacy_787b).  ``info_runtime`` optionally supplies only the CAR5
+    info template so donor-matched cameras/boxes can be retained without using
+    that donor's unverified body materials.
+    """
     from modkit.frontends.gt4.assembly import verified_input
     from modkit.frontends.gt4.car4 import read_car4
     manifest, _, _ = verified_input(root)
@@ -800,6 +682,14 @@ def compile_tier(root: Path, physics: dict, tier: str, runtime: dict, output: Pa
     wheel_suffix = "hq/wheel" if tier == "menu" else "race/wheel"
     light_shapes = None
     tail_geometry = None
+    donor_profile = runtime.get("donor_profile")
+    if donor_profile is not None and donor_profile.get("name") != "legacy_787b" and not allow_unaudited_body:
+        from modkit.targets.gt7 import donor_profiles
+        if donor_profile.get("name") not in donor_profiles.BODY_REBUILD_AUDITED:
+            raise ValueError(
+                f"GT4 body donor {donor_profile.get('name')!r} has unaudited material/FVF roles; "
+                "compile the body on legacy_787b and pass info_runtime for donor-matched CAR5 info"
+            )
     if physics["model_code"] == "dmlr0001":
         light_shapes = {5}
         if tier == "lod":
@@ -808,12 +698,14 @@ def compile_tier(root: Path, physics: dict, tier: str, runtime: dict, output: Pa
         runtime[body_suffix], body_glb, body_suffix,
         f"{root.name}/{tier}/{body_suffix}", assembly["axles"],
         lamps=car.get("lamps"), light_shapes=light_shapes, tail_geometry=tail_geometry,
+        donor_profile=donor_profile,
     )
     axles = stock_import.gt4_wheel_specs_from_physics(physics)
     bead_offset_mm = tuple(float(stock_import.gt4_wheel_bead_mm(r, d)) for r, _, _, d in axles)
     wheel, wstats = compile_wheel_model(runtime[wheel_suffix], rim_glb, tire_glb,
                                         assembly["mounts"], wheel_suffix,
                                         f"{root.name}/{tier}/{wheel_suffix}",
+                                        open_wheels=high_open_layout(assembly["axles"]),
                                         bead_offset_mm=bead_offset_mm)
     (output / "body.mdl4").write_bytes(body)
     (output / "wheel.mdl4").write_bytes(wheel)
@@ -824,8 +716,11 @@ def compile_tier(root: Path, physics: dict, tier: str, runtime: dict, output: Pa
         low, high = glb_bounds((body_glb, rim_glb, tire_glb))
         body_low, body_high = glb_bounds((body_glb,))
         bounds = [low[0], body_low[1], low[2], high[0], body_high[1], high[2]]
-        info = build_car5_info(runtime["info"], car, bounds, assembly["axles"],
+        info_template = (info_runtime or runtime)["info"]
+        info = build_car5_info(info_template, car, bounds, assembly["axles"],
                                model_code=physics["model_code"])
         (output / "info").write_bytes(info)
+        if high_open_layout(assembly["axles"]):
+            result["bench_view"] = True
         result.update(bounds=bounds, info_sha256=__import__("hashlib").sha256(info).hexdigest())
     return result

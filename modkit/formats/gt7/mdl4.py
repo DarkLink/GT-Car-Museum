@@ -577,17 +577,22 @@ class MDL4Model:
                     break
                 rel = struct.unpack_from('<H', vm_bytes, pos)[0]
                 pos += 2 + rel
-            elif op == 0x55 and pos == 2 and model_name == 'GTBE_BODY':
-                # Race body distance groups. The flags precede a float4 and
+            elif op == 0x55 and ((pos == 2 and model_name == 'GTBE_BODY')
+                                 or (pos == 1 and '_wheel_shadow_' in model_name)):
+                # Race body and wheel shadow distance groups. The flags precede a float4 and
                 # a distance byte, with an extra pair of bytes for flag 0x0a.
                 if pos + 2 > n:
                     break
                 lod_count, = struct.unpack_from('<H', vm_bytes, pos)
                 pos += 2
                 for _ in range(lod_count):
-                    if pos >= n or vm_bytes[pos] not in (8, 10):
+                    if pos >= n:
                         break
-                    pos += 18 + (vm_bytes[pos] & 2)
+                    fl = vm_bytes[pos]
+                    step = 17 + (fl & 1) + (fl & 2) + (fl >> 3)
+                    if (fl >> 3) == 0 or pos + step > n:
+                        break
+                    pos += step
                 else:
                     continue
                 break

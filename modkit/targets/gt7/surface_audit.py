@@ -9,8 +9,8 @@ import numpy as np
 
 def _texture(model, tid, digest, srgb):
     desc = model.txs3.descs[tid]
-    start,size,*_ = model.txs3.img_entries[tid]
-    if (desc.img_idx != tid or desc.is_srgb != srgb or size == 0
+    start,size,*_ = model.txs3.img_entries[desc.img_idx]
+    if (desc.is_srgb != srgb or size == 0
             or not desc.name.startswith('ct_'+digest[:48])
             or hashlib.sha256(model.data[start:start+size]).hexdigest() != digest):
         raise ValueError(f'Invalid inline surface {tid}')
@@ -67,9 +67,11 @@ def interior(model, stats):
 def lamps(model, stats, race):
     from modkit.targets.gt7.source_lights import verify
     lights = stats.get('light_states', {})
-    if race and 'lit' in lights.get('draws', {}) and not lights.get('low_pair'):
+    donor_profile = stats.get('donor_profile')
+    non_legacy = donor_profile is not None and donor_profile.get('name') != 'legacy_787b'
+    if race and 'lit' in lights.get('draws', {}) and not lights.get('low_pair') and not non_legacy:
         raise ValueError('Night emitter is dark at dipped beam')
-    verify(model, stats)
+    verify(model, stats, donor_profile=donor_profile)
     atlas = stats.get('diffuse_atlas', {})
     if 'tail' in atlas:
         state = atlas['tail']
@@ -134,16 +136,24 @@ def body(model, stats, race):
     ground = stats['ground_shadow']
     _texture(model,atlas['slot'],atlas['bc7_sha256'],True)
     _texture(model,ground['slot'],ground['bc7_sha256'],False)
-    if not ground.get('source') or _samplers(model,123 if race else 171)[0] != ground['slot']:
+    prof = stats.get('donor_profile')
+    sh_slot = (int((prof['hq'] if not race else prof['race'])['shadow_plane_slot'])
+               if prof is not None else (123 if race else 171))
+    if not ground.get('source') or _samplers(model, sh_slot)[0] != ground['slot']:
         raise ValueError('Missing GT5 contact shadow')
     routes = stats['source_routes']
     if sum(r.get('emitted_triangles',0) for r in routes) != stats['total_tris']:
         raise ValueError('Duplicated or missing body triangles')
     passes = stats.get('surface_passes',{})
     if 'lens' in passes:
+        non_legacy = prof is not None and prof.get('name') != 'legacy_787b'
         count = 0
         for i in passes['lens']:
-            if _samplers(model,i) != [0xffffffff]*4:
+            sams = _samplers(model, i)
+            if non_legacy:
+                if any(t != 0xffffffff for t in sams):
+                    raise ValueError('Wrong lamp glass sampler')
+            elif sams != [0xffffffff]*4:
                 raise ValueError('Wrong lamp glass sampler')
             count += model.decode_mesh(i).indices.size//3
         if not count or count != stats['buckets']['lens']:

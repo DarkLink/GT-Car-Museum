@@ -49,6 +49,54 @@ def source_targets(data, name):
     return {row[0] for channel, _, row, _ in _directory(data) if channel.encode() == name}
 
 
+def reverse_emission_slots(model):
+    """Resolve GT5's scalar back input through the VM, P1 and three RGB curves.
+
+    The directory names of these component drivers are generated. A night
+    light-mask quad or a rear lens alone says nothing about the switch.
+    """
+    data = model.data
+    inputs, = struct.unpack_from('>H', data, 0x1e)
+    table, = struct.unpack_from('>I', data, 0x58)
+    size, ptr = struct.unpack_from('>II', data, 0x60)
+    directory, = struct.unpack_from('>I', data, 0xb8)
+    if not (inputs and table and size and ptr and directory):
+        return {}
+    back = [reg for name, width, reg in _table(data, table, inputs, '>IHH')
+            if width == 1 and _name(data, name) == 'back']
+    if not back:
+        return {}
+    if len(back) != 1 or back[0] >= 0x8000 or ptr + size > len(data):
+        raise ValueError('Invalid MDL3 reverse input or VM extent')
+    # The VM operands are little endian even on the big-endian PS3.
+    code = data[ptr:ptr + size]
+    direct = struct.pack('<BHBB', 0x12, 0x8000 | back[0], 0x3c, 0x14)
+    (count, ncurves, records, curves), = _table(data, directory, 1, '>HHII')
+    nparams, = struct.unpack_from('>H', data, model.p_mats_hdr + 2)
+    params, = struct.unpack_from('>I', data, model.p_mats_hdr + 12)
+    found = {}
+    for _, variable, num, targets, _ in _table(data, records, count, '>IHHII'):
+        if not num or variable == 0xffff or direct + struct.pack('<H', variable) not in code:
+            continue
+        for row in _table(data, targets, num, '>8H'):
+            if _parameter(data, params, nparams, *row[:2]) != 'emissionColor':
+                continue
+            active = [k for k in range(4) if row[4+k] != 0xffff]
+            if len(active) != 1 or active[0] == 3 or row[4+active[0]] >= ncurves:
+                raise ValueError('Unsupported MDL3 reverse emission components')
+            component, = active
+            x, y = _curve(data, curves, row[4+component]).T
+            if np.interp(0, x, y) != 0 or np.interp(1, x, y) <= 0:
+                raise ValueError('Invalid MDL3 reverse emission endpoints')
+            channels = found.setdefault(row[0], {})
+            if component in channels:
+                raise ValueError('Duplicate MDL3 reverse emission component')
+            channels[component] = variable
+    if any(len(ch) != 3 for ch in found.values()):
+        raise ValueError('Incomplete MDL3 reverse emission')
+    return {slot: [ch[k] for k in range(3)] for slot, ch in found.items()}
+
+
 def _parameter(data, table, count, slot, index):
     if slot >= count or not table:
         raise ValueError('Invalid MDL3 lamp parameter slot')

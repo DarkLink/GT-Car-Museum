@@ -162,9 +162,91 @@ def _use_layout(out, mdl, slot, reference, live):
     live.add(slot)
 
 
-def bind_tail(out, mdl, materials, texture, paint, tail, stop, live):
+def bind_tail(out, mdl, materials, texture, paint, tail, stop, live, *, donor_profile=None):
     """Keep both native distance choices and share one source tail vertex/index buffer."""
     from modkit.targets.gt7 import mdl4_compiler as compiler
+    non_legacy = donor_profile is not None and donor_profile.get('name') != 'legacy_787b'
+    if non_legacy:
+        tier_prof = donor_profile['race']
+        pair = list(tier_prof['lights'].get('basic_tail_pair') or [])
+        if not pair:
+            raise ValueError('Donor missing race basicTail slot')
+        reference = int(pair[-1])
+        far_slot = int(pair[0]) if len(pair) >= 2 else None
+        rm = mdl.resolve_mesh_material(reference)[0]
+        mat = mdl.materials[rm]
+        base = mdl._mesh_tbl + 128 * reference
+        fmt, = struct.unpack_from('<I', out, base + 8)
+        fvf = mdl.fvfs[fmt]
+        red, = [a for a in fvf.attrs if a.name == 'R1']
+        if len(mat.tex_ids) != 1 or mat.light_channel != 'taillight' or (red.dtype, red.count, red.stream) != (7, 1, 0):
+            raise ValueError('Unexpected donor tail draw')
+        ptr, = struct.unpack_from('<Q', out, base + 112)
+        count, = struct.unpack_from('<I', out, ptr)
+        old, = struct.unpack_from('<Q', out, ptr + 24)
+        values = np.ndarray((count,), '<f2', mdl.data, old + red.offset, (fvf.stride1,))
+        if not count or not np.isfinite(values[0]):
+            raise ValueError('Missing donor tail attribute')
+        r1_val = float(values[0])
+        sampler, = struct.unpack_from('<Q', out, materials + 48 * rm + 16)
+        struct.pack_into('<I', out, sampler, texture)
+
+        def _is_inline_slot(k):
+            try:
+                check_inline(out, mdl._mesh_tbl + 128 * k)
+                return True
+            except ValueError:
+                return False
+
+        def _alloc_slot(avoid):
+            for cand in tier_prof.get('unconditional_slots', ()):
+                if cand not in live and cand not in avoid and _is_inline_slot(int(cand)):
+                    return int(cand)
+            for k in sorted(int(x) for x in tier_prof.get('body_vm_cmds', ())):
+                if k not in live and k not in avoid and k != int(tier_prof['shadow_plane_slot']) and _is_inline_slot(k):
+                    return int(k)
+            raise ValueError('No spare slot for tail/stop draw')
+
+        def write_nl(slot, geo, *, released=False, shared=None):
+            if len(geo[0]) > 65535:
+                raise ValueError('Oversized tail assembly')
+            _use_layout(out, mdl, slot, paint if released else reference, live)
+            buffers = compiler._patch_mesh_entry_with_buffers(
+                out, mdl._mesh_tbl, slot, mdl.fvfs, *geo, existing_vb_ib=shared)
+            if not released and not shared:
+                np.ndarray((len(geo[0]),), '<f2', out, buffers[0] + red.offset, (fvf.stride1,))[:] = r1_val
+            return buffers
+
+        def _alloc_cmd_slot(avoid):
+            for k in sorted(int(x) for x in tier_prof.get('body_vm_cmds', ())):
+                if k not in live and k not in avoid and k != int(tier_prof['shadow_plane_slot']) and _is_inline_slot(k):
+                    return k
+            return _alloc_slot(avoid)
+
+        result = dict(material=rm, draws=[], r1_offset=int(red.offset), stride=int(fvf.stride1))
+        if tail is not None:
+            buffers = write_nl(reference, tail)
+            if far_slot is not None and far_slot != reference and far_slot not in live:
+                write_nl(far_slot, tail, shared=buffers)
+                result.update(draw=reference, draws=[far_slot, reference])
+            else:
+                result.update(draw=reference, draws=[reference])
+            # Native basicTail is emissive-only.  Keep a static atlas-albedo
+            # draw of the same ring so the lights remain visible when the
+            # brake/position circuit is off; braking adds the emissive layer.
+            albedo_slot = _alloc_cmd_slot({reference, far_slot} if far_slot is not None else {reference})
+            _use_layout(out, mdl, albedo_slot, paint, live)
+            compiler._patch_mesh_entry_with_buffers(
+                out, mdl._mesh_tbl, albedo_slot, mdl.fvfs, *tail)
+            result['albedo'] = albedo_slot
+        if stop is not None:
+            rel_slot = _alloc_slot({result.get('albedo')} if result.get('albedo') is not None else set())
+            brk_slot = _alloc_slot({rel_slot} | ({result['albedo']} if result.get('albedo') is not None else set()))
+            write_nl(rel_slot, stop, released=True)
+            write_nl(brk_slot, stop)
+            result.update(stop=True, stop_released=rel_slot, stop_braking=brk_slot)
+        return result
+
     reference = 12
     rm = mdl.resolve_mesh_material(reference)[0]
     mat = mdl.materials[rm]
@@ -223,8 +305,147 @@ def _write_bulb(out, mdl, slot, geo, vb, low):
     return rm
 
 
-def bind(out, mdl, hq, paint, groups, live):
+def bind(out, mdl, hq, paint, groups, live, *, donor_profile=None):
     from modkit.targets.gt7 import mdl4_compiler as compiler
+    non_legacy = donor_profile is not None and donor_profile.get('name') != 'legacy_787b'
+    if non_legacy:
+        tier_prof = donor_profile['hq'] if hq else donor_profile['race']
+        l_prof = tier_prof['lights']
+        var = l_prof.get('light_var') or light_register(out)
+        controlled = BEAMS.keys() & groups.keys()
+        fixed = 'projector' in groups
+        if fixed:
+            if len(groups) != 1:
+                raise ValueError('Mixed pop-up and fixed projector states')
+            groups = {'lit': groups['projector']}
+        roles = {k: role for k, role in enumerate(('day', 'night', 'lit')) if role in groups}
+        if not controlled and not fixed and 0 not in roles:
+            raise ValueError('Missing daytime geometry')
+        bl = l_prof.get('basic_light')
+        bl2 = l_prof.get('basic_light2')
+
+        def _alloc_slot(preferred=None):
+            if preferred is not None and preferred not in live:
+                try:
+                    check_inline(out, mdl._mesh_tbl + 128 * preferred)
+                    return int(preferred)
+                except ValueError:
+                    pass
+            for cand in tier_prof.get('unconditional_slots', ()):
+                if cand not in live:
+                    try:
+                        check_inline(out, mdl._mesh_tbl + 128 * cand)
+                        return int(cand)
+                    except ValueError:
+                        continue
+            for k in sorted(int(x) for x in tier_prof.get('body_vm_cmds', ())):
+                if k not in live and k != int(tier_prof['shadow_plane_slot']):
+                    try:
+                        check_inline(out, mdl._mesh_tbl + 128 * k)
+                        return int(k)
+                    except ValueError:
+                        continue
+            raise ValueError('No free slot for non-legacy lamp geometry')
+
+        def _write_bulb_nl(slot, desc, geo, vb, is_low):
+            rm = int(desc['material'])
+            fmt, = struct.unpack_from('<I', out, mdl._mesh_tbl + 128 * slot + 8)
+            fvf = mdl.fvfs[fmt]
+            names = {a.name: a for a in fvf.attrs}
+            if 'lightIdxs' in names:
+                attr = names['lightIdxs']
+                if attr.count == 1:
+                    np.ndarray((len(geo[0]),), 'i1', out, vb + attr.offset, (fvf.stride1,))[:] = bulb_sides(geo[0][:, 0], is_low)
+                else:
+                    np.ndarray((len(geo[0]), attr.count), 'i1', out, vb + attr.offset, (fvf.stride1, 1))[:, 0] = bulb_sides(geo[0][:, 0], is_low)
+            if 'R1' in names:
+                attr = names['R1']
+                if attr.dtype == 7:
+                    np.ndarray((len(geo[0]),), '<f2', out, vb + attr.offset, (fvf.stride1,))[:] = 1.0
+                elif attr.dtype == 1:
+                    np.ndarray((len(geo[0]),), 'u1', out, vb + attr.offset, (fvf.stride1,))[:] = 255
+            return rm
+
+        def _borrow_layout(dst_slot, ref_slot):
+            if dst_slot in live:
+                raise ValueError('Occupied lamp draw')
+            src, dst = mdl._mesh_tbl + 128 * ref_slot, mdl._mesh_tbl + 128 * dst_slot
+            check_inline(out, dst)
+            ms = struct.unpack_from('<Q', out, 0x100)[0]
+            p_mats = struct.unpack_from('<Q', out, ms + 0x48)[0]
+            layouts = struct.unpack_from('<Q', out, ms + 0x50)[0]
+            ref_rm, _ = mdl.resolve_mesh_material(ref_slot)
+            ref_lay = struct.unpack_from('<H', out, p_mats + ref_rm * 48 + 8)[0]
+            if struct.unpack_from('<I', out, layouts + 40 * ref_lay + 4)[0] != 0xFFFFFFFF:
+                raise ValueError(f'Lamp reference slot {ref_slot} uses subdiv layout 0x{ref_lay:x}')
+            ref_p4 = struct.unpack_from('<Q', out, src + 120)[0]
+            if not ref_p4 or struct.unpack_from('<I', out, ref_p4)[0] != 0:
+                raise ValueError(f'Lamp reference slot {ref_slot} uses subdiv draw range')
+            ref_fvf_idx, = struct.unpack_from('<I', out, src + 8)
+            ref_fvf = mdl.fvfs[ref_fvf_idx]
+            if any(a.stream != 0 for a in ref_fvf.attrs):
+                # Multi-stream donor bulb (e.g. huracan basicLight): borrow material only,
+                # keep single-stream paint FVF for CPU packing.
+                paint_tbl = mdl._mesh_tbl + 128 * paint
+                out[dst:dst + 8] = out[src:src + 8]
+                out[dst + 8:dst + 12] = out[paint_tbl + 8:paint_tbl + 12]
+                out[dst + 20:dst + 22] = out[src + 20:src + 22]
+            else:
+                out[dst:dst + 12] = out[src:src + 12]
+                out[dst + 20:dst + 22] = out[src + 20:src + 22]
+            live.add(dst_slot)
+
+        if controlled:
+            if controlled != groups.keys():
+                raise ValueError('Conflicting front lamp states')
+            record = dict(variable=var, fixed=True, non_legacy=True, draws={}, materials={}, triangles={}, offsets={}, channels={})
+            for channel in sorted(controlled):
+                desc = bl2 if (channel == 'basicLight2' and bl2 is not None) else (bl or bl2)
+                geo = compiler._merge_bucket_geometry(groups[channel])
+                if len(geo[0]) > 65535:
+                    raise ValueError('Oversized lamp assembly')
+                if desc is None:
+                    # Clean fallback when donor only carries subdiv bulb shaders (e.g. race_general).
+                    slot = _alloc_slot()
+                    _borrow_layout(slot, paint)
+                    compiler._patch_mesh_entry_with_buffers(out, mdl._mesh_tbl, slot, mdl.fvfs, *geo)
+                    record['draws'][channel] = slot
+                    record['triangles'][channel] = len(geo[-1]) // 3
+                    record['channels'][channel] = 'paint_fallback'
+                    continue
+                ref_slot = int(desc['mesh'])
+                slot = _alloc_slot(None if desc.get('needs_borrow') else ref_slot)
+                _borrow_layout(slot, ref_slot)
+                vb, *_ = compiler._patch_mesh_entry_with_buffers(out, mdl._mesh_tbl, slot, mdl.fvfs, *geo)
+                rm = _write_bulb_nl(slot, desc, geo, vb, channel == 'basicLight2')
+                record['materials'][channel] = rm
+                record['draws'][channel] = slot
+                record['triangles'][channel] = len(geo[-1]) // 3
+                record['channels'][channel] = 'basicLight2' if (desc is bl2) else 'basicLight'
+            return record
+
+        low = (not hq) and ('lit' in groups) and (bl2 is not None)
+        desc = bl2 if (low and bl2 is not None) else (bl or bl2)
+        record = dict(variable=var, offset=0, non_legacy=True, draws={}, triangles={}, fixed=fixed, low_pair=low,
+                      channel=('paint_fallback' if desc is None else ('basicLight2' if desc is bl2 else 'basicLight')))
+        for k, role in roles.items():
+            geo = compiler._merge_bucket_geometry(groups[role])
+            if len(geo[0]) > 65535:
+                raise ValueError('Oversized lamp assembly')
+            if role == 'lit' and desc is not None:
+                ref_slot = int(desc['mesh'])
+                slot = _alloc_slot(None if desc.get('needs_borrow') else ref_slot)
+                _borrow_layout(slot, ref_slot)
+            else:
+                slot = _alloc_slot()
+                _borrow_layout(slot, paint)
+            vb, *_ = compiler._patch_mesh_entry_with_buffers(out, mdl._mesh_tbl, slot, mdl.fvfs, *geo)
+            if role == 'lit' and desc is not None:
+                record['material'] = _write_bulb_nl(slot, desc, geo, vb, low)
+            record['draws'][role] = slot
+            record['triangles'][role] = len(geo[-1]) // 3
+        return record
+
     pairs = schedule(hq)
     controlled = BEAMS.keys() & groups.keys()
     fixed = 'projector' in groups
@@ -427,11 +648,58 @@ def _verify_paths(mdl, lights, tail, brake, covers=()):
                         raise ValueError('Incorrect marker/brake combination')
 
 
-def verify(mdl, stats):
+def verify(mdl, stats, *, donor_profile=None):
     data = mdl.data
     lights = stats.get('light_states', {})
     atlas = stats.get('diffuse_atlas', {})
     tail = atlas.get('controlled_tail', {})
+    non_legacy = (donor_profile is not None and donor_profile.get('name') != 'legacy_787b') or lights.get('non_legacy', False)
+    if non_legacy:
+        from modkit.targets.gt7 import donor_profiles
+        slots = lights.get('draws', {})
+        for role, slot in slots.items():
+            mesh = mdl.decode_mesh(slot)
+            if mesh is None or mesh.indices.size != 3 * lights['triangles'][role]:
+                raise ValueError('Missing non-legacy lamp geometry ' + role)
+        reverse = stats.get('reverse_emitter')
+        if lights or tail or stats.get('brake') or reverse:
+            start, _ = mdl.model_vm_ranges[mdl.models['GTBE_BODY']]
+            groups = struct.unpack_from('<H', data, start + 2)[0] if data[start + 1] == 0x55 else 0
+            base_map = donor_profiles.normal_case_map(data)
+            rear = tail.get('draws', [])
+            brake = stats.get('brake')
+            covers = stats.get('surface_passes', {}).get('lens', ()) if tail else ()
+            for far in ((0, 1) if len(rear) == 2 else (0,)):
+                for mode in range(4):
+                    for braking in (0, 1) if brake else (0,):
+                        inputs = dict(base_map)
+                        if lights:
+                            inputs[lights['variable']] = mode
+                        if brake:
+                            inputs[brake['variable']] = braking
+                        calls = mdl.walk_model_vm('GTBE_BODY', inputs, lod_map=dict.fromkeys(range(groups), far),
+                                                  require_end=True)
+                        drawn = [c.mesh_idx for c in calls]
+                        if reverse and drawn.count(reverse['slot']) != 1:
+                            raise ValueError('Reverse emitter must be present once in every body state')
+                        if rear and [k for k in drawn if k in rear] != [rear[far] if len(rear) == 2 else rear[0]]:
+                            raise ValueError(f'Missing or overlapping non-legacy tail draw (far={far})')
+                        if lights.get('fixed'):
+                            expected = set(slots.values())
+                        else:
+                            expected = {slot for role, slot in slots.items() if (role == 'day') == (mode == 0)}
+                        visible = [k for k in drawn if k in slots.values()]
+                        if sorted(visible) != sorted(expected):
+                            raise ValueError(f'Missing or overlapping non-legacy headlight draw (mode={mode})')
+                        if covers and not far and visible:
+                            if any(k not in drawn or drawn.index(k) <= drawn.index(visible[-1]) for k in covers):
+                                raise ValueError('Lamp cover must follow the light source')
+                        if brake:
+                            both = (brake['released'], brake['braking'])
+                            wanted = [] if not mode and not braking and 'night_marker' in lights else [both[braking]]
+                            if [k for k in drawn if k in both] != wanted:
+                                raise ValueError(f'Incorrect non-legacy brake combination (mode={mode}, braking={braking})')
+        return
     if lights and light_register(data) != lights['variable']:
         raise ValueError('Light mode variable changed')
     slots = lights.get('draws', {})
@@ -502,6 +770,25 @@ def bind_source_boxes(info, source):
             raise ValueError('Unrecognized GT5 lamp volume')
         _write_part_box(out,name,points.min(0),points.max(0))
     return bytes(out)
+
+
+def classify_extended(name, shader, pos):
+    """Classify extended street-car lamps (reverse / blinker) for multi-donor routing."""
+    parts = {s.split(':')[-1].upper() for s in name.split('|')}
+    if pos[:, 2].max() > 0:
+        for t in shader.get('lamp_controls', ()):
+            ch = str(t.get('channel') or '').lower()
+            if ch in ('back', 'reverse', 'reverselight', 'reversespotlight'):
+                return 'reverse'
+        if any(tok in p for p in parts for tok in ('BACK_LIGHT', 'GT_BACK', 'REVERSE_LIGHT', 'REVERSE')):
+            return 'reverse'
+    for t in shader.get('lamp_controls', ()):
+        ch = str(t.get('channel') or '').lower()
+        if 'blinker' in ch or 'winker' in ch:
+            return 'blinker'
+    if any(tok in p for p in parts for tok in ('WINKER', 'BLINKER', 'TURN_SIGNAL')):
+        return 'blinker'
+    return None
 
 
 def bind_head_geometry(info, race, states):

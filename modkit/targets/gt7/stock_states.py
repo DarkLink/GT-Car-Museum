@@ -4,7 +4,43 @@
 import struct
 
 
-def install_switch(raw, hq, *, marker_var=None):
+def install_switch(raw, hq, *, marker_var=None, donor_profile=None, released_slot=None, braking_slot=None):
+    non_legacy = donor_profile is not None and donor_profile.get('name') != 'legacy_787b'
+    if non_legacy:
+        tier_prof = donor_profile['hq'] if hq else donor_profile['race']
+        out = bytearray(raw)
+        def q(i):
+            return struct.unpack_from('<Q', raw, i)[0]
+        pool, old, start, end_arena = q(0xc8), q(0x1b8), q(0x188), q(0x1a8)
+        count, = struct.unpack_from('<I', raw, 0x88)
+        n_var, = struct.unpack_from('<I', raw, 0x48)
+        native_brake = tier_prof['lights'].get('brake_var')
+        if native_brake is not None:
+            var = int(native_brake)
+        else:
+            var = int(n_var)
+            tab = start + 256
+            ms = q(0x100)
+            if q(ms + 112) == tab:
+                tab = end_arena - 256
+            choices = tab + 24 * (count + 1)
+            strings = choices + 8
+            names = b'BRAKE\0GT_BRAKE_OFF\0GT_BRAKE_ON\0'
+            end = strings + len(names)
+            if end > end_arena or any(raw[tab:end]):
+                raise ValueError('Missing vacant stream records for BRAKE switch')
+            out[tab + 24:choices] = raw[old:old + 24 * count]
+            out[strings:end] = names
+            struct.pack_into('<IIIIQ', out, tab, strings - pool, 0, var, 2, choices)
+            struct.pack_into('<II', out, choices, strings - pool + 6, strings - pool + 19)
+            struct.pack_into('<Q', out, 0x1b8, tab)
+            struct.pack_into('<I', out, 0x88, count + 1)
+            struct.pack_into('<I', out, 0x48, var + 1)
+        if released_slot is None or braking_slot is None:
+            raise ValueError('Non-legacy BRAKE switch requires explicit released/braking slots')
+        return bytes(out), {'variable': var, 'offset': 0, 'released': int(released_slot), 'braking': int(braking_slot),
+                            'reused_native': native_brake is not None, 'marker_var': marker_var}
+
     out = bytearray(raw)
     def q(i):
         return struct.unpack_from('<Q', raw, i)[0]
@@ -55,8 +91,10 @@ def install_switch(raw, hq, *, marker_var=None):
     return bytes(out), {'variable': var, 'offset': offset, 'released': slots[0], 'braking': slots[1]}
 
 
-def brake_projection(raw):
+def brake_projection(raw, *, donor_profile=None):
     """Drive only the projected rear light from the native taillamp input."""
+    if donor_profile is not None and donor_profile.get('name') != 'legacy_787b':
+        return raw
     def q(offset):
         return struct.unpack_from('<Q', raw, offset)[0]
 

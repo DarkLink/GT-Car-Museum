@@ -75,11 +75,81 @@ def pose_mismatch(body, cabin, *, tolerance=1e-5):
     return result
 
 
+def _align_steering_bone_index(buf: bytearray, target_index: int) -> dict | None:
+    """Move ``steering`` bone to ``target_index`` so body and interior indices agree.
+
+    GT7's cockpit view resolves the steering pivot from ``race/body`` by bone
+    index (e.g. 787B-based ``interior`` expects ``steering`` at index 1, whereas
+    ``m4_14`` stores ``wiper_L`` at index 1 and ``steering`` at index 11).
+    Rotating ``[target_index .. src_index]`` keeps strict topological order
+    (``parent < index``) when ``steering`` is a direct child of ``bone_0``.
+    """
+    mdl = compiler.gt7_mdl4.parse_mdl4(bytes(buf))
+    src_bone = mdl.bones_by_name.get('steering')
+    if src_bone is None or src_bone.index == target_index:
+        return None
+    src_idx = int(src_bone.index)
+    target_index = int(target_index)
+    if not (0 < target_index < src_idx) or src_bone.parent != 0:
+        raise ValueError(
+            f'Cannot safely reindex steering bone {src_idx} (parent={src_bone.parent}) to {target_index}'
+        )
+    skel_off = struct.unpack_from('<Q', buf, 0x120)[0]
+    p128_off = struct.unpack_from('<Q', buf, 0x128)[0]
+    bc, _nc = struct.unpack_from('<II', buf, skel_off + 8)
+    p_bones = struct.unpack_from('<Q', buf, skel_off + 0x10)[0]
+    p_names = struct.unpack_from('<Q', buf, skel_off + 0x20)[0]
+    if p128_off - p_names != bc * 8:
+        raise ValueError(
+            f'Unexpected skeleton name table span: {p128_off - p_names} != {bc * 8}'
+        )
+    if not (0 < skel_off < p_bones < p_names < p128_off <= len(buf)):
+        raise ValueError('Invalid skeleton table bounds')
+
+    old_to_new = {i: i for i in range(bc)}
+    old_to_new[src_idx] = target_index
+    for i in range(target_index, src_idx):
+        old_to_new[i] = i + 1
+
+    orig_records = [bytes(buf[p_bones + i * 0x80 : p_bones + (i + 1) * 0x80]) for i in range(bc)]
+    for old_i, rec in enumerate(orig_records):
+        new_i = old_to_new[old_i]
+        dst = p_bones + new_i * 0x80
+        buf[dst : dst + 0x80] = rec
+        # Remap signed int16 parent / first_child / next_sibling links.
+        for field_off in (4, 6, 8):
+            val = struct.unpack_from('<h', buf, dst + field_off)[0]
+            if val >= 0:
+                if val >= bc:
+                    raise ValueError(f'Bone link out of range: bone {new_i}+{field_off}={val}')
+                struct.pack_into('<h', buf, dst + field_off, old_to_new[val])
+
+    # Remap all bc (str_off, bone_idx) name entries while preserving string order.
+    for k in range(bc):
+        bi_off = p_names + k * 8 + 4
+        old_bi = struct.unpack_from('<I', buf, bi_off)[0]
+        if old_bi >= bc:
+            raise ValueError(f'Bone name entry {k} index {old_bi} out of range ({bc})')
+        struct.pack_into('<I', buf, bi_off, old_to_new[old_bi])
+
+    check = compiler.gt7_mdl4.parse_mdl4(bytes(buf))
+    if check.bones[target_index].name != 'steering':
+        raise ValueError(f'Steering bone reindex failed: bones[{target_index}]={check.bones[target_index].name!r}')
+    if not all(b.parent < b.index for b in check.bones):
+        raise ValueError('Steering bone reindex violated topological parent ordering')
+    return {'from': src_idx, 'to': target_index}
+
+
 def bind_body_pose(data, cabin):
-    """Keep race/body, hq/body and interior in the same bind space."""
-    body = compiler.gt7_mdl4.parse_mdl4(data)
+    """Keep race/body, hq/body and interior in the same bind space and bone index."""
     out = bytearray(data)
     changes = {}
+    cabin_steer = cabin.bones_by_name.get('steering')
+    if cabin_steer is not None:
+        reindexed = _align_steering_bone_index(out, cabin_steer.index)
+        if reindexed is not None:
+            changes['steering_reindexed'] = reindexed
+    body = compiler.gt7_mdl4.parse_mdl4(bytes(out))
     for name, src, dst in _shared_bones(body, cabin):
         off = _bone_pose_offset(body, name)
         struct.pack_into('<7f', out, off, *src.quat, *src.pivot)

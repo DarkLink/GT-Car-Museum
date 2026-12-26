@@ -171,7 +171,7 @@ def _decal_layers(model, images, tex):
     return sorted(handled)
 
 
-def native_geometry(root, mode, paint, folder):
+def native_geometry(root, mode, paint, folder, *, reverse_lamps=False):
     """Build a temporary view of the verified GT5 LOD with its own texture bindings."""
     code = json.loads((root/'source_inventory.json').read_text('utf8'))['model_code']
     raw = (root/'source/car'/mode/code).read_bytes()
@@ -189,8 +189,13 @@ def native_geometry(root, mode, paint, folder):
     channels = {}
     palettes = set()
     controls = lamp_controls.read_controls(model)
+    back = lamp_controls.reverse_emission_slots(model) if reverse_lamps else {}
+    reverse_sources = {}
     for material in model.materials:
         shader = material['shader_ref']
+        slot = shader['slot_word'] >> 16
+        if slot in back:
+            reverse_sources[shader['index']] = dict(parameter=slot, components=back[slot])
         samplers = shader['samplers']
         targets = controls.get(shader['slot_word'] >> 16, [])
         tail = any(t['channel'] == 'basicTail' and t['parameter'] == 'emissionColor' for t in targets)
@@ -293,6 +298,7 @@ def native_geometry(root, mode, paint, folder):
     meta.write_text(json.dumps(dict(textures=images, exterior_materials=model.materials,
                                           weave_id=repeat, separate_cabin=(root/'source/car/interior'/code).is_file())), encoding='utf8')
     details['constant_rgb'] = constants
+    details['reverse_sources'] = reverse_sources
     details['base_channels'] = channels
     details['source_decals'] = decals
     details['packed_carbon_r_preview'] = [t for t,c in packed.items() if c=='R']
@@ -323,21 +329,86 @@ def compile_loose_body(source, inputs, atlas, hq):
     return data, stats
 
 
-def finish_loose_body(source, data, stats, start, resource, *, hq, runtime, native, panel_slots, root):
+def derive_lamp_boxes_from_body(data: bytes, stats: dict) -> dict[str, tuple[list[float], list[float]]]:
+    """Derive bilateral head/tail/reverse lamp boxes from active compiled body draws."""
+    model = compiler.gt7_mdl4.parse_mdl4(data, None)
+    boxes: dict[str, tuple[list[float], list[float]]] = {}
+
+    def _add_split(prefix: str, points):
+        if points is None or not len(points):
+            return
+        left = points[points[:, 0] < 0]
+        right = points[points[:, 0] > 0]
+        if len(left):
+            boxes[f'{prefix}_left'] = (left.min(axis=0).tolist(), left.max(axis=0).tolist())
+        if len(right):
+            boxes[f'{prefix}_right'] = (right.min(axis=0).tolist(), right.max(axis=0).tolist())
+        if not len(left) and not len(right):
+            boxes[f'{prefix}_left'] = (points.min(axis=0).tolist(), points.max(axis=0).tolist())
+
+    draws = (stats.get('light_states') or {}).get('draws') or {}
+    front_pts = []
+    for key in ('lit', 'basicLight2', 'basicLight', 'day'):
+        if key in draws:
+            mesh = model.decode_mesh(draws[key])
+            if mesh is not None and len(mesh.positions):
+                front_pts.append(mesh.positions)
+    if front_pts:
+        _add_split('head', np.concatenate(front_pts, axis=0))
+
+    tail_pts = []
+    tail_info = ((stats.get('diffuse_atlas') or {}).get('controlled_tail') or {})
+    if tail_info.get('draw') is not None:
+        mesh = model.decode_mesh(tail_info['draw'])
+        if mesh is not None and len(mesh.positions):
+            tail_pts.append(mesh.positions)
+    brake = stats.get('brake') or {}
+    if brake.get('braking') is not None:
+        mesh = model.decode_mesh(brake['braking'])
+        if mesh is not None and len(mesh.positions):
+            tail_pts.append(mesh.positions)
+    if tail_pts:
+        _add_split('tail', np.concatenate(tail_pts, axis=0))
+
+    rev_boxes = stats.get('reverse_lamp_boxes') or {}
+    for k in ('reverse_left', 'reverse_right'):
+        if k in rev_boxes:
+            boxes[k] = rev_boxes[k]
+    return boxes
+
+
+def finish_loose_body(source, data, stats, start, resource, *, hq, runtime, native, panel_slots, root,
+                      patch_lights: bool | None = None, shadow_caster=None):
     """Retire template ranges and streaming resources before surface checks."""
+    prof = stats.get('donor_profile')
+    non_legacy = prof is not None and prof.get('name') != 'legacy_787b'
+    sh_slot = int((prof['hq'] if hq else prof['race'])['shadow_plane_slot']) if non_legacy else None
     if runtime:
         if native and root is not None:
             stats['proxy_ceiling'] = min(row[3] for row in wheel_specs(root)) / 2000.
-        data = compiler.build_body_proxies(data, stats, hq, root=root)
+        data = compiler.build_body_proxies(data, stats, hq, root=root, shadow_caster=shadow_caster)
         if stats.get('ground_shadow_y') is not None:
-            data = compiler.set_shadow_plane_y(data, float(stats['ground_shadow_y']), hq=hq)
+            data = compiler.set_shadow_plane_y(data, float(stats['ground_shadow_y']), hq=hq, slot=sh_slot)
     data, stats['geometry_cleanup'] = compiler.retire_body_geometry(
-        source, data, start, hq=hq, repack=native and not hq)
+        source, data, start, hq=hq, repack=native and not hq and not non_legacy,
+        donor_profile=prof, generated_proxies=stats.get('generated_proxies'))
     # install_factory_rows reclaims the original p150 target spans.
-    if runtime and not panel_slots:
+    if runtime and not panel_slots and not non_legacy:
         data, stats['live_materials'] = compiler.retain_live_bindings(data, stats)
-    data, stream = compiler.retire_body_streams(data, resource, hq=hq)
+    data, stream = compiler.retire_body_streams(data, resource, hq=hq, donor_profile=prof)
     stats.update(stream)
+    if non_legacy:
+        data = compiler.rebuild_body_vm(data, prof, hq=hq, stats=stats)
+    if patch_lights is True or (patch_lights is None and non_legacy):
+        from modkit.targets.gt7 import mdl4_lights
+        boxes = derive_lamp_boxes_from_body(data, stats)
+        data, stats['mdl4_lights'] = mdl4_lights.patch_mdl4_lights(data, hq=hq, boxes=boxes)
+    if non_legacy:
+        stats['aux_passes'] = compiler.verify_aux_passes(
+            data, hq=hq, bbox_min=stats.get('bbox_min'), bbox_max=stats.get('bbox_max'),
+            label=resource, cabin_floor=stats.get('cabin_floor'),
+            proxy_box=stats.get('proxy_box'), caster_digest=stats.get('caster_digest'),
+        )
     return data
 
 
@@ -346,6 +417,9 @@ def check_loose_model(data, stats, suffix, *, native):
     model = compiler.gt7_mdl4.parse_mdl4(data, None)
     if model.img_sep or model.mesh_sep:
         raise ValueError('Unexpected external resource')
+    if stats.get('reverse_emitter'):
+        from modkit.targets.gt7 import reverse_lights
+        reverse_lights.verify(model, stats, projected='mdl4_lights' in stats, hq=suffix == 'hq/body')
     for i in stats['geometry_cleanup']['live']:
         if suffix.endswith('/body'):
             ptr, = struct.unpack_from('<Q', data, model._mesh_tbl + i*128 + 112)
@@ -361,7 +435,8 @@ def check_loose_model(data, stats, suffix, *, native):
         if native:
             for key in ('diffuse_atlas', 'ground_shadow'):
                 image = stats[key]
-                off, size, *_ = model.txs3.img_entries[image['slot']]
+                img_idx = model.txs3.descs[image['slot']].img_idx
+                off, size, *_ = model.txs3.img_entries[img_idx]
                 if hashlib.sha256(data[off:off+size]).hexdigest() != image['bc7_sha256']:
                     raise ValueError(f'Changed race image after relocation: {key}')
         stats['output_size'] = len(data)
@@ -369,12 +444,23 @@ def check_loose_model(data, stats, suffix, *, native):
     return model
 
 
-def compile_models(spec, index, vfs, runtime=None, *, suffixes=None):
+def compile_models(spec, index, vfs, runtime=None, *, suffixes=None, patch_lights: bool = True,
+                   allow_unaudited_body: bool = False):
     root = Path(spec['ir_dir'])
     geom = root / 'geometry'
     args = (geom / 'exterior_textured.glb', geom / 'materials.json', *chassis_offsets(spec['phys']))
     wheel = geom / 'wheel_hq.glb'
     state = geom / 'states/wheel/race' / (spec['phys']['model_code'] + '.glb')
+    prof = runtime.get('donor_profile') if runtime else None
+    non_legacy = prof is not None and prof.get('name') != 'legacy_787b'
+    if non_legacy and not allow_unaudited_body:
+        from modkit.targets.gt7 import donor_profiles
+        if prof.get('name') not in donor_profiles.BODY_REBUILD_AUDITED:
+            raise ValueError(
+                f"Donor body template {prof.get('name')!r} has unaudited material/FVF roles; "
+                "use legacy_787b for body compilation (donor-matched runtime is valid only for "
+                "CAR5/lamp metadata) or pass allow_unaudited_body=True for diagnostics"
+            )
     for suffix in suffixes or ('hq/body', 'race/body', 'hq/wheel', 'race/wheel'):
         source = runtime[suffix] if runtime else vfs.read_node(vfs.lookup('car/0001/0102/' + suffix)[2])
         start = gt.mdl4_builder.extract_shader_runtime(source)['old_gpu_code_start']
@@ -385,14 +471,20 @@ def compile_models(spec, index, vfs, runtime=None, *, suffixes=None):
             with tempfile.TemporaryDirectory() as tmp:
                 inputs = args
                 if native:
-                    glb, meta, details = native_geometry(root, suffix.split('/')[0], paint, Path(tmp))
+                    glb, meta, details = native_geometry(
+                        root, suffix.split('/')[0], paint, Path(tmp),
+                        reverse_lamps=non_legacy and spec['man'].get('source_gen') == 'gt5')
                     inputs = (glb, meta, *args[2:])
                 panel_slots = paint.get('solid_slots',{}) if runtime and spec.get('dealer_colors') else {}
                 atlas = AutomaticAtlas(inputs, groups, source_uv=native, source_root=root if runtime else None,
                                        panel_slots=panel_slots, race_lamps=native and not hq)
                 atlas.native_lod = native
+                if native:
+                    atlas.reverse_sources = details['reverse_sources']
                 atlas.short_indices = True
                 atlas.window_glass = hq
+                if prof is not None:
+                    atlas.donor_profile = prof
                 data, stats = compile_loose_body(source, inputs, atlas, hq)
                 if native:
                     stats['native_lod'] = dict(source=paint['source_sha256'], triangles=details['triangles_total'],
@@ -404,15 +496,29 @@ def compile_models(spec, index, vfs, runtime=None, *, suffixes=None):
             stats['paint_groups'] = paint.get('groups', [])
             stats['deferred_windows'] = sorted(atlas.deferred_windows)
             stats['deferred_ramps_as_diffuse'] = atlas.deferred
+            if prof is not None:
+                stats['donor_profile'] = prof
             data = finish_loose_body(source, data, stats, start, spec['label'] + '/' + suffix,
-                                     hq=hq, runtime=runtime, native=native, panel_slots=panel_slots, root=root)
+                                     hq=hq, runtime=runtime, native=native, panel_slots=panel_slots, root=root,
+                                     patch_lights=False if non_legacy else None)
             if panel_slots:
                 colors = solid_palette(root,suffix.split('/')[0],panel_slots)
-                data = compiler.install_factory_rows(data,stats,colors,hq)
+                data = compiler.install_factory_rows(data,stats,colors,hq, donor_profile=prof)
                 stats['dealer_indices'] = list(range(1,len(colors)+1))
-            if stats['diffuse_atlas'].get('controlled_tail', {}).get('stop'):
+            ctail = stats['diffuse_atlas'].get('controlled_tail', {})
+            if ctail.get('stop'):
                 from modkit.targets.gt7.stock_states import install_switch
-                data, stats['brake'] = install_switch(data, hq)
+                data, stats['brake'] = install_switch(
+                    data, hq, donor_profile=prof,
+                    released_slot=ctail.get('stop_released'),
+                    braking_slot=ctail.get('stop_braking'),
+                )
+            if non_legacy:
+                data = compiler.rebuild_body_vm(data, prof, hq=hq, stats=stats)
+                if patch_lights:
+                    from modkit.targets.gt7 import mdl4_lights
+                    boxes = derive_lamp_boxes_from_body(data, stats)
+                    data, stats['mdl4_lights'] = mdl4_lights.patch_mdl4_lights(data, hq=hq, boxes=boxes)
         else:
             if hq:
                 data, stats = compiler.compile_wheel_mdl4(source, wheel, source_shadows=True)

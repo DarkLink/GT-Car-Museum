@@ -470,8 +470,9 @@ class TestGt4V5Fixes(unittest.TestCase):
         struct.pack_into("<Q", buf, p178 + 0x80, p68 + 2 * 0x4C)
         for i, ch in enumerate((0, 1, 2)):
             b = sp0 + i * 0x50
-            struct.pack_into("<4f", buf, b, 0.0, 0.3, -1.8 if ch else 1.7, 200.0)
-            struct.pack_into("<3fI", buf, b + 0x30, 50.0, 50.0, 50.0, ch)
+            struct.pack_into("<4f", buf, b, 0.0, 0.3, -1.8 if ch else 1.7, 200.0 if ch else 10.0)
+            rgb = (4.0, 0.5, 0.2) if ch == 0 else ((70.0, 50.0, 20.0) if ch == 1 else (170.0, 115.0, 50.0))
+            struct.pack_into("<3fI", buf, b + 0x30, *rgb, ch)
         for i in range(11):
             struct.pack_into("<3f", buf, arr60 + i * 0x60 + 0x30, 80.0, 60.0, 40.0)
         for i in range(2):
@@ -566,11 +567,14 @@ class TestGt4V5Fixes(unittest.TestCase):
         self.assertAlmostEqual(got_ctrl[9], 1.429, places=3)
         self.assertAlmostEqual(got_ctrl[12], 1.429, places=3)
         self.assertAlmostEqual(got_ctrl[15], 1.429, places=3)
-        # Degenerate zero-size light boxes for 0-lamp Benz
+        # Non-degenerate front-nose fallback box for 0-lamp Benz (never at origin floorboard)
         at = out.index(b"L_HEADLIGHT\x00")
         ref = out.index(struct.pack("<Q", at))
         pts = [struct.unpack_from("<3f", out, ref + 12 + 12 * i) for i in range(8)]
-        self.assertTrue(all(p == (0.0, 0.5, 0.0) for p in pts))
+        xs, ys, zs = zip(*pts)
+        self.assertGreater(max(xs) - min(xs), 0.1)
+        self.assertGreater(max(ys) - min(ys), 0.1)
+        self.assertLess(max(zs), -0.9)
 
     def test_dealer_intros_prefers_distinct_brand_and_used_scripts(self):
         from modkit.targets.gt7 import dealer_intros

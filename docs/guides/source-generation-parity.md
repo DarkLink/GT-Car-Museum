@@ -104,6 +104,88 @@ source behaviour and the fallback is counted or otherwise visible.
     box heuristics may be a fallback, never the sole classifier; missing or
     unknown semantic metadata raises or is recorded unresolved.
 
+## Donor-template material parity
+
+A donor body template is a complete material/shader/pipeline bundle, not a
+set of interchangeable slot numbers. Material layout IDs (`dws[2]`), FVF
+indices, GPU shader programs, uniform payload layouts and streamed texture
+dependencies are all file-local. Before rebuilding a vehicle body on a
+non-legacy donor, verify every material role against the legacy 787B baseline
+and record an explicit outcome:
+
+| Role | Reference (legacy 787B V12) | Failure if borrowed/assumed |
+| --- | --- | --- |
+| Atlas paint | simple `combined0` shader, texture IDs `(-1,-1,tid)`, neutral paint-like uniform `(≈1.0, 0.3–0.55, 0)` | dark trim/livery shader renders the whole body near-black or patterned |
+| Factory/solid paint | clean untextured PBR layout with per-variation color rows | donor livery-projection shader samples missing livery/pattern atlases (camo/mosaic) |
+| Trim / chrome / accent / light | per-bucket untextured PBR materials with palette colors | atlas UVs sample arbitrary/stale texture coordinates |
+| Glass / lens | native clearcoat glass and transparent lens shader layouts | windows become opaque metallic grey or lose transparency |
+| Weave | repeat-sampled carbon material + dedicated texture slot | carbon tint/roughness/shader semantics differ |
+| Cabin/interior | separator model in `GTBE_MENU_INTERIOR` with its own material and FVF (`map1map2`, etc.) | moving it into `GTBE_BODY` or packing `map1R3`/`R1+OSH_NEXT+SSH_Y` as zeros creates an opaque interior layer |
+
+Rules:
+
+- Select body templates only through an audited list
+  (`donor_profiles.select_body_donor`). Donor matching for CAR5 cameras, boxes,
+  lamp metadata and lights (`select_donor`) does not imply its body materials
+  are safe to reuse.
+- Never infer a material layout by numeric ID or by "first material with
+  `map1map2`"; inspect the uniform payload, texture dependencies and model
+  membership. Reject livery/LUT/pattern-dependent paint shaders.
+- Non-paint buckets must not silently borrow the diffuse-atlas paint material.
+- Before switching a body to a new donor, compare the final live draws, FVF
+  attributes, material uniforms, textures and model membership against the
+  V12 legacy template and add admission checks for every role.
+- If any role is unverified, keep the vehicle body on `legacy_787b` and use the
+  matched donor only for `CAR5 info` / lamp metadata.
+
+Additional rules:
+
+- Each material role owns its vertex declaration. Never copy the paint atlas
+  FVF onto solid/glass/lens buckets (a `map1map2` declaration fed to a
+  compressed solid/lens shader corrupts GPU vertices into large shards). Use
+  the role template's FVF; if it declares secondary stream-5 attributes, map it
+  to a single-stream declaration with the identical attribute sequence and
+  pack all attributes into one buffer. Record the role FVF contract in compile
+  stats and verify it against the final mesh entries.
+- Verify each auxiliary program separately. The position-only HQ shadow
+  caster can cover the opaque source silhouette. Screen-space and occlusion
+  geometry on an open frame must stay inside its solid core. Read the draws
+  back through the model program in each tier.
+- Emissive-only tail materials need a static albedo consumer. Keep a separate
+  atlas-albedo tail draw on the body alongside the `basicTail` emissive layer,
+  and reserve reverse flares by their named VM binding. A channel number
+  alone cannot identify a lamp. Verify the visible material driver, draw,
+  flare indices and projected spots separately after factory-row cleanup.
+
+Additional V18 rules:
+
+- Single-stream inline draws must zero stale donor secondary-stream metadata:
+  the p3 descriptor's stream-count word (`p3+0x0c`) and secondary-stream pointer
+  (`p3+0x38`) plus mesh `ptr2`. FWRKR initializes every mesh (even retired ones)
+  and divides by the FVF second-stream count when that pointer survives; clearing
+  a rewritten FVF's count to zero without clearing the pointer crashes.
+- HQ cabins must use a donor native interior shader/FVF (`map1` + OSH_NEXT/R1/SSH_Y)
+  with the atlas sampler and cockpit lighting transfer; reusing the exterior
+  paint shader on the 62k-triangle cabin renders an opaque grey canopy over the
+  seats from the garage top view.
+- The V18 shared hull approach was superseded. Clamp source shadow hulls to
+  the compiled bounds. Keep GT5 occlusion below the cabin floor and check
+  the final extent of each program. Generic source hulls can exceed the roof.
+- Check pass flags, FVF offsets, texture colour space, sampler bindings and
+  private variation columns for each live role. For a shared steering bone,
+  verify pose and index across both body tiers and the separate cockpit.
+
+Current scope (V21). `street_universal` and `race_general` have
+audited material roles and are listed in `donor_profiles.BODY_REBUILD_AUDITED`;
+they provide the atlas paint (`map1map2`/`map1`), solid PBR, glass/lens,
+weave-repeat and HQ `GTBE_MENU_INTERIOR` cabin routes. GT4 1886 bodies use
+`street_universal` material roles while `open_vintage` supplies only CAR5
+cameras/boxes. `open_vintage`, `open_roadster`, `open_kart` and `open_formula`
+are not body-ready yet (no paint-like combined0 or incomplete roles) and stay
+on `legacy_787b` until audited. Donor-native glass/lens/weave and trim shaders
+are role templates, not copies of the legacy 787B shaders; keep the V12/V15
+colour/factory/light reference checks in verification.
+
 ## Support levels
 
 A source generation may be partially implemented, but its declared status must
@@ -132,6 +214,9 @@ implementation instead of forking it.
 
 | Area | GT5 reference mechanism | Typical GT6 form / difference | Required invariant and check |
 | --- | --- | --- | --- |
+| Reverse light | `lamp_controls.reverse_emission_slots`, `reverse_lights`, `source_lights.verify` | GT5 direct scalar input and paired body surfaces on compatible native donors only. GT6 and mask-only forms remain unresolved here. | Trace `back` through three emission components, preserve the material and one draw across light and brake states, then check both flare indices and both HQ spots or one race spot. |
+| Garage framing | `car5_cameras` and `admission` | GT4 high open benches use source hip, head height and steering target. Ordinary cars retain their current path. | Check optional end boxes in body space, finite steering volume, distinct demo poses, overhead clearance and aim. Verify UI view selection in-game. |
+| Sparse shadow passes | `static_models`, `mdl4_compiler.verify_aux_passes`, `gt4_vehicle.verify_wheel_shadows` | GT4 high open bodies lack authored GT5 hulls. Non-legacy HQ uses opaque triangles. | Verify the caster digest independently of small occlusion volumes. Match wheel shadow positions, indices, sphere and box per active corner in both tiers. Leave the absent front corner empty. |
 | Pipeline and final gates | `single_vehicle.compile_models`, `batch.compile_one`, `six_car.verify` | Prebuilt body/wheel/info and direct expansion paths | Every source runs the same draw-width/range, finite-position, range/bbox/LOD, external-resource, budget, and final PVFS readback checks |
 | IR and identity | `vehicle_input.load_vehicle`, manifest hashes, source inventory, registry allocation | SQLite-derived physics under `gt6_raw`, split-interior metadata, source-named audio files | Identity, hash, inventory, required-file, registry, and export-completeness checks hold; a partial export is non-admissible; extension fields are explicit |
 | Geometry and LOD | `mdl4_compiler.compile_body_mdl4`, `patch_lod_and_bbox`, GT5 shape-table decode | Compressed `body_s` packs, alternate LOD levels, split interior, proxy/occluder meshes, authored DEC3N normals | Final live draw ranges, authored/smoothed normals, and bounds match decoded geometry; LOD matching uses canonical per-segment `LEVEL_0` sibling prefixes; metadata patching is on by default |

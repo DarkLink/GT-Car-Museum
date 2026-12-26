@@ -41,6 +41,15 @@ v0.1.0 验收包括合成测试、对既有本地明文输出的离线回读、�
   提交至本仓库。详见 [PROVENANCE](../../PROVENANCE.md) 与
   [资产与法律政策](contributing/asset-and-legal-policy.md)。
 
+## 供体模板车身渲染（V16 角色化多供体）
+
+- V13/V14 直接在非 legacy 供体模板上重建车身，但没有携带供体材质的完整依赖，导致 V12 legacy_787B 基线回归：原厂纯色壳误用带 livery/pattern 投影的漆面着色器（Elise 迷彩/马赛克）；独立座舱网格被写入 `GTBE_BODY`，使用未支持的 `map1R3` FVF 与借来的深色材质（车内不透明遮挡层）；非漆面分桶借用图集漆面材质；`race_general` 的 combined0 选到深色饰件着色器。V15 暂时把 9 辆 GT4/GT5 车恢复为 V12 legacy 车身。
+- V16 增加按供体/层级发现的显式 `material_roles`：paint-like 的 `map1map2`/`map1` 图集漆面、纯色 PBR 模板、玻璃/灯罩模板、`GTBE_MENU_INTERIOR` 座舱槽位；实现角色材质私有分配、t4 列唯一性校验、通过纯色 PBR 模板写入原厂 12 色 t4 行、座舱模型归属路由，以及编译/准入 fail-closed 护栏（`donor_profiles.select_body_donor` / `BODY_REBUILD_AUDITED`）。
+- 9 辆 GT4/GT5 试验车在匹配供体上重建：DOME-ZERO、Elise、Isuzu 使用 `street_universal`；两台 1886 马车车身也使用 `street_universal` 角色（`open_vintage` 仅保留 CAR5 相机/灯具元数据）；Furai、两台 908、Ford 使用 `race_general`。GT6 FXX/X2014 保留 legacy 787B 车身和匹配 CAR5/灯具元数据。
+- 离线校验已对照 V12 核对原厂色 t4 行、车身材质角色/三角面域、GT4 几何与灯光多重集；缺少供体 menu interior 模型的 GT5 赛道座舱桶暂缓绘制，不再写入 `GTBE_BODY`。非 legacy 的饰件/玻璃/灯罩/织纹使用供体原生角色 shader（而非 legacy 787B shader），其实际观感与供体原生灯通道映射仍需实机确认。`open_vintage`（缺少 paint-like combined0）、`open_roadster`、`open_kart`、`open_formula` 尚未完成车身角色审计，继续使用 legacy 模板。`runtime-v3.zip` 为本地工作区生成物，不提交到公开仓库。V17 修复 V16 实机回归：非漆面角色改用各自模板的 FVF（含 stream-5 的玻璃/灯罩 FVF 解析为同序单流声明，并在编译期校验角色 FVF 契约）；GT4 辅助阴影/遮挡代理改用编译后车身轮廓，不再使用在 1886 马车上显示为灰色球体的外包椭球；race `basicTail` 保留静态图集反照率尾环 draw，并在原生 channel-0 flare 槽恢复倒车灯 flare。仍需实机验证。V18 修复 V17 后续回归：单流车身网格清除残留的次级 stream 描述符字段（避免 FWRKR 在加载引用了被改写玻璃 FVF 的退役网格时发生整数除零崩溃）；GT5 HQ 座舱改用供体原生内饰 shader/FVF + 图集采样槽与座舱光照传递，不再使用外观漆面 shader（此前从上方看为挡住座椅的灰色顶盖）；GT5 遮挡/race SS 代理改用缩放后的源阴影外壳，不再使用外包椭球。
+
+- **V18 后的变化**。GT5 投影外壳限制在车身范围内，遮挡几何压到座舱地板以下。GT4 高座敞开车架重新定位展示相机和首尾取景盒，分别检查两档轮影，并将非 legacy 展厅车身的投影与小范围遮挡分开。GT5 原生材质路径可保留由倒挡信号直接控制的成对发光面，要求供体有兼容的绘制槽和 RGB 绑定。仅有光罩或其他布局仍待验证。车库按钮与相机对应关系、运动中的投影和换挡亮灭需要实机确认。
+
 ## 六车历史特性矩阵
 
 下表名称与 pack 标签属于保留的历史已知问题标识符，不是随仓库分发的参考数据，也不表示与厂商

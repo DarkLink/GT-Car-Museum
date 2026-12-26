@@ -112,27 +112,46 @@ class BodyAtlas:
 
     def bind(self, buf, mdl, mats, mesh_idx, hq):
         """Use stock combined0 shader/FVF and an inline sRGB slot, never a streamed image."""
-        source_mesh, old_tid, tid, layout = (135, 74, 60, 0x65) if hq else (79, 44, 37, 0x35)
+        prof = getattr(self, 'donor_profile', None)
+        if prof is not None:
+            tier_prof = prof['hq'] if hq else prof['race']
+            comb = tier_prof['combined0']
+            source_mesh = int(comb['source_mesh'])
+            tex_off = int(comb['sampler_tex_offset'])
+            old_tid = int(comb['old_tid'])
+            tid = int(tier_prof['diffuse_tex_slot'])
+            layout = int(comb['layout'])
+            expected_flags2 = int(comb['flags2'])
+            map_attr = str(comb.get('map_attr') or 'map1map2')
+            flip_srgb = not bool(tier_prof.get('diffuse_slot_is_srgb', True))
+        else:
+            source_mesh, old_tid, tid, layout = (135, 74, 60, 0x65) if hq else (79, 44, 37, 0x35)
+            tex_off = 8
+            expected_flags2 = 0x01030000
+            map_attr = 'map1map2'
+            flip_srgb = False
         rm, flags = mdl.resolve_mesh_material(source_mesh)
         src_off = mats + rm * 48
         slot, fvf = struct.unpack_from('<II', buf, mdl._mesh_tbl + source_mesh * 128 + 4)
         table = struct.unpack_from('<Q', buf, src_off + 16)[0]
-        if (struct.unpack_from('<II', buf, src_off + 8) != (layout, 0x01030000)
-                or flags != mdl.resolve_mesh_material(mesh_idx)[1]
-                or struct.unpack_from('<3i', buf, table) != (-1, -1, old_tid)
-                or not any(a.name == 'map1map2' for a in mdl.fvfs[fvf].attrs)):
+        if (struct.unpack_from('<II', buf, src_off + 8) != (layout, expected_flags2)
+                or struct.unpack_from('<i', buf, table + tex_off)[0] != old_tid
+                or not any(a.name == map_attr for a in mdl.fvfs[fvf].attrs)):
+            raise ValueError('Unrecognized GT7 combined0 material or vertex format')
+        if prof is None and (flags != mdl.resolve_mesh_material(mesh_idx)[1]
+                             or struct.unpack_from('<3i', buf, table) != (-1, -1, old_tid)):
             raise ValueError('Unrecognized GT7 combined0 material or vertex format')
         # Reuse the complete native material and sampler. The other meshes
         # referencing this binding or the new image are collapsed in compat.
         # No new CPU pointers or changes to the .sepdat streaming manifest.
         struct.pack_into('<II', buf, mdl._mesh_tbl + mesh_idx * 128 + 4, slot, fvf)
-        struct.pack_into('<I', buf, table + 8, tid)
+        struct.pack_into('<I', buf, table + tex_off, tid)
         self.sealed = True
         if not self.primary_mapped:
             raise ValueError('Missing GT5 texture bindings in the exterior GLB')
         # The track pool cannot hold the full HQ mip chain plus the Furai VB.
         image = self.image if hq else self.image.resize((1024, 512), Image.Resampling.LANCZOS)
-        digest = _append_bc7(buf, mdl, tid, image, srgb=True)
+        digest = _append_bc7(buf, mdl, tid, image, srgb=True, force_srgb=flip_srgb)
         return rm, {'slot': tid, 'primary': self.primary, 'rects': self.rects,
                     'size': list(image.size), 'bc7_sha256': digest}
 
@@ -173,12 +192,21 @@ class BodyAtlas:
 
     def bind_ground(self, buf, mdl, mats, hq, positions, indices):
         """Bind a linear, inline underbody shadow to the native ground pass."""
-        mi = 171 if hq else 123
+        prof = getattr(self, 'donor_profile', None)
+        if prof is not None:
+            tier_prof = prof['hq'] if hq else prof['race']
+            mi = int(tier_prof['shadow_plane_slot'])
+            expected_tid = int(tier_prof['shadow_orig_tid'])
+            ground_slot = int(tier_prof['ground_tex_slot'])
+        else:
+            mi = 171 if hq else 123
+            expected_tid = 6
+            ground_slot = 8
         rm, _ = mdl.resolve_mesh_material(mi)
         table = struct.unpack_from('<Q', buf, mats + rm * 48 + 16)[0]
         p3 = struct.unpack_from('<Q', buf, mdl._mesh_tbl + mi * 128 + 112)[0]
         nv, _, ni, _, size, _, vb = struct.unpack_from('<6IQ', buf, p3)
-        if (nv, ni, size) != (4, 6, 80) or struct.unpack_from('<I', buf, table)[0] != 6:
+        if (nv, ni, size) != (4, 6, 80) or struct.unpack_from('<I', buf, table)[0] != expected_tid:
             raise ValueError('Unrecognized GTBE_SHADOW_PLANE layout')
         plane = np.frombuffer(buf, '<f4', 20, vb).reshape(4, 5).copy()
         xz = plane[:, [0, 2]]
@@ -206,9 +234,9 @@ class BodyAtlas:
             max_y = float(getattr(self, 'ground_shadow_max_y', 0.50))
             image = _footprint(positions, indices, xz, mirrored=self.mirrored_ground,
                                strength=strength, max_y=max_y)
-        digest = _append_bc7(buf, mdl, 8, image, srgb=False)
-        struct.pack_into('<I', buf, table, 8)
-        return {'slot': 8, 'size': list(image.size), 'bc7_sha256': digest,
+        digest = _append_bc7(buf, mdl, ground_slot, image, srgb=False)
+        struct.pack_into('<I', buf, table, ground_slot)
+        return {'slot': ground_slot, 'size': list(image.size), 'bc7_sha256': digest,
                 'source': report, 'strength': float(getattr(self, 'ground_shadow_strength', 0.83))}
 
 
@@ -244,10 +272,14 @@ def _footprint(positions, indices, plane, *, mirrored, strength=0.83, max_y=0.50
     return Image.fromarray(gray).resize((128, 256), Image.Resampling.BOX).convert('RGBA')
 
 
-def _append_bc7(buf, mdl, tid, image, *, srgb):
+def _append_bc7(buf, mdl, tid, image, *, srgb, force_srgb=False):
     desc = mdl.txs3.descs[tid]
-    if (desc.img_idx != tid or desc.is_srgb != srgb or desc.dfmt != txs3.DFMT_BC7
-            or not mdl.txs3.img_entries[tid][0] or tid in txs3.parse_sepdat_map(buf)[1]):
+    img_idx = desc.img_idx
+    if (desc.dfmt != txs3.DFMT_BC7
+            or (desc.is_srgb != srgb and not (srgb and force_srgb))
+            or img_idx >= len(mdl.txs3.img_entries)
+            or not mdl.txs3.img_entries[img_idx][0]
+            or img_idx in txs3.parse_sepdat_map(buf)[1]):
         raise ValueError(f'Expected inline BC7 slot {tid}')
 
     payload = _bc7_mips(image)
@@ -256,17 +288,22 @@ def _append_bc7(buf, mdl, tid, image, *, srgb):
     txs = struct.unpack_from('<Q', buf, 0x108)[0]
     descs, images = struct.unpack_from('<QQ', buf, txs + 32)
     d = descs + tid * 72
+    if force_srgb and srgb and not desc.is_srgb:
+        dw1 = struct.unpack_from('<I', buf, d + 4)[0]
+        dw1 = (dw1 & ~(0xF << 26)) | (9 << 26)
+        struct.pack_into('<I', buf, d + 4, dw1)
     # Each car needs its own resource key even with both cars loaded.
     digest = hashlib.sha256(payload).hexdigest()
     key = struct.unpack_from('<Q', buf, d + 64)[0]
-    if not desc.name.startswith('ct_') or len(desc.name) != 51:
+    if desc.name.startswith('ct_') and len(desc.name) >= 51:
+        buf[key + 3:key + 51] = digest[:48].encode('ascii')
+    elif not desc.name.startswith('ct_'):
         raise ValueError(f'Unexpected texture name {desc.name!r}')
-    buf[key + 3:key + 51] = digest[:48].encode('ascii')
     buf.extend(bytes(-len(buf) % 256))
     struct.pack_into('<3I', buf, d + 8, 0x70000000 | ((h - 1) << 14) | (w - 1),
                      0x96D00FAC | ((levels - 1) << 16), (w - 1) << 13)
     struct.pack_into('<I', buf, d + 28, len(payload))
-    struct.pack_into('<QIIHHI', buf, images + tid * 48, len(buf), len(payload),
+    struct.pack_into('<QIIHHI', buf, images + img_idx * 48, len(buf), len(payload),
                      0x01000700 | (levels << 16), w, h, 1)
     buf.extend(payload)
     return digest

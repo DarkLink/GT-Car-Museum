@@ -41,6 +41,57 @@ read as a claim that every feature passed on a single final build.
   the legacy `batch` object cache remains GT5-centred. Inspection bundles still
   set `admissible=false`; the pilot is not part of the verified v0.1.0 baseline
   and has not been verified in-game by the public test suite.
+- **Role-based multi-donor body rebuild (V16, experimental).** V13/V14 reused
+  non-legacy donor templates without their material dependencies and regressed
+  against the V12 legacy 787B baseline (livery-projection factory shader
+  producing camouflage, cabin meshes emitted into `GTBE_BODY` with unsupported
+  `map1R3` FVF packing and a dark borrowed material, non-paint buckets borrowing
+  the atlas paint, and dark trim/livery combined0 selection). V15 temporarily
+  restored all legacy 787B body payloads. V16 adds explicit per-donor
+  `material_roles` (paint-like `map1map2`/`map1` atlas shader, solid PBR
+  template, glass/lens template, `GTBE_MENU_INTERIOR` cabin slots), private
+  role-material allocation with validated t4 columns, t4 factory colour rows
+  written through the solid PBR template, cabin model-membership routing and
+  fail-closed compile guards (`donor_profiles.select_body_donor` /
+  `BODY_REBUILD_AUDITED`). The nine GT4/GT5 experimental cars are rebuilt on
+  matched body donors: `street_universal` for DOME-ZERO, Elise and Isuzu, and
+  for the Daimler/Benz bodies (using `open_vintage` only for CAR5 cameras/lamp
+  metadata); `race_general` for Furai, the 908s and Ford. GT6 FXX/X2014 keep
+  legacy 787B bodies with matched CAR5/lamp metadata. Factory colour rows,
+  body triangle domains and GT4 geometry/light multisets are checked offline
+  against V12; GT5 race cabin buckets without a donor menu interior model are
+  deferred (not emitted into `GTBE_BODY`). Non-legacy trim/glass/lens/weave
+  shaders are donor-native role templates rather than legacy 787B shaders, so
+  in-game appearance and the shifted stock lamp channel mapping still need
+  visual verification. The remaining archetypes (`open_vintage` without a
+  paint-like combined0, `open_roadster`, `open_kart`, `open_formula`) have not
+  been audited for body rebuild and stay on the legacy template. Runtime-v3
+  profile data is local workspace output; it is not committed to the public
+  repository. V17 fixes the V16 in-game regressions: every non-paint role now
+  carries its own template FVF (multi-stream stream-5 lens/glass templates are
+  resolved to a single-stream declaration with the same attribute sequence;
+  a compile-time role FVF contract rejects mismatches), GT4 auxiliary
+  shadow/occlusion proxies follow the compiled body silhouette instead of an
+  enclosing ellipsoid (which appeared as grey blobs on the 1886 carriages), and
+  race `basicTail` bodies keep a static atlas-albedo tail-ring draw while
+  restoring reverse flares on native channel-0 flare slots. Still awaiting
+  in-game verification. V18 fixes the V17 follow-up regressions: single-stream
+  body meshes clear stale secondary-stream descriptor words (FWRKR integer
+  division by zero when loading a donor whose retired mesh still referenced a
+  rewritten glass FVF), GT5 HQ cabins use the donor's native interior
+  shader/FVF with the atlas sampler and cockpit lighting transfer instead of the
+  exterior paint shader (which showed as a grey canopy blocking the seats), and
+  GT5 occlusion/race SS proxies reuse scaled source shadow hulls instead of
+  enclosing ellipsoids.
+- **Updates after V18**. GT5 shadow hulls are bounded and occlusion stays
+  below the cabin floor. The GT4 high open bench path retargets the demo
+  sweep and optional end boxes. It checks wheel shadow bounds in both
+  tiers and separates the non-legacy HQ caster from the small occlusion
+  proxies. Compatible GT5 native donors can preserve paired reverse
+  emitters through factory-row cleanup. This requires direct RGB bindings
+  and a compatible draw. Mask-only and other layouts remain unresolved.
+  The garage UI mapping, moving shadows and light response under gear
+  changes still need in-game checks.
 - **Plaintext outputs and public PVFS**: public `PVFS` is a new plaintext
   container; it is not the retail encrypted VFS and cannot be mounted in-game.
   The public tree cannot produce a game-loadable encrypted overlay or edit

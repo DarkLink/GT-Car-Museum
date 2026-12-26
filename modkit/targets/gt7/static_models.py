@@ -21,6 +21,26 @@ from . import runtime_pack, single_vehicle, source_surfaces, surface_audit
 from .body_textures import BodyAtlas
 
 
+def high_open_layout(axles):
+    """Existing GT4 high-ride policy shared by the body, wheel and CAR5 writers."""
+    return float(axles[0].get("ride", 0.0)) >= 0.25
+
+
+def _opaque_caster(parts):
+    """Weld opaque source faces for the position-only HQ shadow pass."""
+    if not parts:
+        raise ValueError("No opaque source surfaces for shadow casting")
+    triangles = np.concatenate(parts).reshape(-1, 3, 3)
+    a, b, c = triangles.transpose(1, 0, 2)
+    area = np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    if not np.isfinite(area).all() or not (area > 0).any():
+        raise ValueError("Invalid opaque shadow triangles")
+    points, indices = np.unique(triangles[area > 0].reshape(-1, 3), axis=0, return_inverse=True)
+    if len(points) > 65535:
+        raise ValueError("Oversized shadow caster")
+    return points.astype('<f4'), indices.ravel().astype('<u2')
+
+
 class StaticAtlas(BodyAtlas):
     """Single local diffuse pass with embedded PNGs and pre-transformed positions."""
     finishing = mirrored_ground = short_indices = native_lod = True
@@ -32,6 +52,7 @@ class StaticAtlas(BodyAtlas):
         self.light_shapes = set(light_shapes or ())
         self.light_groups = {}
         self.light_day_tris = 0
+        self.opaque_faces = []
         self.tail_geometry = tail_geometry
         self.tail_geometry_mapped = None
         self.tail_tris = 0
@@ -90,6 +111,11 @@ class StaticAtlas(BodyAtlas):
                         raise ValueError("Expected embedded PNG")
                     self.charts.images[key] = im.convert("RGBA")
             self.charts.add(key, self.charts.images[key], geom)
+            # A texture card can project a solid rectangle even if its visible
+            # pixels are just a chain. Require an entirely opaque source map.
+            if (prim.get("extras", {}).get("shape") not in self.light_shapes
+                    and self.charts.images[key].getextrema()[3] == (255, 255)):
+                self.opaque_faces.append(pos[idx])
             if prim.get("extras", {}).get("shape") in self.light_shapes:
                 self.light_day_tris += len(idx) // 3
             return geom
@@ -102,14 +128,18 @@ class StaticAtlas(BodyAtlas):
         return mapped
 
 
-def compile_snapshot(source, glb, suffix, resource, axles, *, light_shapes=None, tail_geometry=None):
+def compile_snapshot(source, glb, suffix, resource, axles, *,
+                     light_shapes=None, tail_geometry=None, donor_profile=None,
+                     patch_lights: bool | None = None):
     hq = suffix == "hq/body"
     if not hq and suffix != "race/body":
         raise ValueError("Expected a body layout")
     atlas = StaticAtlas(glb, light_shapes=light_shapes, tail_geometry=tail_geometry)
+    if donor_profile is not None:
+        atlas.donor_profile = donor_profile
     start = mdl4_builder.extract_shader_runtime(source)["old_gpu_code_start"]
     front, rear = axles
-    if front["ride"] >= 0.25:
+    if high_open_layout(axles):
         atlas.ground_shadow_strength = 0.22
         atlas.ground_shadow_max_y = 0.45
     inputs = (glb, None, front["z"], rear["z"], front["track"] / 2, rear["track"] / 2)
@@ -137,9 +167,13 @@ def compile_snapshot(source, glb, suffix, resource, axles, *, light_shapes=None,
     else:
         stats["proxy_ceiling"] = min(front["radius"], rear["radius"])
     stats["derived_normals"] = atlas.derived
+    caster = None
+    if hq and "proxy_box" in stats and donor_profile and donor_profile["name"] != "legacy_787b":
+        caster = _opaque_caster(atlas.opaque_faces)
     stats["paint_style"] = "embedded diffuse snapshot"
     data = single_vehicle.finish_loose_body(source, data, stats, start, resource, hq=hq,
-                                           runtime=True, native=True, panel_slots={}, root=None)
+                                           runtime=True, native=True, panel_slots={}, root=None,
+                                           patch_lights=patch_lights, shadow_caster=caster)
     data = compiler.retire_unused_car_images(data, resource, stats)
     stats["output_size"] = len(data)
     return data, stats

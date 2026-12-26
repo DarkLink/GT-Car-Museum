@@ -474,6 +474,25 @@ def verify_preview(out: Path | str, *, manifest: Path | str | None = None,
                                       for r, _, _, d in car["stock_axles"])
             if not vfs_dir:
                 continue
+            if (car.get("info") or {}).get("bench_view"):
+                from modkit.targets.gt7 import car5_cameras
+                hit = vfs.lookup(vfs_dir + "/info")
+                _require(hit is not None, f"{label}: missing CAR5 info")
+                info = vfs.read_node(hit[2])
+                views = car5_cameras.verify_car5_cameras(info, is_open_top=True, bench_view=True)
+                _require(views["ok"], f"{label}: {views['issues']}")
+            wheels = {k: car.get(k) or {} for k in ("wheel", "race_wheel")}
+            if any(w.get("source_shadow_bounds") for w in wheels.values()):
+                for tier, key in (("hq", "wheel"), ("race", "race_wheel")):
+                    hit = vfs.lookup(f"{vfs_dir}/{tier}/wheel")
+                    layout = wheels[key].get("wheel_layout")
+                    _require(hit is not None and wheels[key].get("source_shadow_bounds")
+                             and layout in ("single_front", "four_wheels")
+                             and layout == car.get("gt4_topology", wheels["wheel"].get("wheel_layout")),
+                             f"{label}: missing or inconsistent {tier} wheel shadow layout")
+                    gt4_vehicle.verify_wheel_shadows(
+                        gt7_mdl4.parse_mdl4(vfs.read_node(hit[2]), None),
+                        single_front=layout == "single_front", race=tier == "race")
             if expected_bead is not None or car.get("hq_mode") == "gt4_import" or car.get("gt4_brand"):
                 for wsuffix in ("hq/wheel", "race/wheel"):
                     whit = vfs.lookup(vfs_dir + "/" + wsuffix)
@@ -485,6 +504,36 @@ def verify_preview(out: Path | str, *, manifest: Path | str | None = None,
                              f"{label}: {wsuffix} beadOffset mismatch: {bead}")
                     _require(all(math.isfinite(v) and 0.0 <= v <= 500.0 for v in bead),
                              f"{label}: {wsuffix} beadOffset out of range: {bead}")
+            body_donor = car.get("body_donor") or car.get("donor_profile")
+            if body_donor or any((car.get(k) or {}).get(name)
+                                 for k in ("body", "race_body")
+                                 for name in ("caster_digest", "reverse_emitter")):
+                from modkit.targets.gt7.mdl4_compiler import verify_aux_passes
+                strict_bbox = body_donor != "legacy_787b"
+                for suffix, stats_key in (("hq/body", "body"), ("race/body", "race_body")):
+                    body_hit = vfs.lookup(vfs_dir + "/" + suffix)
+                    st = car.get(stats_key) or {}
+                    if body_hit is None:
+                        _require(not (st.get("caster_digest") or st.get("reverse_emitter")),
+                                 f"{label}: missing {suffix}")
+                        continue
+                    raw_body = vfs.read_node(body_hit[2])
+                    if st.get('reverse_emitter') or st.get('buckets', {}).get('reverse'):
+                        from modkit.targets.gt7 import reverse_lights, source_lights
+                        _require(bool(st.get('reverse_emitter')), f"{label}/{suffix}: missing reverse driver")
+                        model = gt7_mdl4.parse_mdl4(raw_body, None)
+                        reverse_lights.verify(model, st, projected=True, hq=suffix == 'hq/body')
+                        source_lights.verify(model, st, donor_profile=st.get('donor_profile'))
+                    verify_aux_passes(
+                        raw_body, hq=suffix.startswith("hq"),
+                        bbox_min=st.get("bbox_min") if strict_bbox else None,
+                        bbox_max=st.get("bbox_max") if strict_bbox else None,
+                        label=f"{label}/{suffix}",
+                        enforce_bbox=strict_bbox,
+                        proxy_box=st.get("proxy_box"),
+                        caster_digest=st.get("caster_digest"),
+                        cabin_floor=st.get("cabin_floor"),
+                    )
             cabin_hit = vfs.lookup(vfs_dir + "/interior")
             if cabin_hit is None:
                 continue
