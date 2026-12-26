@@ -19,9 +19,9 @@
 - `modkit/frontends/gt6/` — experimental GT6 PDIPFS wrapper, read-only SQLite
   SpecDB, RT04 text, MDL3/body_s streams, texture extraction, IR export.
 - `modkit/registry/build_registry.py` — allocation ledger and SQLite/JSON.
-- `modkit/targets/gt7/` — compile core (`compile_gt7.py`), batch/volume,
+- [GT7 target map](../../modkit/targets/gt7/README.md) — compile core (`compile_gt7.py`), batch/volume,
   single/six-car flows, GT4 expansion and wheel compilation
-  (`gt4_expansion.py`, `gt4_vehicle.py`), preview merge (`preview_merge.py`),
+  (`gt4_expansion.py`, `_assembly/gt4_vehicle.py`), preview merge (`preview_merge.py`),
   generation-neutral admission and readback (`admission.py`,
   `verify_preview.py`), models/materials/audio/thumbnails/logos, audits.
 - `modkit/packs.py`, `overlay.py`, `parity.py`, `doctor.py`, `generations.py`.

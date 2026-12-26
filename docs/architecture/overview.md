@@ -45,7 +45,7 @@ See [GT6 reference](../reference/gt6.md) and
 | GT4 frontend (experimental) | `modkit/frontends/gt4/*` | ISO volume copies, extracted tree inventory, SQLite links, CAR4/MDLS/VIF, static assemblies, inspection (`export_ir.py`) and `gt4-target-1` target IR export (`vehicle.py`) |
 | GT6 frontend (experimental) | `modkit/frontends/gt6/*` | PDIPFS wrapper (external GTToolsSharp), read-only SQLite SpecDB, RT04 text, MDL3/body_s streams, texture extraction, IR export |
 | Registry | `modkit/registry/build_registry.py` | Cross-generation allocation ledger and SQLite/JSON summaries |
-| GT7 target | `modkit/targets/gt7/*` | Model/texture/audio compilation, thumbnails, DMSB edits, batch/volume assembly, single/six-car flows, GT4 expansion/wheel compilation (`gt4_expansion.py`, `gt4_vehicle.py`), preview merge (`preview_merge.py`), admission and verification (`admission.py`, `verify_preview.py`), audits |
+| GT7 target | [GT7 target map](../../modkit/targets/gt7/README.md) | Model/texture/audio compilation, thumbnails, DMSB edits, batch/volume assembly, single/six-car flows, GT4 expansion/wheel compilation (`gt4_expansion.py`, `_assembly/gt4_vehicle.py`), preview merge (`preview_merge.py`), admission and verification (`admission.py`, `verify_preview.py`), audits |
 | Packs | `modkit/packs.py` | Generic validation/loading of user-supplied local reference packs |
 | Operations | `modkit/overlay.py`, `parity.py`, `doctor.py`, `packs.py`, `generations.py` | Read-only overlay checks, normalization/compare, environment diagnosis, metadata |
 | CLI/tests | `modkit/cli.py`, `modkit/testing.py`, `modkit/tests/*` | `modkit` subcommands and unit/integration split |

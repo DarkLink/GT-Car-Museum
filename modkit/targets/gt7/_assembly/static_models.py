@@ -130,7 +130,7 @@ class StaticAtlas(BodyAtlas):
 
 def compile_snapshot(source, glb, suffix, resource, axles, *,
                      light_shapes=None, tail_geometry=None, donor_profile=None,
-                     patch_lights: bool | None = None):
+                     patch_lights: bool | None = None, variants=None, image_key=None):
     hq = suffix == "hq/body"
     if not hq and suffix != "race/body":
         raise ValueError("Expected a body layout")
@@ -175,6 +175,12 @@ def compile_snapshot(source, glb, suffix, resource, axles, *,
                                            runtime=True, native=True, panel_slots={}, root=None,
                                            patch_lights=patch_lights, shadow_caster=caster)
     data = compiler.retire_unused_car_images(data, resource, stats)
+    if variants:
+        if "unresolved" in variants or not donor_profile or donor_profile["name"] == "legacy_787b":
+            stats["unresolved_paint"] = variants.get("unresolved", "no audited texture switch")
+        else:
+            from . import texture_variants
+            data = texture_variants.install(source, data, stats, atlas.charts, variants, image_key)
     stats["output_size"] = len(data)
     return data, stats
 
@@ -185,6 +191,9 @@ def readback(path, glb, suffix, stats):
     if len(data) != stats["output_size"] or data[:4] != b"4LDM":
         raise ValueError("Unexpected static MDL4 size or signature")
     model = single_vehicle.check_loose_model(data, stats, suffix, native=True)
+    if stats.get("texture_variants"):
+        from . import texture_variants
+        texture_variants.verify(model, stats["texture_variants"])
     live = set(stats["geometry_cleanup"]["live"])
     if set(audit_overlay.geometry(data)) != live:
         raise ValueError("Unexpected visible or missing draw after relocation")

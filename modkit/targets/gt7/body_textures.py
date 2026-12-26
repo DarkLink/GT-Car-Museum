@@ -36,6 +36,7 @@ class BodyAtlas:
         self.finishing = profile != 'textured'
         self.mirrored_ground = profile in ('ground-v2', 'canopy')
         self.omit_splitter_glow = self.mirrored_ground and car == 'furai_concept_08__gt5'
+        self.splitter_glow_path = '|GT_DAY|Furai_H1_OC_Add_pPlane23|' if self.omit_splitter_glow else None
         self.canopy = profile == 'canopy' and car == 'furai_concept_08__gt5'
         self.directory = geometry / 'textures'
         self.dome = car == 'dome_zero_78__gt5'

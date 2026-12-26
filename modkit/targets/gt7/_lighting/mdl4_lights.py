@@ -428,7 +428,11 @@ def patch_mdl4_lights(data: bytes, lamps: dict | None = None, *,
 
         if n60:
             r_fl_rgb = (6.0, 0.7, 0.2) if is_carriage else (15.0, 2.5, 1.2)
-            for slot_idx, lamp in zip(rear_flare_slots, rear_sorted):
+            flare_lamps = rear_sorted
+            if (lamps and lamps.get('brake_flares') and rear_flare_slots
+                    and all(fl_names.get(i) == 'brakeLight' for i in rear_flare_slots)):
+                flare_lamps = lamps['brake_flares']
+            for slot_idx, lamp in zip(rear_flare_slots, flare_lamps):
                 if slot_idx >= n60 or (not rear_from_vm and slot_idx < min(4, n60)):
                     continue
                 b = arr60 + slot_idx * 0x60

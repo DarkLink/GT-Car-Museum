@@ -1,13 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (C) 2026 DarkLink (https://github.com/DarkLink/)
 """Shared GT5 pass routing for exterior LODs and independent interiors."""
-import struct
-
-
-def texture_name(model, sid):
-    table, = struct.unpack_from('>I', model.data, model.p_mats_hdr+20)
-    ptr, = struct.unpack_from('>I', model.data, table + sid*68 + 64)
-    return model.data[ptr:ptr+512].split(bytes(1), 1)[0].lower().split(b'/')[-1]
+from modkit.frontends.gt5.signal_surfaces import texture_name
 
 
 def weave(model, shader):

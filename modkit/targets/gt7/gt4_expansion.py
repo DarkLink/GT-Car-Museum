@@ -560,6 +560,8 @@ class Gt4TargetExpansion(six_car.Expansion):
                        and not gear['auto_set'])
         reports[label] = {
             'car_id': spec['car_id'], 'model_code': mc, 'vfs_dir': directory,
+            'donor_profile': manifest.get('donor_plan', {}).get('info'),
+            'body_donor': manifest.get('donor_plan', {}).get('body'),
             'hq_mode': 'gt4_import',
             'body': dict(man_models['menu']['body']['stats'], output_size=len(hq_body),
                          sha256=hashlib.sha256(hq_body).hexdigest()),
@@ -570,7 +572,8 @@ class Gt4TargetExpansion(six_car.Expansion):
             'race_wheel': dict(man_models['lod']['wheel']['stats'], output_size=len(race_wheel),
                                sha256=hashlib.sha256(race_wheel).hexdigest()),
             'info': {'output_size': len(info), 'sha256': hashlib.sha256(info).hexdigest(),
-                     'bench_view': man_models['menu'].get('bench_view', False)},
+                     'bench_view': man_models['menu'].get('bench_view', False),
+                     'view_report': man_models['menu'].get('view_report')},
             'meter': {'output_size': 0, 'omitted': True},
             'suffix_mode': 'core',
             'engine_refs': spec.get('engine_refs'),

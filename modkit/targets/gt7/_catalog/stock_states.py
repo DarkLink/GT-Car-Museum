@@ -3,6 +3,8 @@
 """Named GT7 brake selection, preserving existing variable numbers and VM offsets."""
 import struct
 
+from modkit.targets.gt7 import mdl4_storage
+
 
 def install_switch(raw, hq, *, marker_var=None, donor_profile=None, released_slot=None, braking_slot=None):
     non_legacy = donor_profile is not None and donor_profile.get('name') != 'legacy_787b'
@@ -11,7 +13,7 @@ def install_switch(raw, hq, *, marker_var=None, donor_profile=None, released_slo
         out = bytearray(raw)
         def q(i):
             return struct.unpack_from('<Q', raw, i)[0]
-        pool, old, start, end_arena = q(0xc8), q(0x1b8), q(0x188), q(0x1a8)
+        pool, old = q(0xc8), q(0x1b8)
         count, = struct.unpack_from('<I', raw, 0x88)
         n_var, = struct.unpack_from('<I', raw, 0x48)
         native_brake = tier_prof['lights'].get('brake_var')
@@ -19,16 +21,11 @@ def install_switch(raw, hq, *, marker_var=None, donor_profile=None, released_slo
             var = int(native_brake)
         else:
             var = int(n_var)
-            tab = start + 256
-            ms = q(0x100)
-            if q(ms + 112) == tab:
-                tab = end_arena - 256
+            names = mdl4_storage.BRAKE_NAMES
+            tab = mdl4_storage.allocate(raw, 24*(count+1) + 8 + len(names))
             choices = tab + 24 * (count + 1)
             strings = choices + 8
-            names = b'BRAKE\0GT_BRAKE_OFF\0GT_BRAKE_ON\0'
             end = strings + len(names)
-            if end > end_arena or any(raw[tab:end]):
-                raise ValueError('Missing vacant stream records for BRAKE switch')
             out[tab + 24:choices] = raw[old:old + 24 * count]
             out[strings:end] = names
             struct.pack_into('<IIIIQ', out, tab, strings - pool, 0, var, 2, choices)

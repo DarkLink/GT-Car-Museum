@@ -161,6 +161,13 @@ def verify(model, stats, *, projected, hq):
         if (not np.allclose(pos, center + [0, 0, 0.02], atol=1e-5)
                 or direction[2] <= 0.5 or not all(np.isfinite(c) and c > 0 for c in rgb)):
             raise ValueError('Reverse flare misses its emitter')
+    verify_spots(raw, boxes, hq=hq)
+
+
+def verify_spots(raw, boxes, *, hq):
+    p, sp, ns, _, nf, _, _ = mdl4_lights._parse_p178_tables(raw)
+    names, _ = mdl4_lights._read_p178_vm_bindings(raw, p, ns, nf)
+    expected = [np.mean(boxes[k], axis=0) for k in ('reverse_left', 'reverse_right')]
     spots = [sp + i*0x50 for i, name in names.items() if name == 'reverseSpotlight']
     targets = np.asarray(expected) + [0, 0, 0.02]
     if not hq:

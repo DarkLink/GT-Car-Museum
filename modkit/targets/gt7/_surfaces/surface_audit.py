@@ -129,7 +129,8 @@ def body(model, stats, race):
         for i,expected in enumerate(paint['materials']):
             material = model.resolve_mesh_material(slot,variant_row=i)[0]
             values, = struct.unpack_from('<Q',model.data,materials+48*material+24)
-            rgb = struct.unpack_from('<3f',model.data,values+(0 if race else 64))
+            payload = 32 * len(model.materials[material].tex_ids)
+            rgb = struct.unpack_from('<3f',model.data,values+payload)
             if material!=expected or not np.allclose(np.array(rgb)*255,paint['colors'][i]):
                 raise ValueError('Incorrect paint variant')
     atlas = stats['diffuse_atlas']
@@ -142,13 +143,29 @@ def body(model, stats, race):
     if not ground.get('source') or _samplers(model, sh_slot)[0] != ground['slot']:
         raise ValueError('Missing GT5 contact shadow')
     routes = stats['source_routes']
-    if sum(r.get('emitted_triangles',0) for r in routes) != stats['total_tris']:
-        raise ValueError('Duplicated or missing body triangles')
+    # Isolated emissive overlays originate in the MDL3 frontend and never
+    # pass through the base GLB atlas. Count the verified live draws once.
+    extra = sum(model.decode_mesh(s['slot']).indices.size // 3
+                for s in stats.get('signal_emitters', {}).values())
     passes = stats.get('surface_passes',{})
+    deferred = 0
+    if stats.get('cabin_skipped'):
+        # GTBE_MENU_INTERIOR is a separate HQ program. An archived cabin
+        # bucket with no such consumer must not count as exterior geometry.
+        deferred = sum(r.get('emitted_triangles', 0) for r in routes if r['route'] == 'cabin')
+        if (not prof or prof.get('name') == 'legacy_787b' or passes.get('cabin') != []
+                or deferred != stats['buckets'].get('cabin') or not deferred
+                or any(model.decode_mesh(c.mesh_idx) is not None for c in (
+                    model.walk_model_vm('GTBE_MENU_INTERIOR') if 'GTBE_MENU_INTERIOR' in model.models else ()))):
+            raise ValueError('Inconsistent deferred cabin geometry')
+    if sum(r.get('emitted_triangles',0) for r in routes) + extra - deferred != stats['total_tris']:
+        raise ValueError('Duplicated or missing body triangles')
     if 'lens' in passes:
         non_legacy = prof is not None and prof.get('name') != 'legacy_787b'
         count = 0
         for i in passes['lens']:
+            if not struct.unpack_from('<I', model.data, model._mesh_tbl + 128*i)[0] & 8:
+                raise ValueError('Opaque lamp cover')
             sams = _samplers(model, i)
             if non_legacy:
                 if any(t != 0xffffffff for t in sams):

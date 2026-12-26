@@ -554,7 +554,7 @@ def selected(block, inputs):
     return draws
 
 
-def _verify_driver(data, channel, material):
+def _verify_driver(data, channel, material, *, internal_tail=False):
     """Follow the native material target, its RGB curves and its VM output variable."""
     def q(at):
         return struct.unpack_from('<Q', data, at)[0]
@@ -576,13 +576,23 @@ def _verify_driver(data, channel, material):
         raise ValueError('Invalid lamp parameter target')
     output = {'basicLight': b'headLightHigh', 'basicLight2': b'headLightLow', 'basicTail': b'tailLight'}[channel]
     code = data[q(0x138):q(0x138) + struct.unpack_from('<I', data, 0x58)[0]]
-    for n in range(struct.unpack_from('<I', data, 0x4c)[0]):
-        off, width, dest = struct.unpack_from('<IHH', data, q(0x130) + 8*n)
-        if width == 1 and data.startswith(output + b'\0', q(0xc8) + off):
-            if struct.pack('<BHBBH', 0x12, var, 0xc2, 0x14, dest) in code:
-                break
+    if internal_tail:
+        # Some templates export only a projected tailSpotlight. The material
+        # still takes basicTail from the native taillamp state machine.
+        regs = [struct.unpack_from('<IHH', data, q(0x128) + 8*n)
+                for n in range(struct.unpack_from('<I', data, 0x44)[0])]
+        signals = [reg for off, width, reg in regs if width == 1 and data.startswith(b'taillamp\0', q(0xc8)+off)]
+        if (len(signals) != 1 or struct.pack('<BH', 0x12, 0x8000 | signals[0]) not in code
+                or struct.pack('<BH', 0x14, var) not in code):
+            raise ValueError('Disconnected native tail input')
     else:
-        raise ValueError('Disconnected lamp VM output ' + channel)
+        for n in range(struct.unpack_from('<I', data, 0x4c)[0]):
+            off, width, dest = struct.unpack_from('<IHH', data, q(0x130) + 8*n)
+            if width == 1 and data.startswith(output + b'\0', q(0xc8) + off):
+                if struct.pack('<BHBBH', 0x12, var, 0xc2, 0x14, dest) in code:
+                    break
+        else:
+            raise ValueError('Disconnected lamp VM output ' + channel)
     for index in set(row[4:7]):
         at = q(p+16) + 16*index
         kind, size = struct.unpack_from('<HH', data, at)
@@ -592,7 +602,8 @@ def _verify_driver(data, channel, material):
         if not np.isfinite([x, y]).all() or (np.diff(x) < 0).any():
             raise ValueError('Invalid native lamp keys')
         off, marker, low, full = np.interp([0, .5, 2/3, 1], x, y)
-        if (off != 0 or full <= 0 or (channel == 'basicTail' and not 0 < marker < full)
+        if (off != 0 or full <= 0 or (channel == 'basicTail' and not 0 < marker < full
+                                     and not (internal_tail and marker == 0))
                 or (channel == 'basicLight2' and low <= 0) or (channel == 'basicLight' and low != 0)):
             raise ValueError('Inactive or crossed lamp curve ' + channel)
 
@@ -656,20 +667,30 @@ def verify(mdl, stats, *, donor_profile=None):
     non_legacy = (donor_profile is not None and donor_profile.get('name') != 'legacy_787b') or lights.get('non_legacy', False)
     if non_legacy:
         from modkit.targets.gt7 import donor_profiles
+        if stats.get('brake'):
+            _verify_brake_input(data, stats['brake']['variable'])
+        if tail:
+            _verify_driver(data, 'basicTail', tail['material'], internal_tail=True)
+            if any(mdl.resolve_mesh_material(s)[0] != tail['material'] for s in tail['draws']):
+                raise ValueError('Tail surface detached from its material')
         slots = lights.get('draws', {})
         for role, slot in slots.items():
             mesh = mdl.decode_mesh(slot)
             if mesh is None or mesh.indices.size != 3 * lights['triangles'][role]:
                 raise ValueError('Missing non-legacy lamp geometry ' + role)
         reverse = stats.get('reverse_emitter')
-        if lights or tail or stats.get('brake') or reverse:
+        signals = stats.get('signal_emitters', {})
+        if signals:
+            from modkit.targets.gt7 import signal_lights
+            signal_lights.verify(mdl, stats, projected='mdl4_lights' in stats, hq=stats['mode'].startswith('hq'))
+        if lights or tail or stats.get('brake') or reverse or signals:
             start, _ = mdl.model_vm_ranges[mdl.models['GTBE_BODY']]
             groups = struct.unpack_from('<H', data, start + 2)[0] if data[start + 1] == 0x55 else 0
             base_map = donor_profiles.normal_case_map(data)
             rear = tail.get('draws', [])
             brake = stats.get('brake')
-            covers = stats.get('surface_passes', {}).get('lens', ()) if tail else ()
-            for far in ((0, 1) if len(rear) == 2 else (0,)):
+            covers = stats.get('surface_passes', {}).get('lens', ())
+            for far in ((0, 1) if groups or len(rear) == 2 else (0,)):
                 for mode in range(4):
                     for braking in (0, 1) if brake else (0,):
                         inputs = dict(base_map)
@@ -682,6 +703,9 @@ def verify(mdl, stats, *, donor_profile=None):
                         drawn = [c.mesh_idx for c in calls]
                         if reverse and drawn.count(reverse['slot']) != 1:
                             raise ValueError('Reverse emitter must be present once in every body state')
+                        for signal in signals.values():
+                            if drawn.count(signal['slot']) != 1:
+                                raise ValueError('Signal must be present once in every body state')
                         if rear and [k for k in drawn if k in rear] != [rear[far] if len(rear) == 2 else rear[0]]:
                             raise ValueError(f'Missing or overlapping non-legacy tail draw (far={far})')
                         if lights.get('fixed'):
@@ -691,8 +715,10 @@ def verify(mdl, stats, *, donor_profile=None):
                         visible = [k for k in drawn if k in slots.values()]
                         if sorted(visible) != sorted(expected):
                             raise ValueError(f'Missing or overlapping non-legacy headlight draw (mode={mode})')
-                        if covers and not far and visible:
-                            if any(k not in drawn or drawn.index(k) <= drawn.index(visible[-1]) for k in covers):
+                        if covers and not far:
+                            emitters = visible + [s['slot'] for s in signals.values()]
+                            last = max((drawn.index(k) for k in emitters), default=-1)
+                            if any(drawn.count(k) != 1 or drawn.index(k) <= last for k in covers):
                                 raise ValueError('Lamp cover must follow the light source')
                         if brake:
                             both = (brake['released'], brake['braking'])

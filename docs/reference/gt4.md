@@ -196,6 +196,15 @@ The target pilot currently translates:
   0x21 first-set `WAVD` framing and the low-RPM graph range (carriages idle
   near 100 rpm while row slots start at 1500 rpm) remain unresolved and require
   in-game validation.
+- Factory body textures for single-set `Pat0` patches with an unambiguous
+  first bank. Target export uses the archived decoder identified by
+  `model_tool_sha256`, orders variations by `VarOrder`, and associates LOD
+  textures by identical image dimensions and RGBA pixels. Both tiers retain
+  the original atlas coordinates. The target checks the named material rows,
+  fallback rows, sampler and inline BC7 bytes against the dealer order.
+  A legacy-only pack or missing decoder leaves a static snapshot and records
+  the limitation. Separate material constants, changes in opacity and the
+  default selected by the game still need evidence.
 - Source variation color words as little-endian RGB swatches, source names,
   thumbnail and a decoded `piece/tuner_logo/<maker>.img` brand logo. The
   thumbnail prefers a visible `car_pict/0.png` and falls back to

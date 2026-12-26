@@ -244,6 +244,16 @@ def verify_car_links(editor: Callable[[str], Any], cars: dict[str, dict[str, Any
 
         vrow = vc_by_label.get(label)
         _require(vrow is not None and vc.u32(vrow, 0) == car_id, f"{label}: VARIATION_CARLIST mismatch")
+        paints = [(spec.get(k) or {}).get("texture_variants") for k in ("body", "race_body")]
+        if any(paints):
+            _require(var is not None and all(paints), f"{label}: incomplete factory texture tiers")
+            by_color = _by_id(var)
+            links = [vc.u32(vrow, off) for off in range(0x1C, min(vc.row_size, 0x21C), 4)]
+            ids = [v for v in links if v not in (0, UNSET)]
+            _require(links[:len(ids)] == ids and all(v in by_color for v in ids),
+                     f"{label}: incomplete dealer paint links")
+            chips = [var.u32(by_color[v], 0x10) for v in ids]
+            _require(all(p["chips"] == chips for p in paints), f"{label}: dealer paint order mismatch")
         if var is not None:
             for off in range(0x1C, min(vc.row_size, 0x21C), 4):
                 vid = vc.u32(vrow, off)
@@ -458,14 +468,16 @@ def verify_preview(out: Path | str, *, manifest: Path | str | None = None,
                                        | gt4_vehicle.INVISIBLE_TIRE_DEPTH_ENABLE_MASK))
                          == gt4_vehicle.INVISIBLE_TIRE_DEPTH_ENABLE_MASK,
                          f"{path}: custom tire render state is not invisible (zfunc={zfunc:#x}, flags={flags:#010x})")
-        from modkit.targets.gt7.surface_audit import lamps
+        from modkit.targets.gt7 import surface_audit
         from modkit.targets.gt7.cockpit import pose_mismatch
         from modkit.targets.gt7 import gt4_vehicle, stock_import
         for label, car in (meta.get("cars") or {}).items():
             stats = car.get("race_body") or {}
-            if stats.get("light_states") is not None:
+            # Older single-template previews record source routes before
+            # vertex welding. They have no per-tier donor or transfer contract.
+            if stats.get("light_states") is not None and not (stats.get("source_routes") and stats.get("donor_profile")):
                 raw = vfs.read_node(vfs.lookup(car["vfs_dir"] + "/race/body")[2])
-                lamps(gt7_mdl4.parse_mdl4(raw, None), stats, race=True)
+                surface_audit.lamps(gt7_mdl4.parse_mdl4(raw, None), stats, race=True)
             vfs_dir = car.get("vfs_dir")
             expected_bead = None
             if "gt4_tire_lips_mm" in car:
@@ -474,13 +486,28 @@ def verify_preview(out: Path | str, *, manifest: Path | str | None = None,
                                       for r, _, _, d in car["stock_axles"])
             if not vfs_dir:
                 continue
-            if (car.get("info") or {}).get("bench_view"):
-                from modkit.targets.gt7 import car5_cameras
+            info_stats = car.get("info") or {}
+            if info_stats.get("bench_view") or info_stats.get("view_report"):
+                from modkit.targets.gt7 import bench_clearance, car5_cameras
                 hit = vfs.lookup(vfs_dir + "/info")
                 _require(hit is not None, f"{label}: missing CAR5 info")
                 info = vfs.read_node(hit[2])
-                views = car5_cameras.verify_car5_cameras(info, is_open_top=True, bench_view=True)
-                _require(views["ok"], f"{label}: {views['issues']}")
+                if info_stats.get("bench_view"):
+                    views = car5_cameras.verify_car5_cameras(info, is_open_top=True, bench_view=True)
+                    _require(views["ok"], f"{label}: {views['issues']}")
+                if info_stats.get("view_report"):
+                    bench_clearance.verify_mounts(info)
+                    measured = info_stats["view_report"].get("backrest", {}).get("status") == "measured"
+                    tiller = info_stats["view_report"].get("tiller_bounds") and car.get("body_donor") != "legacy_787b"
+                    if measured or tiller:
+                        for tier in ("hq", "race"):
+                            hit = vfs.lookup(f"{vfs_dir}/{tier}/body")
+                            _require(hit is not None, f"{label}: missing {tier} bench body")
+                            bench_model = gt7_mdl4.parse_mdl4(vfs.read_node(hit[2]))
+                            if measured:
+                                bench_clearance.verify_pose(info, bench_model)
+                            if tiller:
+                                bench_clearance.verify_tiller(info, bench_model)
             wheels = {k: car.get(k) or {} for k in ("wheel", "race_wheel")}
             if any(w.get("source_shadow_bounds") for w in wheels.values()):
                 for tier, key in (("hq", "wheel"), ("race", "race_wheel")):
@@ -507,23 +534,45 @@ def verify_preview(out: Path | str, *, manifest: Path | str | None = None,
             body_donor = car.get("body_donor") or car.get("donor_profile")
             if body_donor or any((car.get(k) or {}).get(name)
                                  for k in ("body", "race_body")
-                                 for name in ("caster_digest", "reverse_emitter")):
+                                 for name in ("caster_digest", "reverse_emitter", "signal_emitters",
+                                              "donor_profile", "texture_variants", "mdl4_lights")):
                 from modkit.targets.gt7.mdl4_compiler import verify_aux_passes
+                tier_donors = {((car.get(k) or {}).get("donor_profile") or {}).get("name")
+                               for k in ("body", "race_body")} - {None}
+                if tier_donors:
+                    _require(len(tier_donors) == 1 and (not body_donor or body_donor in tier_donors),
+                             f"{label}: inconsistent body template profiles")
+                    body_donor = next(iter(tier_donors))
                 strict_bbox = body_donor != "legacy_787b"
                 for suffix, stats_key in (("hq/body", "body"), ("race/body", "race_body")):
                     body_hit = vfs.lookup(vfs_dir + "/" + suffix)
                     st = car.get(stats_key) or {}
                     if body_hit is None:
-                        _require(not (st.get("caster_digest") or st.get("reverse_emitter")),
+                        _require(not any(st.get(key) for key in ("caster_digest", "reverse_emitter",
+                                                                 "signal_emitters", "texture_variants",
+                                                                 "source_routes", "mdl4_lights")),
                                  f"{label}: missing {suffix}")
                         continue
                     raw_body = vfs.read_node(body_hit[2])
-                    if st.get('reverse_emitter') or st.get('buckets', {}).get('reverse'):
+                    if st.get("texture_variants"):
+                        from . import texture_variants
+                        texture_variants.verify(gt7_mdl4.parse_mdl4(raw_body), st["texture_variants"])
+                    if st.get('mdl4_lights', {}).get('projection_sha256'):
+                        from modkit.targets.gt7 import light_projection
+                        light_projection.verify(raw_body, st, hq=suffix == 'hq/body')
+                    if (st.get('source_routes') or st.get('signal_emitters') or st.get('reverse_emitter') or st.get('brake')
+                            or st.get('buckets', {}).get('reverse') or st.get('light_states', {}).get('non_legacy')):
                         from modkit.targets.gt7 import reverse_lights, source_lights
-                        _require(bool(st.get('reverse_emitter')), f"{label}/{suffix}: missing reverse driver")
                         model = gt7_mdl4.parse_mdl4(raw_body, None)
-                        reverse_lights.verify(model, st, projected=True, hq=suffix == 'hq/body')
-                        source_lights.verify(model, st, donor_profile=st.get('donor_profile'))
+                        if st.get('signal_emitters'):
+                            _require(bool(st.get('mdl4_lights')), f"{label}/{suffix}: missing signal projection")
+                        if st.get('reverse_emitter') or st.get('buckets', {}).get('reverse'):
+                            _require(bool(st.get('reverse_emitter')), f"{label}/{suffix}: missing reverse driver")
+                            reverse_lights.verify(model, st, projected=True, hq=suffix == 'hq/body')
+                        if st.get("source_routes") and st.get("donor_profile"):
+                            surface_audit.body(model, st, race=suffix == "race/body")
+                        else:
+                            source_lights.verify(model, st, donor_profile=st.get('donor_profile'))
                     verify_aux_passes(
                         raw_body, hq=suffix.startswith("hq"),
                         bbox_min=st.get("bbox_min") if strict_bbox else None,

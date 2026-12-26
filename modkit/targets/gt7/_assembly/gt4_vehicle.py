@@ -24,6 +24,7 @@ from modkit.frontends.gt4.assembly import Assembly, local_rims
 from modkit.targets.gt7 import car5_cameras, mdl4_builder, mdl4_compiler as compiler, mdl4_lights, single_vehicle, stock_import, wheel_surfaces
 from modkit.targets.gt7.source_surfaces import InteriorAtlas
 from modkit.targets.gt7.static_models import StaticAtlas, compile_snapshot, high_open_layout, readback
+from modkit.targets.gt7 import bench_clearance
 
 WHEEL_SLOTS = {
     # Omit untextured mat-10 mirror-chrome slots (HQ 0/6/12/17, Race 9/17/25/33)
@@ -478,10 +479,12 @@ def _extract_daimler_rear_tail_geometry(root: Path, physics: dict, tier: str):
 
 def compile_body_model(template: bytes, glb: Path, suffix: str, resource: str, axles, *,
                        lamps: dict | None = None, light_shapes=None, tail_geometry=None,
-                       donor_profile: dict | None = None) -> tuple[bytes, dict]:
+                       donor_profile: dict | None = None, variants=None) -> tuple[bytes, dict]:
+    from modkit.frontends.gt4.paint import image_key
     data, stats = compile_snapshot(template, glb, suffix, resource, axles,
                                    light_shapes=light_shapes, tail_geometry=tail_geometry,
-                                   donor_profile=donor_profile, patch_lights=False)
+                                   donor_profile=donor_profile, patch_lights=False,
+                                   variants=variants, image_key=image_key)
     is_carriage = high_open_layout(axles)
     data, light_stats = patch_mdl4_lights(data, lamps, hq=(suffix == "hq/body"), is_carriage=is_carriage)
     stats["mdl4_lights"] = light_stats
@@ -502,7 +505,16 @@ def _camera_row(mount, index):
     return (*pose, zoom)
 
 
-def build_car5_info(template: bytes, car: dict, bounds, axles, *, model_code: str | None = None) -> bytes:
+def _control_pose(car, model_code):
+    pose = list(car["detail"]["pose"])
+    adj = GT4_DRIVER_POSE_ADJUSTMENTS.get(model_code or "")
+    if adj:
+        pose[:3] = [v + shift for v, shift in zip(pose[:3], adj["steer_delta"])]
+    return pose
+
+
+def build_car5_info(template: bytes, car: dict, bounds, axles, *, model_code: str | None = None,
+                    body_triangles=None, report=None) -> bytes:
     """Create CAR5 info from GT4 camera mounts, cockpit detail and axle data."""
     if car.get("detail") is None or len(car["controls"]["cameras"]["mounts"]) != 25:
         raise ValueError("GT4 CAR5 translation requires 25 camera mounts and cockpit detail")
@@ -518,9 +530,6 @@ def build_car5_info(template: bytes, car: dict, bounds, axles, *, model_code: st
         z = axles[0]["z"] if az < 0 else axles[1]["z"]
         struct.pack_into("<f", buf, axle_off + i * 16 + 8, float(z))
     struct.pack_into("<2f", buf, main + 0xA8, 2 * axles[0]["radius"], 2 * axles[1]["radius"])
-    cam_count, cam_off = struct.unpack_from("<I4xQ", buf, main + 0x78)
-    if cam_count != 34 or not 0 < cam_off <= len(buf) - 32 * cam_count:
-        raise ValueError("Unexpected GT7 camera table")
     rows = {i: _camera_row(mount, i)
             for i, mount in enumerate(car["controls"]["cameras"]["mounts"])
             if i not in (2, 12, 13)}
@@ -538,28 +547,20 @@ def build_car5_info(template: bytes, car: dict, bounds, axles, *, model_code: st
     for i in range(25, 34):
         if i not in (26, 27, 28, 29, 33):
             rows[i] = (0.0,) * 7
-    for i, row in rows.items():
-        if i < cam_count:
-            struct.pack_into("<7f", buf, cam_off + i * 32, *(float(v) for v in row))
-    mirror_count, mirror_off = struct.unpack_from("<I4xQ", buf, main + 0x1A8)
-    if mirror_count:
-        if mirror_count != cam_count or not 0 < mirror_off <= len(buf) - 40 * mirror_count:
-            raise ValueError("Unexpected GT7 mirror camera table")
-        for i, row in rows.items():
-            struct.pack_into("<7f", buf, mirror_off + i * 40, *(float(v) for v in row))
+    restored = bench_clearance.write_mounts(buf, rows)
+    if report is not None:
+        report["restored_mounts"] = restored
     dst = struct.unpack_from("<Q", buf, main + 0x98)[0]
     if not (0 < dst <= len(buf) - 312):
         raise ValueError("Missing GT7 driver block")
     detail = car["detail"]
-    pose = list(detail["pose"])
+    pose = _control_pose(car, model_code)
     controls = list(detail["controls"])
     second = list(detail["second_seat"])
     if len(pose) != 26 or len(controls) != 23 or len(second) != 3:
         raise ValueError("Incomplete GT4 cockpit detail")
     adj = GT4_DRIVER_POSE_ADJUSTMENTS.get(model_code or "")
     if adj:
-        sx, sy, sz = adj["steer_delta"]
-        pose[0] += sx; pose[1] += sy; pose[2] += sz
         fx, fy, fz = adj["feet_delta"]
         pose[7] += fx; pose[8] += fy; pose[9] += fz
         pose[10] += fx; pose[11] += fy; pose[12] += fz
@@ -573,6 +574,15 @@ def build_car5_info(template: bytes, car: dict, bounds, axles, *, model_code: st
         controls[9] += hyd
         controls[12] += hyd
         controls[15] += hyd
+    if high_open_layout(axles) and body_triangles is not None:
+        fit = bench_clearance.fit(body_triangles, pose)
+        # The seat and hand-rest anchors move with the pelvis. The tiller
+        # and footboard are attached to the chassis.
+        pose[15] -= fit["shift"]
+        pose[21] -= fit["shift"]
+        second[2] -= fit["shift"]
+        if report is not None:
+            report["backrest"] = fit
     old_hip = np.array(struct.unpack_from("<3f", buf, dst + 0x34))
     new_hip = np.array(pose[13:16])
     delta = new_hip - old_hip
@@ -606,6 +616,12 @@ def build_car5_info(template: bytes, car: dict, bounds, axles, *, model_code: st
             raise ValueError("Unexpected GT7 seat box")
         for i in range(8):
             translate(seat + 12 + 12 * i)
+    frame = None
+    if is_carriage and pose[4] >= .9:
+        frame = bench_clearance.tiller_frame(pose, lo, hi)
+        if report is not None:
+            report["tiller_bounds"] = [x.tolist() for x in frame]
+    target = np.mean(frame, axis=0) if frame is not None else pose[:3]
     car5_cameras.retarget_car5_boxes_and_cameras(
         buf,
         bbox_min=bounds[:3],
@@ -613,7 +629,7 @@ def build_car5_info(template: bytes, car: dict, bounds, axles, *, model_code: st
         donor_hip=old_hip,
         source_hip=new_hip,
         is_open_top=is_carriage,
-        bench_view=(pose[:3], controls[9]) if is_carriage else None,
+        bench_view=(target, controls[9]) if is_carriage else None,
     )
     def write_box(name, low, high):
         if not car5_cameras.write_car5_box(buf, name, low, high):
@@ -630,7 +646,7 @@ def build_car5_info(template: bytes, car: dict, bounds, axles, *, model_code: st
         # finite axial span for the control handle in the framing volume.
         extent = np.maximum(extent, np.abs(axis) * pose[6] * 0.10)
         extent = np.minimum(extent, np.minimum(center - lo, hi - center))
-    write_box(b"STEERING_BB", center - extent, center + extent)
+    write_box(b"STEERING_BB", *(frame if frame is not None else (center - extent, center + extent)))
 
     front_lamps, rear_lamps = _car4_lamp_groups(car.get("lamps"))
     def _lamp_box(items, pad: float, *, fallback):
@@ -653,6 +669,12 @@ def build_car5_info(template: bytes, car: dict, bounds, axles, *, model_code: st
     write_box(b"L_TAILLIGHT", *_lamp_box(r_left or rear_lamps, 0.05, fallback=rear_fb))
     write_box(b"R_TAILLIGHT", *_lamp_box(r_right or rear_lamps, 0.05, fallback=rear_fb))
     if is_carriage:
+        if body_triangles is not None:
+            for name, groups in (('replay', ('interior_replay', 'music_replay')),
+                                 ('driver', ('interior_driver',))):
+                sweep = bench_clearance.clear_sweep(buf, body_triangles, hi[1], groups)
+                if report is not None and (name == 'replay' or sweep['blocked']):
+                    report[name] = sweep
         check = car5_cameras.verify_car5_cameras(buf, is_open_top=True, bench_view=True)
         if not check['ok']:
             raise ValueError(f"Invalid carriage views: {check['issues']}")
@@ -660,13 +682,13 @@ def build_car5_info(template: bytes, car: dict, bounds, axles, *, model_code: st
 
 
 def compile_tier(root: Path, physics: dict, tier: str, runtime: dict, output: Path, *,
-                 info_runtime: dict | None = None, allow_unaudited_body: bool = False) -> dict:
+                 info_runtime: dict | None = None, allow_unaudited_body: bool = False,
+                 model_tool: Path | None = None) -> dict:
     """Assemble and compile one GT4 tier into loose GT7 resources.
 
-    ``runtime`` supplies the body/wheel template (must be an audited body donor,
-    normally legacy_787b).  ``info_runtime`` optionally supplies only the CAR5
-    info template so donor-matched cameras/boxes can be retained without using
-    that donor's unverified body materials.
+    ``runtime`` supplies an audited body and the wheel template. The independent
+    ``info_runtime`` provides the CAR5 layout. For multi-colour Pat0 archives,
+    ``model_tool`` must match the decoder recorded at inspection time.
     """
     from modkit.frontends.gt4.assembly import verified_input
     from modkit.frontends.gt4.car4 import read_car4
@@ -694,12 +716,19 @@ def compile_tier(root: Path, physics: dict, tier: str, runtime: dict, output: Pa
         light_shapes = {5}
         if tier == "lod":
             tail_geometry = _extract_daimler_rear_tail_geometry(root, physics, tier)
+    from modkit.frontends.gt4.paint import load_variants
+    variants = load_variants(root, manifest, physics["model_code"], model_tool)
     body, bstats = compile_body_model(
         runtime[body_suffix], body_glb, body_suffix,
         f"{root.name}/{tier}/{body_suffix}", assembly["axles"],
         lamps=car.get("lamps"), light_shapes=light_shapes, tail_geometry=tail_geometry,
-        donor_profile=donor_profile,
+        donor_profile=donor_profile, variants=variants,
     )
+    if high_open_layout(assembly["axles"]):
+        pose = _control_pose(car, physics["model_code"])
+        if pose[4] >= .9 and donor_profile and donor_profile["name"] != "legacy_787b":
+            body = bench_clearance.bind_tiller(body, pose)
+            bstats["tiller_binding"] = True
     axles = stock_import.gt4_wheel_specs_from_physics(physics)
     bead_offset_mm = tuple(float(stock_import.gt4_wheel_bead_mm(r, d)) for r, _, _, d in axles)
     wheel, wstats = compile_wheel_model(runtime[wheel_suffix], rim_glb, tire_glb,
@@ -717,8 +746,21 @@ def compile_tier(root: Path, physics: dict, tier: str, runtime: dict, output: Pa
         body_low, body_high = glb_bounds((body_glb,))
         bounds = [low[0], body_low[1], low[2], high[0], body_high[1], high[2]]
         info_template = (info_runtime or runtime)["info"]
+        triangles = None
+        if high_open_layout(assembly["axles"]):
+            doc, blob = _read_glb(body_glb)
+            triangles = np.concatenate([
+                compiler._read_accessor(doc, blob, pr["attributes"]["POSITION"])[
+                    compiler._read_accessor(doc, blob, pr["indices"]).reshape(-1, 3)]
+                for mesh in doc["meshes"] for pr in mesh["primitives"]])
+        result["view_report"] = {}
         info = build_car5_info(info_template, car, bounds, assembly["axles"],
-                               model_code=physics["model_code"])
+                               model_code=physics["model_code"], body_triangles=triangles,
+                               report=result["view_report"])
+        if result["view_report"].get("backrest", {}).get("status") == "measured":
+            bench_clearance.verify_pose(info, gt7_mdl4.parse_mdl4(body))
+        if bstats.get("tiller_binding"):
+            bench_clearance.verify_tiller(info, gt7_mdl4.parse_mdl4(body))
         (output / "info").write_bytes(info)
         if high_open_layout(assembly["axles"]):
             result["bench_view"] = True

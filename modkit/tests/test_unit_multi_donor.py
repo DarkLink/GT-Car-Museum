@@ -815,7 +815,7 @@ class TestMultiDonorAuxProxies(unittest.TestCase):
 
     def test_write_aux_slot_in_place_and_append(self):
         from unittest import mock
-        from modkit.targets.gt7 import mdl4_compiler
+        from modkit.targets.gt7 import mdl4_auxiliary as mdl4_compiler
 
         pos_attr = SimpleNamespace(name="position", offset=0, dtype=6, stream=0, count=3)
         col_attr = SimpleNamespace(name="colorSet1", offset=12, dtype=7, stream=0, count=4)

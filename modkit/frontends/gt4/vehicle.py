@@ -23,7 +23,7 @@ from PIL import Image
 
 from modkit.config import get_config
 from modkit.paths import binding_hashes
-from modkit.targets.gt7 import gt4_vehicle, runtime_pack
+from modkit.targets.gt7 import gt4_vehicle, vehicle_plan
 from .assembly import verified_input
 from .model_tool import tex1
 from .specdb import identifier, read_record
@@ -211,7 +211,7 @@ def export_target(bundle: Path, source_root: Path, db: Path, label: str, out: Pa
         raise ValueError(f"Refusing to overwrite {out}")
     cfg = get_config()
     runtime_file = Path(runtime_path) if runtime_path else cfg.runtime.pack
-    runtime = runtime_pack.load(runtime_file, *binding_hashes(cfg))
+    runtime, info_runtime, decision = vehicle_plan.gt4_runtimes(bundle, runtime_file, binding_hashes(cfg))
     out.mkdir(parents=True)
     try:
         _write_json(out / "physics.json", physics)
@@ -229,7 +229,8 @@ def export_target(bundle: Path, source_root: Path, db: Path, label: str, out: Pa
         models = {}
         model_axles = None
         for tier in ("menu", "lod"):
-            result = gt4_vehicle.compile_tier(bundle, physics, tier, runtime, out / "models" / tier)
+            result = gt4_vehicle.compile_tier(bundle, physics, tier, runtime, out / "models" / tier,
+                                              model_tool=model_tool, info_runtime=info_runtime)
             if tier == "menu":
                 model_axles = result["assembly"]["axles"]
             result.pop("assembly", None)
@@ -246,6 +247,16 @@ def export_target(bundle: Path, source_root: Path, db: Path, label: str, out: Pa
             "No source cockpit interior; CAR5 cockpit cameras use the source in-car mount",
             "GT7 driving physics/PP values remain offline estimates",
         ]
+        for tier, result in models.items():
+            stats = result["body"]["stats"]
+            if stats.get("unresolved_paint"):
+                unresolved.append(f"{tier} factory colors unresolved ({stats['unresolved_paint']})")
+            paint = stats.get("texture_variants")
+            if paint:
+                if paint["chips"] != [row["color_chip_int"] for row in variations["items"]]:
+                    raise ValueError("GT4 paint patch and exported dealer order disagree")
+                if paint["unresolved_material_records"]:
+                    unresolved.append(f"{tier} Pat0 material constants archived only")
         if physics.get("vehicle_category", {}).get("status") == "special_to_road_fallback":
             unresolved.append(
                 "GT4 category 100 (special/classic/novelty) mapped to GT7 road class; "
@@ -272,6 +283,7 @@ def export_target(bundle: Path, source_root: Path, db: Path, label: str, out: Pa
             geometry_summary=manifest.get("geometry_summary"),
             topology=topology, thumbnail_source=thumbnail_source,
             axles=model_axles,
+            donor_plan=decision, runtime_pack_sha256=_sha256(runtime_file),
             audio_files=audio_files, audio_sources=audio_sources, brand=brand,
             models={tier: {k: v for k, v in r.items() if k != "assembly"} for tier, r in models.items()},
             variations=dict(count=variations["count"], default_status=variations["default_status"]),

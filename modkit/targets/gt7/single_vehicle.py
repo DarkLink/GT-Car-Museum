@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from modkit.frontends.gt5 import factory_paint, lamp_controls
+from modkit.frontends.gt5 import factory_paint, lamp_controls, signal_surfaces
 from modkit.targets.gt7 import surface_routes, source_surfaces as surfaces
 from modkit.targets.gt7 import compile_gt7 as gt
 from modkit.targets.gt7.stock_import import wheel_specs
@@ -190,6 +190,7 @@ def native_geometry(root, mode, paint, folder, *, reverse_lamps=False):
     palettes = set()
     controls = lamp_controls.read_controls(model)
     back = lamp_controls.reverse_emission_slots(model) if reverse_lamps else {}
+    signals, rejected = signal_surfaces.collect(model, controls, back) if reverse_lamps else ({}, [])
     reverse_sources = {}
     for material in model.materials:
         shader = material['shader_ref']
@@ -198,6 +199,8 @@ def native_geometry(root, mode, paint, folder, *, reverse_lamps=False):
             reverse_sources[shader['index']] = dict(parameter=slot, components=back[slot])
         samplers = shader['samplers']
         targets = controls.get(shader['slot_word'] >> 16, [])
+        if signal_surfaces.reflector(shader):
+            shader['lamp_reflector'] = True
         tail = any(t['channel'] == 'basicTail' and t['parameter'] == 'emissionColor' for t in targets)
         if mode == 'race':
             shader['lamp_controls'] = targets
@@ -299,6 +302,8 @@ def native_geometry(root, mode, paint, folder, *, reverse_lamps=False):
                                           weave_id=repeat, separate_cabin=(root/'source/car/interior'/code).is_file())), encoding='utf8')
     details['constant_rgb'] = constants
     details['reverse_sources'] = reverse_sources
+    details['signal_sources'] = signals
+    details['signal_rejected'] = rejected
     details['base_channels'] = channels
     details['source_decals'] = decals
     details['packed_carbon_r_preview'] = [t for t,c in packed.items() if c=='R']
@@ -400,9 +405,9 @@ def finish_loose_body(source, data, stats, start, resource, *, hq, runtime, nati
     if non_legacy:
         data = compiler.rebuild_body_vm(data, prof, hq=hq, stats=stats)
     if patch_lights is True or (patch_lights is None and non_legacy):
-        from modkit.targets.gt7 import mdl4_lights
+        from modkit.targets.gt7 import light_projection
         boxes = derive_lamp_boxes_from_body(data, stats)
-        data, stats['mdl4_lights'] = mdl4_lights.patch_mdl4_lights(data, hq=hq, boxes=boxes)
+        data = light_projection.finalize(data, stats, hq=hq, root=root, boxes=boxes)
     if non_legacy:
         stats['aux_passes'] = compiler.verify_aux_passes(
             data, hq=hq, bbox_min=stats.get('bbox_min'), bbox_max=stats.get('bbox_max'),
@@ -420,6 +425,12 @@ def check_loose_model(data, stats, suffix, *, native):
     if stats.get('reverse_emitter'):
         from modkit.targets.gt7 import reverse_lights
         reverse_lights.verify(model, stats, projected='mdl4_lights' in stats, hq=suffix == 'hq/body')
+    if stats.get('mdl4_lights', {}).get('projection_sha256'):
+        from modkit.targets.gt7 import light_projection
+        light_projection.verify(data, stats, hq=suffix == 'hq/body')
+    if suffix == 'hq/body' and stats.get('signal_emitters'):
+        from modkit.targets.gt7 import source_lights
+        source_lights.verify(model, stats, donor_profile=stats.get('donor_profile'))
     for i in stats['geometry_cleanup']['live']:
         if suffix.endswith('/body'):
             ptr, = struct.unpack_from('<Q', data, model._mesh_tbl + i*128 + 112)
@@ -481,12 +492,15 @@ def compile_models(spec, index, vfs, runtime=None, *, suffixes=None, patch_light
                 atlas.native_lod = native
                 if native:
                     atlas.reverse_sources = details['reverse_sources']
+                    atlas.signal_sources = details['signal_sources']
                 atlas.short_indices = True
                 atlas.window_glass = hq
                 if prof is not None:
                     atlas.donor_profile = prof
                 data, stats = compile_loose_body(source, inputs, atlas, hq)
                 if native:
+                    if details['signal_rejected']:
+                        stats['signal_rejected'] = details['signal_rejected']
                     stats['native_lod'] = dict(source=paint['source_sha256'], triangles=details['triangles_total'],
                                                base_channels=details['base_channels'], periods=atlas.periods,
                                                constant_rgb=details['constant_rgb'], weave_channels=details['weave_channels'],
@@ -516,9 +530,9 @@ def compile_models(spec, index, vfs, runtime=None, *, suffixes=None, patch_light
             if non_legacy:
                 data = compiler.rebuild_body_vm(data, prof, hq=hq, stats=stats)
                 if patch_lights:
-                    from modkit.targets.gt7 import mdl4_lights
+                    from modkit.targets.gt7 import light_projection
                     boxes = derive_lamp_boxes_from_body(data, stats)
-                    data, stats['mdl4_lights'] = mdl4_lights.patch_mdl4_lights(data, hq=hq, boxes=boxes)
+                    data = light_projection.finalize(data, stats, hq=hq, root=root, boxes=boxes)
         else:
             if hq:
                 data, stats = compiler.compile_wheel_mdl4(source, wheel, source_shadows=True)
